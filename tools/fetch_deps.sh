@@ -12,6 +12,9 @@ TP=$ROOT/third_party
 DXVK_REPO=https://github.com/Joshua-Ashton/dxvk-native.git
 DXVK_TAG=native-1.9.2b
 
+# A tracked absolute symlink (author's dev machine) dangles on any other
+# machine and makes mkdir -p fail with "File exists"; drop non-directories.
+if [ ! -d "$TP" ]; then rm -f "$TP"; fi
 mkdir -p "$TP/dl"
 cd "$TP"
 get() { [ -s "$2" ] || curl -fsSL -o "$2" "$1"; }
