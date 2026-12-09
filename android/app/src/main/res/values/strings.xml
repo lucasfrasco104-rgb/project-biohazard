@@ -27,7 +27,8 @@
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>
-    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3)</string>
+    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · PanVK on Mali if installed)</string>
+    <string name="drv_auto_mali">Auto (Mali → %1$s)</string>
     <string name="drv_turnip">Bundled Turnip</string>
     <string name="drv_system">System Vulkan</string>
     <string name="drv_custom">Custom: %1$s</string>
@@ -35,6 +36,8 @@
     <string name="drv_removed">Custom Vulkan driver removed. Switched back to Auto.</string>
     <string name="drv_import_failed">Driver import failed: %1$s</string>
     <string name="drv_import_no_so">No .so Vulkan driver library found in this file.</string>
+    <string name="drv_failed_warn">Custom Vulkan driver failed to load (%1$s) — the game ran on the System driver.</string>
+    <string name="last_run">Last run: %1$s · %2$s</string>
     <string name="setting_touch">Touch Controls: %1$s</string>
     <string name="touch_auto">Auto (hide with gamepad)</string>
     <string name="touch_on">Always On</string>
@@ -61,7 +64,9 @@
     <string name="setting_tbdr_safe">TBDR Safe Mode: %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
+    <string name="dxvk_241">2.4.1 (GPLAsync)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
+    <string name="setting_dxvk_gpl">GPL: %1$s</string>
     <string name="setting_vram">VRAM Budget: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>

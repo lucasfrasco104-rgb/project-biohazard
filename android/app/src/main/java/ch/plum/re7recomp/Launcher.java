@@ -55,18 +55,19 @@ public class Launcher extends Activity {
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
+    static final String PREF_DXVK_GPL = "dxvk_gpl";           // auto | off
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 2048 | 3072 | 4096 | 6144
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
 
-    private TextView status, helpView;
+    private TextView status, helpView, lastRunView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, copyLogBtn, exportLogBtn;
     private Button hudBtn, turboBtn, perfLogBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
+    private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, gplBtn;
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -191,7 +192,51 @@ public class Launcher extends Activity {
         if ("system".equals(mode)) return getString(R.string.drv_system);
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
+        if ("auto".equals(mode)) {
+            VulkanDriverManager.CustomDriver mali = maliAutoDriver();
+            if (mali != null) return getString(R.string.drv_auto_mali, mali.name);
+        }
         return getString(R.string.drv_auto);
+    }
+
+    /** True when this device has a Mali GPU (MediaTek/Exynos/Tensor/Kirin SoC, or the
+     * GPU line of the last session). Mali is the only family where the stock Vulkan
+     * driver does not run the game, so auto mode picks an installed PanVK instead. */
+    private boolean isMaliDevice() {
+        String soc = "";
+        if (android.os.Build.VERSION.SDK_INT >= 31 && android.os.Build.SOC_MODEL != null)
+            soc = android.os.Build.SOC_MODEL.toLowerCase(Locale.US);
+        String hw = android.os.Build.HARDWARE != null ? android.os.Build.HARDWARE.toLowerCase(Locale.US) : "";
+        if (soc.contains("helio") || soc.contains("dimensity") || soc.contains("tensor")
+                || soc.contains("exynos") || soc.contains("kirin") || soc.contains("mali")
+                || hw.startsWith("mt")) return true;
+        String lastDiag = readSmallFile(new File(userDir(this), "last_diag.txt"));
+        return lastDiag.toLowerCase(Locale.US).contains("mali");
+    }
+
+    private boolean isAdrenoDevice() {
+        String soc = "";
+        if (android.os.Build.VERSION.SDK_INT >= 31 && android.os.Build.SOC_MODEL != null)
+            soc = android.os.Build.SOC_MODEL.toLowerCase(Locale.US);
+        String hw = android.os.Build.HARDWARE != null ? android.os.Build.HARDWARE.toLowerCase(Locale.US) : "";
+        if (soc.contains("snapdragon") || soc.contains("qualcomm") || soc.contains("adreno")
+                || hw.startsWith("sm") || hw.startsWith("qcom")) return true;
+        String lastDiag = readSmallFile(new File(userDir(this), "last_diag.txt"));
+        if (lastDiag.toLowerCase(Locale.US).contains("adreno")) return true;
+        return !isMaliDevice(); // unknown GPU: keep Turbo visible (current behavior)
+    }
+
+    /** The custom driver auto mode would pick on this Mali device (PanVK preferred),
+     * or null when there is none / the device is not Mali. Mirrors the native pick. */
+    private VulkanDriverManager.CustomDriver maliAutoDriver() {
+        if (!isMaliDevice()) return null;
+        List<VulkanDriverManager.CustomDriver> all = VulkanDriverManager.list(this);
+        if (all.isEmpty()) return null;
+        for (VulkanDriverManager.CustomDriver d : all) {
+            String n = d.name.toLowerCase(Locale.US);
+            if (n.contains("panvk") || n.contains("panfrost") || n.contains("mali")) return d;
+        }
+        return all.get(0);
     }
 
     private boolean isLowRamDevice() {
@@ -249,6 +294,7 @@ public class Launcher extends Activity {
         hudBtn.setText(getString(R.string.setting_fps_hud, getString(hud ? R.string.opt_on : R.string.opt_off)));
         boolean turbo = p.getBoolean(PREF_ADRENO_TURBO, false);
         turboBtn.setText(getString(R.string.setting_turbo, getString(turbo ? R.string.opt_on : R.string.opt_off)));
+        turboBtn.setVisibility(isAdrenoDevice() ? View.VISIBLE : View.GONE);
         boolean perf = p.getBoolean(PREF_PERF_LOG, true);
         perfLogBtn.setText(getString(R.string.setting_perf_log, getString(perf ? R.string.opt_on : R.string.opt_off)));
 
@@ -280,7 +326,13 @@ public class Launcher extends Activity {
         tbdrSafeBtn.setText(getString(R.string.setting_tbdr_safe, getString(tbdrSafe ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "1.9.2");
-        dxvkBtn.setText(getString(R.string.setting_dxvk, getString("2.6.9".equals(dxvkVer) ? R.string.dxvk_269 : R.string.dxvk_192)));
+        int dxvkStr = R.string.dxvk_192;
+        if ("2.4.1".equals(dxvkVer)) dxvkStr = R.string.dxvk_241;
+        else if ("2.6.9".equals(dxvkVer)) dxvkStr = R.string.dxvk_269;
+        dxvkBtn.setText(getString(R.string.setting_dxvk, getString(dxvkStr)));
+
+        boolean gplOff = "off".equals(p.getString(PREF_DXVK_GPL, "auto"));
+        gplBtn.setText(getString(R.string.setting_dxvk_gpl, getString(gplOff ? R.string.opt_off : R.string.opt_auto)));
 
         String asyncMode = p.getString(PREF_DXVK_ASYNC, "gpl_async");
         int aStr = R.string.async_gpl;
@@ -326,6 +378,7 @@ public class Launcher extends Activity {
         long bytes = dirSize(jitCacheDir(this))
                 + dirSize(new File(u, "dxvk_cache"))
                 + dirSize(new File(u, "dxvk269_cache"))
+                + dirSize(new File(u, "dxvk241_cache"))
                 + dirSize(new File(u, "mesa_cache"))
                 + dirSize(new File(getCacheDir(), "mesa_cache"))
                 + dirSize(new File(u, "app_process64.dxvk-cache"))
@@ -335,6 +388,34 @@ public class Launcher extends Activity {
                 : String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
         clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, sz));
         clearJitBtn.setEnabled(bytes > 0L);
+    }
+
+    /** Shows what the last session actually ran (DXVK backend + Vulkan driver from
+     * last_diag.txt), or a warning when the custom driver failed to load. */
+    private void updateLastRunInfo() {
+        if (lastRunView == null) return;
+        File marker = new File(new File(getCacheDir(), "adrenotools"), "driver_failed.txt");
+        String failReason = readSmallFile(marker);
+        String lastDiag = readSmallFile(new File(userDir(this), "last_diag.txt"));
+        String drvLine = "", dxvkLine = "";
+        if (!lastDiag.isEmpty()) {
+            for (String line : lastDiag.split("\n")) {
+                if (line.startsWith("Vulkan driver:")) drvLine = line.trim();
+                else if (line.startsWith("DXVK:")) dxvkLine = line.trim();
+            }
+        }
+        if (!failReason.isEmpty()) {
+            lastRunView.setText(getString(R.string.drv_failed_warn, failReason));
+            lastRunView.setTextColor(Color.rgb(255, 120, 110));
+            lastRunView.setVisibility(View.VISIBLE);
+        } else if (!drvLine.isEmpty() || !dxvkLine.isEmpty()) {
+            lastRunView.setText(getString(R.string.last_run,
+                    dxvkLine.isEmpty() ? "?" : dxvkLine, drvLine.isEmpty() ? "?" : drvLine));
+            lastRunView.setTextColor(Color.rgb(164, 156, 154));
+            lastRunView.setVisibility(View.VISIBLE);
+        } else {
+            lastRunView.setVisibility(View.GONE);
+        }
     }
 
     private String readSmallFile(File f) {
@@ -369,6 +450,7 @@ public class Launcher extends Activity {
           .append(" tbdrSafe=").append(p.getBoolean(PREF_TBDR_SAFE, true))
           .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
+          .append(" gpl=").append(p.getString(PREF_DXVK_GPL, "auto"))
           .append(" vram=").append(p.getString(PREF_VRAM_MB, "auto"))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
@@ -570,6 +652,13 @@ public class Launcher extends Activity {
         status.setPadding(0, 0, 0, dp(8));
         col.addView(status);
 
+        lastRunView = new TextView(this);
+        lastRunView.setTextColor(Color.rgb(164, 156, 154));
+        lastRunView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        lastRunView.setPadding(0, 0, 0, dp(8));
+        lastRunView.setVisibility(View.GONE);
+        col.addView(lastRunView);
+
         bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
         bar.setVisibility(View.GONE);
@@ -706,7 +795,7 @@ public class Launcher extends Activity {
         shaderBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_SHADER_THREADS, "2");
-            String next = "2".equals(cur) ? "4" : "2";
+            String next = "2".equals(cur) ? "3" : "3".equals(cur) ? "4" : "2";
             p.edit().putString(PREF_SHADER_THREADS, next).apply();
             updateSettingButtons();
         });
@@ -772,7 +861,7 @@ public class Launcher extends Activity {
         dxvkBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_DXVK_VER, "1.9.2");
-            String next = "2.6.9".equals(cur) ? "1.9.2" : "2.6.9";
+            String next = "1.9.2".equals(cur) ? "2.4.1" : "2.4.1".equals(cur) ? "2.6.9" : "1.9.2";
             p.edit().putString(PREF_DXVK_VER, next).apply();
             updateSettingButtons();
         });
@@ -806,6 +895,20 @@ public class Launcher extends Activity {
         settingsRow7.addView(vramBtn, wp);
         settingsRow7.addView(rumbleBtn, wp);
         col.addView(settingsRow7);
+
+        LinearLayout settingsRow8 = new LinearLayout(this);
+        settingsRow8.setOrientation(LinearLayout.HORIZONTAL);
+        settingsRow8.setPadding(0, dp(6), 0, 0);
+        gplBtn = new Button(this);
+        gplBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            String cur = p.getString(PREF_DXVK_GPL, "auto");
+            String next = "auto".equals(cur) ? "off" : "auto";
+            p.edit().putString(PREF_DXVK_GPL, next).apply();
+            updateSettingButtons();
+        });
+        settingsRow8.addView(gplBtn, wp);
+        col.addView(settingsRow8);
         updateSettingButtons();
 
         LinearLayout toolsRow = new LinearLayout(this);
@@ -818,6 +921,7 @@ public class Launcher extends Activity {
                 deleteRecursive(jitCacheDir(this));
                 deleteRecursive(new File(u, "dxvk_cache"));
                 deleteRecursive(new File(u, "dxvk269_cache"));
+                deleteRecursive(new File(u, "dxvk241_cache"));
                 deleteRecursive(new File(u, "mesa_cache"));
                 deleteRecursive(new File(getCacheDir(), "mesa_cache"));
                 new File(u, "app_process64.dxvk-cache").delete();
@@ -850,6 +954,7 @@ public class Launcher extends Activity {
         sv.addView(col);
         setContentView(sv);
         refresh();
+        updateLastRunInfo();
         if (getIntent().getBooleanExtra("autostart", false) && GameImporter.installed(gameDir(this))) {
             startGame();
         }
@@ -859,6 +964,7 @@ public class Launcher extends Activity {
         super.onResume();
         updateJitCacheButton();
         updateSettingButtons();
+        updateLastRunInfo();
         if (play != null && importer == null) refresh();
     }
 
@@ -945,7 +1051,7 @@ public class Launcher extends Activity {
         i.putExtra("fps_cap", p.getInt(PREF_FPS, defaultFps()));
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
         i.putExtra("fps_hud", p.getBoolean(PREF_FPS_HUD, false));
-        i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
+        i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false) && isAdrenoDevice());
         i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
         i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "2"));
@@ -957,6 +1063,7 @@ public class Launcher extends Activity {
         String overrideDxvk = getIntent() != null ? getIntent().getStringExtra("dxvk_ver") : null;
         i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
+        i.putExtra("dxvk_gpl", p.getString(PREF_DXVK_GPL, "auto"));
         i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, "auto"));
         i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
         i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));

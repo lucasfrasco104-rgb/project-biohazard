@@ -30,6 +30,7 @@ void *re2GetVulkanInstanceProcAddr(void);
 const char *re2GetVulkanDriverSummary(void);
 const char *re2GetDetectedGpu(void);
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa);
+int hp_dxvk_backend_ver(void);
 const char *hp_dxvk_backend_name(void);
 void w64_user32_set_screen(int w, int h);
 void w64_user32_set_hz(int hz);
@@ -741,17 +742,24 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         w64_log("[android] FATAL: failed to load any DXVK backend");
         return 1;
     }
-    int is_dxvk_269 = (strstr(hp_dxvk_backend_name(), "2.6") != NULL);
-    if (is_dxvk_269) {
-        char c269[1200];
-        snprintf(c269, sizeof c269, "%s/dxvk269_cache", w64_userdir);
-        mkdirs(c269);
-        setenv("DXVK_STATE_CACHE_PATH", c269, 1);
+    int dxvk_ver_code = hp_dxvk_backend_ver();
+    int is_dxvk_269 = (dxvk_ver_code == 269);
+    int is_dxvk_241 = (dxvk_ver_code == 241);
+    if (is_dxvk_269 || is_dxvk_241) {
+        char c2x[1200];
+        snprintf(c2x, sizeof c2x, "%s/dxvk%d_cache", w64_userdir, dxvk_ver_code);
+        mkdirs(c2x);
+        setenv("DXVK_STATE_CACHE_PATH", c2x, 1);
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
     int async_on = (strcmp(async_mode, "off") != 0);
     int gpl_on = (strcmp(async_mode, "async") != 0);
+    /* GPL toggle (launcher pref dxvk_gpl): "0" forces Graphics Pipeline Library off
+     * even in gpl_async mode; anything else follows the async mode. */
+    const char *gpl_env = getenv("HP_DXVK_GPL");
+    int gpl_lib = gpl_on && !(gpl_env && strcmp(gpl_env, "0") == 0);
+    const char *gpl_str = (is_dxvk_269 || is_dxvk_241) ? (gpl_lib ? "on" : "off") : "n/a";
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
     setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_on) ? "1" : "0", 1);
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
@@ -771,16 +779,16 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "dxgi.maxFrameLatency = %d\n",
                 tbdr_safe ? "False" : "True",
                 frame_q);
-            if (is_dxvk_269) {
+            if (is_dxvk_269 || is_dxvk_241) {
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = %s\n"
                     "dxvk.enableAsync = %s\n"
                     "dxvk.gplAsyncCache = %s\n"
                     "dxvk.numCompilerThreads = %d\n"
                     "dxvk.minSwapchainLatency = %d\n",
-                    gpl_on ? "Auto" : "False",
+                    gpl_lib ? "Auto" : "False",
                     async_on ? "True" : "False",
-                    (async_on && gpl_on) ? "True" : "False",
+                    (async_on && gpl_lib) ? "True" : "False",
                     compiler_threads,
                     frame_q);
             }
@@ -828,8 +836,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
 
     /* Self-describing startup diagnostic header (also persisted for 1-Tap Copy Log). */
-    w64_log("[diag] GPU: %s | DXVK: %s | Async: %s | VRAM: %s | Rumble: %d",
-            re2GetDetectedGpu(), hp_dxvk_backend_name(), async_mode,
+    w64_log("[diag] GPU: %s | DXVK: %s | Async: %s | GPL: %s | VRAM: %s | Rumble: %d",
+            re2GetDetectedGpu(), hp_dxvk_backend_name(), async_mode, gpl_str,
             getenv("W64_VRAM_MB") && *getenv("W64_VRAM_MB") ? getenv("W64_VRAM_MB") : "auto",
             __atomic_load_n(&g_rumble_mode, __ATOMIC_RELAXED));
     w64_log("[diag] %s", re2GetVulkanDriverSummary());
@@ -849,8 +857,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(diagp, sizeof diagp, "%s/last_diag.txt", w64_userdir);
         FILE *df = fopen(diagp, "w");
         if (df) {
-            fprintf(df, "GPU: %s\n%s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v4\n",
-                    re2GetDetectedGpu(), re2GetVulkanDriverSummary(), g_sw, g_sh, preset, fps_cap);
+            fprintf(df, "GPU: %s\n%s\nDXVK: %s | GPL: %s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v4\n",
+                    re2GetDetectedGpu(), re2GetVulkanDriverSummary(), hp_dxvk_backend_name(), gpl_str, g_sw, g_sh, preset, fps_cap);
             fclose(df);
         }
     }

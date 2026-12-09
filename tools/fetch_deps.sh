@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fetch the pinned third-party sources used by the build into third_party/ (never committed):
 #   - dxvk-native (zlib, Direct3D 11 -> Vulkan) at tag native-1.9.2b
+#   - dxvk-gplasync (Ph42oN, DXVK 2.4.1 + GPLAsync) at release v2.4.1-1
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
@@ -23,6 +24,13 @@ fi
 if [ ! -d dxvk-gplall/.git ]; then
   git clone -q --depth 1 --branch GPLALL-master-2.6.9 https://github.com/Digger1955/dxvk-gplall.git dxvk-gplall
   echo "dxvk-gplall GPLALL-master-2.6.9"
+fi
+
+if [ ! -d dxvk-gplasync/.git ]; then
+  # Ph42oN/dxvk-gplasync (GitLab) release v2.4.1-1: DXVK 2.4.1 + GPLAsync (async, no low-latency).
+  # If tag v2.4.1-1 is not clonable, fetch the release tarball instead (see fork report §7).
+  git clone -q --depth 1 --branch v2.4.1-1 https://gitlab.com/Ph42oN/dxvk-gplasync.git dxvk-gplasync
+  echo "dxvk-gplasync v2.4.1-1"
 fi
 
 [ -d SDL3-3.2.12 ] || {

@@ -845,6 +845,8 @@ static void hp_plugin_save_pipeline_cache(void) {
 static const hp_dxvk_backend_t g_hp_backend = {
 #ifdef HP_DXVK_VER_269
     "2.6.9-gplall",
+#elif defined(HP_DXVK_VER_241)
+    "2.4.1-gplasync",
 #else
     "1.9.2",
 #endif

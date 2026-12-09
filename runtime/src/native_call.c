@@ -114,20 +114,52 @@ static int phdr_dxvk_cb(struct dl_phdr_info *info, size_t size, void *data)
     return 0;
 }
 
+/* Switchable DXVK backends: 1.9.2 (safe, no robustness2 requirement), 2.4.1 (GPLAsync,
+ * most compatible 2.x) and 2.6.9 (GPLALL). The fallback chain always ends at 1.9.2. */
+typedef struct { const char *ver; const char *so; int code; } hp_dxvk_choice_t;
+static const hp_dxvk_choice_t kDxvkBackends[] = {
+    { "1.9.2", "libhp_dxvk_192.so", 192 },
+    { "2.4.1", "libhp_dxvk_241.so", 241 },
+    { "2.6.9", "libhp_dxvk_269.so", 269 },
+};
+
+static const hp_dxvk_choice_t *hp_dxvk_pick_backend(const char *ver)
+{
+    if (ver) {
+        if (strstr(ver, "2.4") || strstr(ver, "241")) return &kDxvkBackends[1];
+        if (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")) return &kDxvkBackends[2];
+    }
+    return &kDxvkBackends[0];
+}
+
+/* Version code of the actually loaded backend (192 / 241 / 269, 0 if none).
+ * android_main.c uses it for per-version dxvk.conf and cache paths. */
+int hp_dxvk_backend_ver(void)
+{
+    if (!g_dxvk || !g_dxvk->name) return 0;
+    if (strstr(g_dxvk->name, "2.6")) return 269;
+    if (strstr(g_dxvk->name, "2.4")) return 241;
+    if (strstr(g_dxvk->name, "1.9")) return 192;
+    return 0;
+}
+
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
 {
     if (g_dxvk) return 0;
-    int want_269 = (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")));
-    const char *first = want_269 ? "libhp_dxvk_269.so" : "libhp_dxvk_192.so";
-    const char *fallback = want_269 ? "libhp_dxvk_192.so" : NULL;
+    const hp_dxvk_choice_t *want = hp_dxvk_pick_backend(ver);
+    const char *first = want->so;
+    const char *fallback = (want->code == 192) ? NULL : "libhp_dxvk_192.so";
 
     g_dxvk_dl = dlopen(first, RTLD_NOW | RTLD_LOCAL);
     if (!g_dxvk_dl) {
-        w64_log("[dxvk-loader] failed to load %s: %s", first, dlerror());
+        w64_log("[dxvk-loader] failed to load DXVK %s (%s): %s", want->ver, first, dlerror());
         if (fallback) {
-            w64_log("[dxvk-loader] falling back to %s", fallback);
+            w64_log("[dxvk-loader] falling back to DXVK 1.9.2 (%s)", fallback);
             g_dxvk_dl = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
         }
+    }
+    if (g_dxvk_dl && want->code != 192) {
+        w64_log("[dxvk-loader] requested DXVK %s", want->ver);
     }
     if (!g_dxvk_dl) {
         w64_log("[dxvk-loader] FATAL: no DXVK backend available (%s)", dlerror());

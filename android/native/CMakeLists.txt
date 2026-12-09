@@ -4,6 +4,7 @@ set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 option(W64_LAZY_JIT "Clean-room on-device Cranelift ARM64 JIT (zero lifted game code)" ON)
 set(DXVK_SOURCE "${ROOT}/build/dxvk-src" CACHE PATH "DXVK 1.9.2 prepared by gfx/dxvk/prepare.py + shaders.py")
 set(DXVK_269_SOURCE "${ROOT}/build/dxvk-269" CACHE PATH "DXVK 2.6.9 GPLALL prepared by gfx/dxvk/prepare_269.py")
+set(DXVK_241_SOURCE "${ROOT}/build/dxvk-241" CACHE PATH "DXVK 2.4.1 GPLAsync prepared by gfx/dxvk/prepare_241.py")
 set(RE2_JIT_LIB "${ROOT}/jit/target/aarch64-linux-android/release/libre2jit.a" CACHE FILEPATH "Cranelift ARM64 static library for Lazy JIT")
 
 # Ensure every shared library (SDL3, libmain, DXVK backends, adrenotools hooks) is 16-KiB ELF page aligned for Android 15+.
@@ -16,8 +17,11 @@ set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(${ROOT}/third_party/SDL3-3.2.12 sdl3)
 
-# Switchable DXVK shared backend plugins: libhp_dxvk_192.so + libhp_dxvk_269.so
+# Switchable DXVK shared backend plugins: libhp_dxvk_192.so + libhp_dxvk_241.so + libhp_dxvk_269.so
 add_subdirectory(${ROOT}/gfx/dxvk dxvk_192)
+if(EXISTS "${DXVK_241_SOURCE}/PREPARE_241_SHA256")
+  add_subdirectory(${ROOT}/gfx/dxvk_241 dxvk_241)
+endif()
 if(EXISTS "${DXVK_269_SOURCE}/PREPARE_269_SHA256")
   add_subdirectory(${ROOT}/gfx/dxvk_269 dxvk_269)
 endif()
