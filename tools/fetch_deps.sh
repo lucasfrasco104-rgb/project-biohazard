@@ -8,6 +8,8 @@
 #   - stb (public domain): stb_vorbis.c, needed by runtime/src/vorbis.c
 #     (upstream only worked because the author's local third_party had it;
 #     fetch_deps never fetched it, so a fresh build failed at 4/7)
+#   - DXVK header submodules (see below): Vulkan-Headers + SPIRV-Headers +
+#     mingw-directx-headers, populated at the pinned versions.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TP=$ROOT/third_party
@@ -42,6 +44,31 @@ if [ ! -d dxvk-gplasync/.git ]; then
   (cd dxvk-gplasync && git apply ../dxvk-gplasync-patches/patches/dxvk-gplasync-2.4-1.patch && git apply ../dxvk-gplasync-patches/patches/global-dxvk.conf.patch)
   echo "dxvk-gplasync v2.4.1-1"
 fi
+
+# DXVK header submodules (run 6 failed at 4/7 without them): the DXVK clones
+# above are shallow WITHOUT --recursive, so their include/vulkan
+# (KhronosGroup/Vulkan-Headers), include/spirv (KhronosGroup/SPIRV-Headers)
+# and include/native/directx (mingw-directx-headers) submodule dirs are
+# EMPTY. The build then falls back to the NDK's old Vulkan headers, which
+# lack VK_NV_raw_access_chains (needed by the gplasync patch:
+# VkPhysicalDeviceRawAccessChainsFeaturesNV — in Vulkan-Headers since 1.3.280,
+# Mar 2024), and <spirv/unified1/spirv.hpp> is missing entirely. Populate
+# them at the pinned versions (libdisplay-info is NOT needed: the prepare
+# scripts stub wsi_edid.cpp). dxvk-native has no submodules and needs none of
+# this (its 1.9.2 code takes Vulkan from the NDK and its spirv_include.h does
+# not use spirv.hpp).
+for d in dxvk-gplasync dxvk-gplall; do
+  if [ -d "$d/.git" ]; then
+    git -C "$d" submodule update --init --depth 1 include/vulkan include/spirv include/native/directx
+    echo "$d headers ready"
+  fi
+done
+# Fail fast if the pinned headers still lack what the gplasync patch needs
+# (a stale pin would otherwise fail cryptically at 4/7, 10 minutes later).
+for d in dxvk-gplasync dxvk-gplall; do
+  grep -q "VkPhysicalDeviceRawAccessChainsFeaturesNV" "$d/include/vulkan/include/vulkan/vulkan_core.h" || { echo "error: $d Vulkan-Headers lack VK_NV_raw_access_chains"; exit 1; }
+  [ -f "$d/include/spirv/include/spirv/unified1/spirv.hpp" ] || { echo "error: $d SPIRV-Headers missing spirv.hpp"; exit 1; }
+done
 
 [ -d SDL3-3.2.12 ] || {
   get https://github.com/libsdl-org/SDL/releases/download/release-3.2.12/SDL3-3.2.12.tar.gz dl/SDL3-3.2.12.tar.gz
