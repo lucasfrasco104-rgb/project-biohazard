@@ -417,6 +417,33 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
     return 0;
 }
 
+/* Swapchain-creation lock: RE Engine asks CreateSwapChain[ForHwnd] for
+ * 1920x1080 (its display-mode table index 0) while the Android surface is
+ * the launcher render size (W64_SCREEN, e.g. 852x384 at 480p). The 0.3.10
+ * phone test proved the mechanism: at 1080p (render == creation) the image
+ * fills the screen, at 480p the small render-sized frame sits in a corner
+ * of the creation-sized backbuffer. Rewriting Width/Height in the desc at
+ * creation makes the backbuffer the render size, so the frame fills the
+ * screen at every resolution. Same env vars as the ResizeBuffers lock:
+ * HP_DXVK_LOCK_SWAPCHAIN=0 disables, W64_SCREEN "WxH" is the render size;
+ * no valid value = no lock. DXGI_SWAP_CHAIN_DESC(1): Width +0, Height +4.
+ * Memory is identity-mapped, so the guest desc pointer is a host pointer. */
+static int hp_swapchain_lock_size(int *w, int *h)
+{
+    static int lock_init = 0, lock_on = 1, scr_w = 0, scr_h = 0;
+    if (!lock_init) {
+        lock_init = 1;
+        const char *le = getenv("HP_DXVK_LOCK_SWAPCHAIN");
+        if (le && *le && atoi(le) == 0) lock_on = 0;
+        const char *sc = getenv("W64_SCREEN");
+        if (sc && sscanf(sc, "%dx%d", &scr_w, &scr_h) != 2) { scr_w = 0; scr_h = 0; }
+    }
+    if (!lock_on || scr_w <= 0 || scr_h <= 0) return 0;
+    *w = scr_w;
+    *h = scr_h;
+    return 1;
+}
+
 void w64_native_call(CPU *c, uint64_t fn)
 {
     if (__builtin_expect(g_w64_prof_enabled, 0))
@@ -454,11 +481,31 @@ void w64_native_call(CPU *c, uint64_t fn)
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
                 rd32(A(2)), rd32(A(2) + 4), rd32(A(2) + 16), rd32(A(2) + 40), rd32(A(2) + 64), rd32(A(2) + 68), rd32(A(2) + 56),
                 (unsigned long long)rd64(A(2) + 48));
+        {
+            int lw, lh;
+            if (A(2) && hp_swapchain_lock_size(&lw, &lh) &&
+                    rd32(A(2)) != 0 && rd32(A(2) + 4) != 0 &&
+                    (rd32(A(2)) != (uint32_t)lw || rd32(A(2) + 4) != (uint32_t)lh)) {
+                w64_log("[dxgi] CreateSwapChain locked to %dx%d (requested %ux%u)", lw, lh, rd32(A(2)), rd32(A(2) + 4));
+                *(uint32_t *)(uintptr_t)A(2) = (uint32_t)lw;
+                *(uint32_t *)(uintptr_t)(A(2) + 4) = (uint32_t)lh;
+            }
+        }
         goto generic;
     case NK_CREATE_SC_HWND:     /* (this, device, hwnd, DXGI_SWAP_CHAIN_DESC1*, fullscreen desc*, output, out) */
         w64_log("[dxgi] CreateSwapChainForHwnd %#llx: %ux%u fmt %u, %u buffers, scaling %u, effect %u, flags %#x, fullscreen desc %s windowed %u",
                 (unsigned long long)A(2), rd32(A(3)), rd32(A(3) + 4), rd32(A(3) + 8), rd32(A(3) + 24), rd32(A(3) + 28),
                 rd32(A(3) + 32), rd32(A(3) + 40), A(4) ? "yes" : "no", A(4) ? rd32(A(4) + 16) : 1);
+        {
+            int lw, lh;
+            if (A(3) && hp_swapchain_lock_size(&lw, &lh) &&
+                    rd32(A(3)) != 0 && rd32(A(3) + 4) != 0 &&
+                    (rd32(A(3)) != (uint32_t)lw || rd32(A(3) + 4) != (uint32_t)lh)) {
+                w64_log("[dxgi] CreateSwapChainForHwnd locked to %dx%d (requested %ux%u)", lw, lh, rd32(A(3)), rd32(A(3) + 4));
+                *(uint32_t *)(uintptr_t)A(3) = (uint32_t)lw;
+                *(uint32_t *)(uintptr_t)(A(3) + 4) = (uint32_t)lh;
+            }
+        }
         goto generic;
     case NK_RESIZE_BUFFERS:     /* (this, count, w, h, fmt, flags) */
         w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x)", AU(1), AU(2), AU(3), AU(4), AU(5));
