@@ -102,7 +102,7 @@ extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_DESC_FIRST = 16,
-       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF };
+       NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF, NK_RS_VP };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
 // vtable index of a virtual method from its pointer-to-member (Itanium C++ ABI; AArch64 uses the
@@ -279,6 +279,48 @@ static void dump_rt(ID3D11DeviceContext* c) {
     tex->Release();
 }
 
+// ---- viewport diagnostic (0.3.12-mali1-diag): prove the size the game really draws ----------
+// The 0.3.11 phone test refuted the creation-size theory: backbuffer 852x384, yet the image
+// stays small in a corner. The open question is what the engine draws INSIDE the backbuffer,
+// and RSSetViewports is the last word on that. LOG ONLY, no behaviour change: remember the
+// first viewport set (x, y, w, h) and the extent of the render target bound at that moment
+// (same OMGetRenderTargets + GetDesc pattern as dump_rt above), and emit one [diag-vp] line
+// when either changes, plus one line at the first present (same values, so the phone log
+// answers the question even if the viewport never changes again).
+// How to read the answer: viewport ~378x170 on a 852x384 RT proves the fraction model
+// (render/display = 852/1920); a full 852x384 viewport points at an earlier copy.
+static float g_vp_x = 0, g_vp_y = 0, g_vp_w = 0, g_vp_h = 0;
+static unsigned g_vp_rtw = 0, g_vp_rth = 0;
+static int g_vp_seen = 0, g_vp_first_logged = 0;
+static void diag_vp_note(ID3D11DeviceContext* c, const D3D11_VIEWPORT* vps, UINT n) {
+    float x = 0, y = 0, w = 0, h = 0;
+    if (n && vps) { x = vps[0].TopLeftX; y = vps[0].TopLeftY; w = vps[0].Width; h = vps[0].Height; }
+    unsigned rtw = 0, rth = 0;
+    ID3D11RenderTargetView* rtv = nullptr;
+    c->OMGetRenderTargets(1, &rtv, nullptr);
+    if (rtv) {
+        ID3D11Resource* res = nullptr; rtv->GetResource(&res);
+        ID3D11Texture2D* tex = nullptr;
+        if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
+            D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+            rtw = d.Width; rth = d.Height;
+            tex->Release();
+        }
+        if (res) res->Release();
+        rtv->Release();
+    }
+    if (!g_vp_seen || x != g_vp_x || y != g_vp_y || w != g_vp_w || h != g_vp_h || rtw != g_vp_rtw || rth != g_vp_rth) {
+        g_vp_seen = 1;
+        g_vp_x = x; g_vp_y = y; g_vp_w = w; g_vp_h = h; g_vp_rtw = rtw; g_vp_rth = rth;
+        w64_log("[diag-vp] f%lu d%u viewport %.1f,%.1f %.1fx%.1f on RT %ux%u", g_frame, g_draw_no, x, y, w, h, rtw, rth);
+    }
+}
+static void diag_vp_first_present(void) {
+    if (!g_vp_seen || g_vp_first_logged) return;
+    g_vp_first_logged = 1;
+    w64_log("[diag-vp] first present: viewport %.1f,%.1f %.1fx%.1f on RT %ux%u", g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_vp_rtw, g_vp_rth);
+}
+
 // ---- HP_RESLOG: live D3D11 resource memory by kind ---------------------------------------------
 // Every created buffer/texture gets a private-data object whose last Release (when DXVK destroys
 // the resource) takes its estimated size off again; hp_reslog_report() logs the totals.
@@ -449,6 +491,11 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
         dump_rt(c);
         return r;
     }
+    case NK_RS_VP: {           // (this, NumViewports, pViewports): log-only, pass-through
+        uint64_t r = call();
+        diag_vp_note(c, reinterpret_cast<const D3D11_VIEWPORT*>(a[2]), uint32_t(a[1]));
+        return r;
+    }
     }
     return call();
 }
@@ -535,7 +582,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_REG4 },
         { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_REG4 },
         { vidx(&ID3D11DeviceContext::RSSetState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::RSSetViewports), NK_REG4 },
+        { vidx(&ID3D11DeviceContext::RSSetViewports), NK_RS_VP },  // [diag-vp] log-only (0.3.12)
         { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_REG4 },
         { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyResource), NK_REG4 },
@@ -788,6 +835,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     static unsigned long n, bad;
     n++;
     __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
+    if (n == 1) diag_vp_first_present();
     if (st && !(flags & DXGI_PRESENT_TEST)) {
         static uint64_t prev_t = 0;
         static float dts[150];
