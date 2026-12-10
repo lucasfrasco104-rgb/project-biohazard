@@ -321,7 +321,14 @@ public class Re7Activity extends SDLActivity {
                 else if (sw == 480) sh = 360;
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
-            mSurface.getHolder().setFixedSize(sw, sh);
+            // Do NOT call setFixedSize(sw, sh): it pinned the Vulkan layer to
+            // the render size, so SCALE_TO_WINDOW scaled the render buffer to
+            // a layer of the same size (a no-op) and the image stayed small
+            // in a corner at every resolution (0.3.10 diag: currentExtent ==
+            // render). The surface must follow the VIEW size (viewW x viewH);
+            // the game keeps rendering at sw x sh via W64_RENDER_SIZE and
+            // the native ResizeBuffers lock, and the compositor scales the
+            // buffer up to the layer.
             nativeSetenv("W64_RENDER_SIZE", sw + "x" + sh);
         }
     }

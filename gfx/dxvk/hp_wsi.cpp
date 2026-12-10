@@ -69,9 +69,13 @@ void hp_wsi_get_screen(uint32_t* w, uint32_t* h) { std::lock_guard<std::mutex> l
 void* hp_wsi_window_handle(void) { std::lock_guard<std::mutex> l(g_mu); return g_handle; }
 
 #ifdef __ANDROID__
-// The game's screen (render size): DXGI's output modes and the window size come from it, and
-// the surface buffers are given that size. Without it the surface could still report the
-// display size when the game starts, and the game then rendered into part of a bigger back buffer.
+// The game's screen (render size): DXGI's output modes and the window size come from it.
+// The surface buffers are NOT given this size: they follow the VIEW (window) size, and
+// the compositor scales the render buffer up to the layer. Giving the buffers the render
+// size pinned the Vulkan layer to the render size and made SCALE_TO_WINDOW a no-op
+// (0.3.10 diag: currentExtent == render). The game never renders "into part of a bigger
+// back buffer": the DXGI backbuffer is locked to the render size and DXVK blits it to
+// the view-sized swapchain image.
 static bool g_screen_fixed = false;
 static std::atomic<uint64_t> g_surface_gen{0};
 static void hp_wsi_notify_gate(void);
@@ -80,7 +84,12 @@ int hp_wsi_has_window(void) { std::lock_guard<std::mutex> l(g_mu); return g_wind
 void hp_wsi_set_screen(uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> l(g_mu);
     g_screen_w = w; g_screen_h = h; g_screen_fixed = true;
-    if (g_window) ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0);
+    // Buffer geometry follows the VIEW (window) size, not the render size:
+    // the compositor scales the smaller render buffer up to the layer
+    // (SCALE_TO_WINDOW). Giving the buffers the render size pinned the
+    // Vulkan layer to the render size and made the scaling a no-op
+    // (0.3.10 diag: currentExtent == render).
+    if (g_window) ANativeWindow_setBuffersGeometry(g_window, ANativeWindow_getWidth(g_window), ANativeWindow_getHeight(g_window), 0);
 }
 void hp_wsi_set_hz(uint32_t hz) {
     std::lock_guard<std::mutex> l(g_mu);
@@ -92,21 +101,24 @@ void* hp_wsi_set_window(ANativeWindow* window) {
         if (window == g_window) return g_handle;
         if (window) {
             ANativeWindow_acquire(window);
-            // Fill the window with the (smaller) render buffer: without this
-            // the compositor upscales preserving aspect, so a 640x360 render
-            // on a 2400x1080 (20:9) view pillarboxes. The view is already
-            // aspect-sized by the launcher, so scaling to the window is
-            // correct in every aspect mode (16:9/4:3 views are letterboxed
-            // to the right aspect; only aspect=full stretches, by ~25%).
-            // DIAG 0.3.10: capture + log the scaling call (logging only; the
-            // scaling + geometry calls below are unchanged).
+            // The layer must be the VIEW (window) size and the buffers must
+            // match it: the compositor scales the smaller render buffer up
+            // to the layer (SCALE_TO_WINDOW, set above), while the game
+            // keeps rendering at g_screen_w/h via the ResizeBuffers lock.
+            // Giving the window/buffers the render size pinned the Vulkan
+            // layer to the render size and made the scaling a no-op
+            // (0.3.10 diag: currentExtent == render, image small in a
+            // corner at every resolution). The view is already aspect-sized
+            // by the launcher, so scaling to the window is correct in every
+            // aspect mode (16:9/4:3 views are letterboxed to the right
+            // aspect; only aspect=full stretches, by ~25%).
+            // DIAG 0.3.10: capture + log the scaling call (logging only).
             int diag_magic = hp_diag_res_magic(window);
             int diag_w0 = ANativeWindow_getWidth(window);
             int diag_h0 = ANativeWindow_getHeight(window);
             int diag_rc = hp_native_window_set_scaling_mode(window, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
-            int diag_geom_rc = 0;
-            if (g_screen_fixed) diag_geom_rc = ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
-            else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+            int diag_geom_rc = ANativeWindow_setBuffersGeometry(window, diag_w0, diag_h0, 0);
+            if (!g_screen_fixed) { g_screen_w = (uint32_t)diag_w0; g_screen_h = (uint32_t)diag_h0; }
             int diag_w1 = ANativeWindow_getWidth(window);
             int diag_h1 = ANativeWindow_getHeight(window);
             hp_diag_res_log_set_window(window, diag_magic, diag_rc, diag_geom_rc, diag_w0, diag_h0, diag_w1, diag_h1, g_screen_w, g_screen_h);
