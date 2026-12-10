@@ -5,6 +5,9 @@
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
+#   - stb (public domain): stb_vorbis.c, needed by runtime/src/vorbis.c
+#     (upstream only worked because the author's local third_party had it;
+#     fetch_deps never fetched it, so a fresh build failed at 4/7)
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TP=$ROOT/third_party
@@ -60,6 +63,11 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
     echo "warning: could not fetch Turnip ZIP; building without bundled Turnip"
   fi
   rm -f "$TMPZIP"
+fi
+
+if [ ! -f stb/stb_vorbis.c ]; then
+  echo "fetch stb (stb_vorbis.c)"
+  git clone -q --depth 1 https://github.com/nothings/stb.git stb
 fi
 
 echo "third_party ready"
