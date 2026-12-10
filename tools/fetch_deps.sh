@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fetch the pinned third-party sources used by the build into third_party/ (never committed):
 #   - dxvk-native (zlib, Direct3D 11 -> Vulkan) at tag native-1.9.2b
-#   - dxvk-gplasync (Ph42oN, DXVK 2.4.1 + GPLAsync) at release v2.4.1-1
+#   - dxvk-gplasync: doitsujin/dxvk v2.4.1 + Ph42oN gplasync patches (GitLab tag v2.4.1-1)
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
@@ -30,9 +30,13 @@ if [ ! -d dxvk-gplall/.git ]; then
 fi
 
 if [ ! -d dxvk-gplasync/.git ]; then
-  # Ph42oN/dxvk-gplasync (GitLab) release v2.4.1-1: DXVK 2.4.1 + GPLAsync (async, no low-latency).
-  # If tag v2.4.1-1 is not clonable, fetch the release tarball instead (see fork report §7).
-  git clone -q --depth 1 --branch v2.4.1-1 https://gitlab.com/Ph42oN/dxvk-gplasync.git dxvk-gplasync
+  # Ph42oN/dxvk-gplasync (GitLab) is a PATCHES-ONLY repo (no src/): the real
+  # 2.4.1 source is doitsujin/dxvk v2.4.1, patched with Ph42oN's gplasync
+  # patches (see Ph42oN's build-gplasync.sh). Cloning Ph42oN alone as the
+  # source broke the build ("Missing dxvk-gplasync source").
+  git clone -q --depth 1 --branch v2.4.1 https://github.com/doitsujin/dxvk.git dxvk-gplasync
+  git clone -q --depth 1 --branch v2.4.1-1 https://gitlab.com/Ph42oN/dxvk-gplasync.git dxvk-gplasync-patches
+  (cd dxvk-gplasync && git apply ../dxvk-gplasync-patches/patches/dxvk-gplasync-2.4-1.patch && git apply ../dxvk-gplasync-patches/patches/global-dxvk.conf.patch)
   echo "dxvk-gplasync v2.4.1-1"
 fi
 

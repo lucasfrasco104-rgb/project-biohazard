@@ -134,9 +134,7 @@ replace(
         LONG                  lInitialCount,
         LONG                  lMaximumCount,
         LPCSTR                lpName) {
-/*
   dxvk::Logger::warn("CreateSemaphoreA not implemented.");
-*/
   return nullptr;
 }""",
     """extern "C" {
@@ -163,16 +161,12 @@ replace(
         HANDLE hSemaphore,
         LONG   lReleaseCount,
         LONG*  lpPreviousCount) {
-/*
   dxvk::Logger::warn("ReleaseSemaphore not implemented.");
-*/
   return FALSE;
 }
 
 inline BOOL SetEvent(HANDLE hEvent) {
-/*
   dxvk::Logger::warn("SetEvent not implemented.");
-*/
   return FALSE;
 }""",
     """inline BOOL ReleaseSemaphore(
@@ -195,9 +189,7 @@ inline BOOL SetEvent(HANDLE hEvent) {
 replace(
     "src/util/util_win32_compat.h",
     """inline BOOL CloseHandle(HANDLE hObject) {
-/*
   dxvk::Logger::warn("CloseHandle not implemented.");
-*/
   return FALSE;
 }""",
     """inline BOOL CloseHandle(HANDLE hObject) {
@@ -242,7 +234,9 @@ else:
     print("[dxvk-241] NOTE: wsi_edid.cpp has no parseColorimetryInfo, stub skipped")
 
 # 8. Android ANativeWindow surface-generation tracking in dxvk_presenter.h/.cpp
-# The m_surface member alignment differs between DXVK versions; try both forms.
+# The m_surface member alignment differs between DXVK versions; try all known forms.
+# 2.4.1 uses recreateSurface()/recreateSwapChain() (no createSurface()/createSwapChain()/
+# updateSwapChain()), so the generation is recorded where the surface is (re)created.
 replace_any(
     "src/dxvk/dxvk_presenter.h",
     [
@@ -252,6 +246,9 @@ replace_any(
         ("    VkSurfaceKHR m_surface = VK_NULL_HANDLE;",
          "    VkSurfaceKHR m_surface = VK_NULL_HANDLE;\n"
          "    uint64_t m_surfaceGen = 0;"),
+        ("    VkSurfaceKHR      m_surface     = VK_NULL_HANDLE;",
+         "    VkSurfaceKHR      m_surface     = VK_NULL_HANDLE;\n"
+         "    uint64_t          m_surfaceGen  = 0;"),
     ],
 )
 replace(
@@ -260,18 +257,15 @@ replace(
     '#include "dxvk_presenter.h"\n\n'
     'extern "C" uint64_t hp_wsi_surface_gen(void);',
 )
+# 2.4.1 has no createSurface()/createSwapChain() call sites: the surface is
+# (re)created in Presenter::recreateSurface(fn), so record the generation there.
 replace(
     "src/dxvk/dxvk_presenter.cpp",
-    "    if (m_surface) {\n      vr = createSwapChain();",
-    "    if (m_surface && m_surfaceGen != hp_wsi_surface_gen()) {\n"
-    "      destroySurface();\n"
-    "    }\n"
-    "    if (m_surface) {\n      vr = createSwapChain();",
-)
-replace(
-    "src/dxvk/dxvk_presenter.cpp",
-    "    if (!m_surface) {\n      vr = createSurface();",
-    "    if (!m_surface) {\n      m_surfaceGen = hp_wsi_surface_gen();\n      vr = createSurface();",
+    "    return fn(&m_surface);",
+    "    VkResult vr = fn(&m_surface);\n"
+    "    if (vr == VK_SUCCESS)\n"
+    "      m_surfaceGen = hp_wsi_surface_gen();\n"
+    "    return vr;",
 )
 replace(
     "src/dxvk/dxvk_presenter.cpp",
@@ -333,10 +327,13 @@ replace(
 )
 
 # 10. Android/ARM64: portable prefetch shim, 32 MiB chunk cap, AND thread-safety lock in import*Resource()
+# 2.4.1 has no <xmmintrin.h> include and no importBufferResource/importImageResource
+# entry points (added in a later DXVK), so those two are best-effort only.
 replace(
     "src/dxvk/dxvk_memory.cpp",
     "#include <xmmintrin.h>",
     "#if defined(__x86_64__) || defined(__i386__)\n#include <xmmintrin.h>\n#else\n#define _MM_HINT_T0 3\nstatic inline void _mm_prefetch(const char* p, int) { __builtin_prefetch(p, 0, 3); }\n#endif",
+    optional=True,
 )
 replace(
     "src/dxvk/dxvk_memory.cpp",
@@ -357,6 +354,7 @@ replace(
     const DxvkBufferImportInfo&       importInfo) {
     std::unique_lock lock(m_mutex);
     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);""",
+    optional=True,
 )
 replace(
     "src/dxvk/dxvk_memory.cpp",
@@ -371,6 +369,7 @@ replace(
           VkImage                     imageHandle) {
     std::unique_lock lock(m_mutex);
     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);""",
+    optional=True,
 )
 
 # 11. Single shared library: avoid duplicate Logger::s_instance between d3d11_main and dxgi_main
