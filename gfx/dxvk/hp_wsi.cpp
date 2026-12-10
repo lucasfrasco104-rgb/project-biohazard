@@ -17,6 +17,14 @@
 
 #ifdef __ANDROID__
 #include <android/native_window.h>
+// NATIVE_WINDOW_SCALING_MODE_* lives in AOSP system/window.h, which the NDK
+// does not expose: android/native_window.h only declares
+// ANativeWindow_setScalingMode(window, int32_t mode). Define the value we
+// need (1 = SCALE_TO_WINDOW: the buffer is scaled in both dimensions to
+// match the window size) ourselves, guarded in case an NDK ever defines it.
+#ifndef NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW
+#define NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW 1
+#endif
 #define VK_USE_PLATFORM_ANDROID_KHR
 #else
 #define VK_USE_PLATFORM_XLIB_KHR
