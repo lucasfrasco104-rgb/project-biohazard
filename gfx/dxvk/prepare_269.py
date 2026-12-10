@@ -19,6 +19,33 @@ dst.mkdir(parents=True)
 for sub in ("include", "src"):
     shutil.copytree(src / sub, dst / sub, symlinks=True)
 
+# 0. Overlay missing MinGW Windows/DirectX headers from dxvk-native.
+#    dxvk-gplall vendors NO include/native/* tree at all, yet its
+#    dxgi_include.h is just `#include <dxgi1_6.h>` and the d3d11/dxgi sources
+#    need the whole native tree; without this the 2.6.9 backend cannot compile
+#    (same latent gap as 2.4.1, which vendors native/ only up to dxgi1_5.h).
+#    Joshua-Ashton/dxvk-native vendors the full WIDL-generated MinGW header
+#    set, proven to compile with this NDK Clang (1.9.2 builds fine). Copy only
+#    files MISSING in dst, so this backend keeps its own headers where it has
+#    them. Nothing is committed: this only fills the ephemeral build dir in CI.
+def _overlay_native_headers(tag):
+    nsrc = src.parent / "dxvk-native" / "include" / "native"
+    ndst = dst / "include" / "native"
+    have = {p.relative_to(ndst) for p in ndst.rglob("*") if p.is_file()} if ndst.is_dir() else set()
+    want = {p.relative_to(nsrc) for p in nsrc.rglob("*") if p.is_file()} if nsrc.is_dir() else set()
+    missing = sorted(want - have)
+    if not missing:
+        return
+    if not nsrc.is_dir():
+        sys.exit(f"{tag}: missing native headers {[str(m) for m in missing[:3]]} and no dxvk-native checkout at {nsrc}")
+    for rel in missing:
+        target = ndst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(nsrc / rel, target)
+    print(f"[{tag}] overlaid {len(missing)} native header(s) from dxvk-native")
+
+_overlay_native_headers("dxvk-269")
+
 def replace(rel, old, new, optional=False):
     p = dst / rel
     t = p.read_text()
