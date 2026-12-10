@@ -399,7 +399,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let fn_addr = self.helper_ptr(HelperId::LockCmpxchg16b);
                 let id_v = self.b.ins().iconst(types::I32, i64::from(self.identity_mem));
                 self.b.ins().call_indirect(self.sig_x87, fn_addr, &[self.cpu, addr, id_v]);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x0005, 0, true); // se_jit_lock_cmpxchg16b: r0, r2 + flags
                 return Ok(Some(false));
             }
 
@@ -438,7 +438,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let f_v = self.b.ins().iconst(types::I32, flags as i64);
                 let s_v = self.b.ins().iconst(types::I32, esz as i64);
                 self.b.ins().call_indirect(self.sig_rep, fn_addr, &[self.cpu, f_v, s_v]);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x00C3, 0, true); // se_jit_rep_string SCAS/CMPS/LODS: r0, r1, r6, r7 + flags
                 return Ok(Some(false));
             }
 
@@ -1403,7 +1403,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let op_v = self.b.ins().iconst(types::I32, code as i64);
                     let id_v = self.b.ins().iconst(types::I32, i64::from(self.identity_mem));
                     self.b.ins().call_indirect(self.sig_x87_4, fn_addr, &[self.cpu, op_v, arg, id_v]);
-                    self.load_state_from_cpu();
+                    self.load_state_from_cpu_mask(0, 0, false); // se_jit_x87_op: no cpu state
                     return Ok(Some(false));
                 }
                 return Ok(None);

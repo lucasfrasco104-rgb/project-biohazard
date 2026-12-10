@@ -115,9 +115,10 @@ size_t w16len(const uint16_t *s) { size_t n = 0; if (s) while (s[n]) n++; return
 
 char *w16_to_utf8(const uint16_t *s, int len)
 {
-    if (!s) return strdup("");
+    if (!s) { char *e = strdup(""); if (!e) w64_fatal(NULL, "out of memory (w16_to_utf8)"); return e; }
     if (len < 0) len = (int)w16len(s);
     char *o = malloc((size_t)len * 3 + 1), *p = o;
+    if (!o) w64_fatal(NULL, "out of memory (w16_to_utf8)");
     for (int i = 0; i < len; i++) {
         uint32_t u = s[i];
         if (u >= 0xD800 && u < 0xDC00 && i + 1 < len && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
@@ -161,6 +162,7 @@ uint16_t *utf8_to_w16_dup(const char *s)
 {
     int n = utf8_to_w16(s, NULL, 0);
     uint16_t *o = malloc((size_t)n * 2);
+    if (!o) w64_fatal(NULL, "out of memory (utf8_to_w16_dup)");
     utf8_to_w16(s, o, n);
     return o;
 }
@@ -395,6 +397,7 @@ void w64_add_override(uint64_t va, w64_fn fn, const char *name)
 static void ht_build(void)
 {
     g_ht = calloc(HT_SIZE, sizeof *g_ht);
+    if (!g_ht) w64_fatal(NULL, "out of memory (hash table)");
     for (int m = 0; m < w64_nmodspecs; m++) {
         const recomp_entry_t *t = w64_modspecs[m].disp;
         for (uint32_t i = 0; i < *w64_modspecs[m].ndisp; i++) {
@@ -592,12 +595,22 @@ static int h_index(uint64_t h) { return (h & 3) || h / 4 >= HMAX ? -1 : (int)(h 
 void *w64_handle_get(uint64_t h, int type)
 {
     int i = h_index(h);
-    if (i < 0 || g_handles[i].type == H_FREE) return NULL;
-    if (type && g_handles[i].type != type) return NULL;
-    return g_handles[i].obj;
+    if (i < 0) return NULL;
+    pthread_mutex_lock(&g_h_mu);
+    void *o = (g_handles[i].type == H_FREE || (type && g_handles[i].type != type)) ? NULL : g_handles[i].obj;
+    pthread_mutex_unlock(&g_h_mu);
+    return o;
 }
 
-int w64_handle_type(uint64_t h) { int i = h_index(h); return i < 0 ? H_FREE : g_handles[i].type; }
+int w64_handle_type(uint64_t h)
+{
+    int i = h_index(h);
+    if (i < 0) return H_FREE;
+    pthread_mutex_lock(&g_h_mu);
+    int t = g_handles[i].type;
+    pthread_mutex_unlock(&g_h_mu);
+    return t;
+}
 
 void w64_handle_close(uint64_t h)
 {
@@ -626,6 +639,7 @@ void w64_thread_attach(CPU *c)
     uint8_t *stk = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (stk == MAP_FAILED) w64_fatal(NULL, "guest stack mmap failed");
     uint8_t *teb = calloc(1, TEB_SIZE);
+    if (!teb) w64_fatal(NULL, "out of memory (TEB)");
     uint64_t hi = (uint64_t)(uintptr_t)(stk + stack_sz), lo = (uint64_t)(uintptr_t)stk;
     memcpy(teb + TEB_STACK_BASE, &hi, 8);
     memcpy(teb + TEB_STACK_LIMIT, &lo, 8);
@@ -654,6 +668,7 @@ CPU *w64_cpu(void)
 {
     if (!t_cpu) {
         CPU *c = calloc(1, sizeof(CPU));
+        if (!c) w64_fatal(NULL, "out of memory (CPU)");
         w64_thread_attach(c);
         w64_modules_thread_attach(c);       /* TLS callbacks + DllMain(DLL_THREAD_ATTACH) */
     }
@@ -750,9 +765,11 @@ int w64_load(const char *gamedir)
 
     /* PEB: the fields the static CRT and common library code read directly */
     g_peb = calloc(1, 0x1000);
+    if (!g_peb) w64_fatal(NULL, "out of memory (PEB)");
     memcpy(g_peb + 0x10, &base, 8);          /* ImageBaseAddress */
     {
         uint8_t *pp = calloc(1, 0x800);      /* RTL_USER_PROCESS_PARAMETERS */
+        if (!pp) w64_fatal(NULL, "out of memory (process parameters)");
         uint32_t ml = 0x800;
         memcpy(pp, &ml, 4); memcpy(pp + 4, &ml, 4);
         static uint16_t img[] = u"C:\\Game\\re2.exe", cmd[] = u"\"C:\\Game\\re2.exe\"", cwd[] = u"C:\\Game\\";
@@ -763,6 +780,7 @@ int w64_load(const char *gamedir)
         l = (uint16_t)(sizeof cwd - 2); memcpy(pp + 0x38, &l, 2); l += 2; memcpy(pp + 0x3A, &l, 2); q = (uint64_t)(uintptr_t)cwd; memcpy(pp + 0x40, &q, 8);
         q = (uint64_t)(uintptr_t)pp; memcpy(g_peb + 0x20, &q, 8);
         uint8_t *ldr = calloc(1, 0x100);     /* PEB_LDR_DATA with empty module lists */
+        if (!ldr) w64_fatal(NULL, "out of memory (PEB loader data)");
         uint32_t len = 0x58, init = 1;
         memcpy(ldr, &len, 4); memcpy(ldr + 4, &init, 4);
         for (int k = 0; k < 3; k++) { q = (uint64_t)(uintptr_t)(ldr + 0x10 + 16 * k); memcpy(ldr + 0x10 + 16 * k, &q, 8); memcpy(ldr + 0x18 + 16 * k, &q, 8); }
@@ -787,6 +805,7 @@ int w64_load(const char *gamedir)
 static void *watchdog(void *arg)
 {
     int secs = (int)(intptr_t)arg;
+    if (secs < 1) secs = 1;
     for (;;) {
         sleep((unsigned)secs);
         { void w64_live_dump(void); if (getenv("W64_ALLOCLOG")) w64_live_dump(); }
@@ -887,6 +906,11 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_jit_stats(uint64_t *compiled_out, uint64_t *cached_out);
     w64_jit_stats(&jit_comp, &jit_cached);
 #endif
+    uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
+#ifdef W64_LAZY_JIT
+    extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
+    w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
+#endif
     if (jit_out) *jit_out = jit_comp;
     if (com_out) *com_out = com_n;
     long c0 = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
@@ -900,10 +924,11 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
                                 c0 > 0 ? c0 / 1000 : -1, c2 > 0 ? c2 / 1000 : -1, c7 > 0 ? c7 / 1000 : -1);
     if (tz > 0)
         snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
-    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu%s",
+    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,
-            (unsigned long long)com_n, extra);
+            (unsigned long long)com_n, (unsigned long long)l1_hits,
+            (unsigned long long)l1_miss, (unsigned long long)l1_slow, extra);
 }
 
 static void *profiler(void *arg)
@@ -1015,9 +1040,10 @@ static void *profiler(void *arg)
 
 int w64_run_entry(void)
 {
-    if (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) { g_w64_prof_enabled = 1; pthread_t th; pthread_create(&th, NULL, profiler, NULL); }
-    if (getenv("W64_WATCH")) { pthread_t th; pthread_create(&th, NULL, watchdog, (void *)(intptr_t)atoi(getenv("W64_WATCH"))); }
+    if (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) { g_w64_prof_enabled = 1; pthread_t th; if (pthread_create(&th, NULL, profiler, NULL) == 0) pthread_detach(th); }
+    if (getenv("W64_WATCH")) { pthread_t th; if (pthread_create(&th, NULL, watchdog, (void *)(intptr_t)atoi(getenv("W64_WATCH"))) == 0) pthread_detach(th); }
     CPU *c = calloc(1, sizeof(CPU));
+    if (!c) w64_fatal(NULL, "out of memory (CPU)");
     w64_thread_attach(c);
     if (w64_module_attach(&g_mods[0])) w64_fatal(c, "module initialisation failed");
     w64_log("[run] entry %#llx", (unsigned long long)w64_entry);

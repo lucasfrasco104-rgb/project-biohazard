@@ -140,7 +140,12 @@ static void ov_open_callbacks_(CPU *c)
     uint8_t *buf = malloc(cap);
     if (!buf) RET((uint32_t)-131);
     if (init_p && ibytes > 0) {
-        if ((size_t)ibytes > cap) { cap = (size_t)ibytes + 65536; buf = realloc(buf, cap); }
+        if ((size_t)ibytes > cap) {
+            cap = (size_t)ibytes + 65536;
+            uint8_t *nb = realloc(buf, cap);
+            if (!nb) { free(buf); RET((uint32_t)-131); }
+            buf = nb;
+        }
         memcpy(buf, (const void *)(uintptr_t)init_p, (size_t)ibytes);
         len = (size_t)ibytes;
     }
@@ -167,6 +172,7 @@ static void ov_open_callbacks_(CPU *c)
     }
     stb_vorbis_info si = stb_vorbis_get_info(v);
     ov_wrap_t *w = calloc(1, sizeof *w);
+    if (!w) { stb_vorbis_close(v); free(buf); RET((uint32_t)-131); }
     w->vf = vf;
     w->v = v;
     w->buf = buf;

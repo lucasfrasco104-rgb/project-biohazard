@@ -167,8 +167,24 @@ int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
     }
     hp_dxvk_get_backend_fn get_fn = (hp_dxvk_get_backend_fn)dlsym(g_dxvk_dl, "hp_dxvk_get_backend");
     if (!get_fn || !(g_dxvk = get_fn())) {
-        w64_log("[dxvk-loader] FATAL: hp_dxvk_get_backend missing");
-        return -1;
+        /* The .so loaded but exports no usable backend (corrupt/stale build):
+         * same fallback as a dlopen failure instead of a fatal startup abort. */
+        if (fallback) {
+            w64_log("[dxvk-loader] hp_dxvk_get_backend missing in DXVK %s, falling back to DXVK 1.9.2 (%s)",
+                    want->ver, fallback);
+            dlclose(g_dxvk_dl);
+            g_dxvk_dl = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
+            g_dxvk = NULL;
+            if (g_dxvk_dl)
+                get_fn = (hp_dxvk_get_backend_fn)dlsym(g_dxvk_dl, "hp_dxvk_get_backend");
+            if (!g_dxvk_dl || !get_fn || !(g_dxvk = get_fn())) {
+                w64_log("[dxvk-loader] FATAL: no DXVK backend available (%s)", dlerror());
+                return -1;
+            }
+        } else {
+            w64_log("[dxvk-loader] FATAL: hp_dxvk_get_backend missing");
+            return -1;
+        }
     }
     hp_host_api_t host;
     memset(&host, 0, sizeof host);

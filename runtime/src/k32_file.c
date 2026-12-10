@@ -197,6 +197,19 @@ static int lowmem(void)
     return e && atoi(e) != 0;
 #endif
 }
+/* L4: saturating append -- the old `o += snprintf(...)` kept adding the
+ * WOULD-BE length even after `out` was full, so `o` ran past `sizeof out`
+ * and the next write (or the final fwrite(out, 1, o, f)) read out of bounds.
+ * Returns the new offset, capped at cap; out stays NUL-terminated. */
+static size_t app(char *out, size_t o, size_t cap, const char *s)
+{
+    if (o >= cap) return cap;
+    size_t n = strlen(s), avail = cap - o;
+    size_t w = n < avail ? n : avail - 1;
+    memcpy(out + o, s, w);
+    out[o + w] = 0;
+    return o + w;
+}
 static void settings_defaults(const char *path)
 {
     /* values forced on every start; none of them is in the game's settings menu */
@@ -223,14 +236,14 @@ static void settings_defaults(const char *path)
             char want[128];
             snprintf(want, sizeof want, "%s %s%s", keys[k][0], keys[k][1], eol);
             if (strncmp(line, want, len) || strlen(want) != len) changed = 1;
-            o += (size_t)snprintf(out + o, sizeof out - o, "%s", want);
+            o = app(out, o, sizeof out, want);
             done[k] = 1;
         } else if (o + len < sizeof out) { memcpy(out + o, line, len); o += len; }
         line += len;
     }
-    if (o && out[o - 1] != '\n') o += (size_t)snprintf(out + o, sizeof out - o, "%s", eol);
+    if (o && out[o - 1] != '\n') o = app(out, o, sizeof out, eol);
     for (int k = 0; keys[k][0]; k++)
-        if (!done[k]) { o += (size_t)snprintf(out + o, sizeof out - o, "%s %s%s", keys[k][0], keys[k][1], eol); changed = 1; }
+        if (!done[k]) { char want[128]; snprintf(want, sizeof want, "%s %s%s", keys[k][0], keys[k][1], eol); o = app(out, o, sizeof out, want); changed = 1; }
     if (!changed) return;
     mkdirs_for(path);
     f = fopen(path, "wb");
@@ -240,13 +253,47 @@ static void settings_defaults(const char *path)
     w64_log("[lowmem] %s: texture_scale_big 0.5, curve_resolution 2.5, soundeffect_cache 64 MB, antialias 0", path);
 }
 
+/* Copy fd -> fd: copy_file_range(2) first (zero-copy on local filesystems),
+ * 256 KiB read/write loop as fallback (emulated/FUSE storage rejects
+ * copy_file_range with EINVAL/EXDEV). Both fds keep their offsets, so the
+ * fallback resumes exactly where a partial copy_file_range stopped.
+ * Returns 0 on success, -1 on error (errno set). Short writes are errors. */
+static int copy_fd(int in, int out)
+{
+#ifdef __linux__
+    int cfr_ok = 0;
+    for (;;) {
+        ssize_t n = copy_file_range(in, NULL, out, NULL, 1u << 20, 0);
+        if (n == 0) return 0;
+        if (n > 0) { cfr_ok = 1; continue; }
+        if (errno == EINTR) continue;
+        if (!cfr_ok && (errno == EINVAL || errno == EXDEV || errno == ENOSYS ||
+                        errno == EOPNOTSUPP || errno == EPERM)) break;
+        return -1;
+    }
+#endif
+    char buf[256 * 1024];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(out, buf + off, (size_t)n - off);
+            if (w < 0) { if (errno == EINTR) continue; return -1; }
+            off += (size_t)w;
+        }
+    }
+    return n < 0 ? -1 : 0;
+}
+
 static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint32_t flags)
 {
     size_t pl = strlen(path);
     (void)pl; (void)access;
     if (!strcasecmp(path + (strlen(path) > 4 ? strlen(path) - 4 : 0), "/nul") ) {
         int fd = open("/dev/null", O_RDWR);
-        fobj_t *o = calloc(1, sizeof *o); o->fd = fd;
+        fobj_t *o = calloc(1, sizeof *o);
+        if (!o) { close(fd); w64_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return INVALID_HANDLE; }
+        o->fd = fd;
         return w64_handle_new(H_FILE, o);
     }
     struct stat st;
@@ -255,7 +302,9 @@ static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint
         if (!(flags & 0x02000000)) { w64_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE; }   /* BACKUP_SEMANTICS */
         int fd = open(path, O_RDONLY | O_DIRECTORY);
         if (fd < 0) { w64_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
-        fobj_t *o = calloc(1, sizeof *o); o->fd = fd; o->is_dir = 1; snprintf(o->path, sizeof o->path, "%s", path);
+        fobj_t *o = calloc(1, sizeof *o);
+        if (!o) { close(fd); w64_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return INVALID_HANDLE; }
+        o->fd = fd; o->is_dir = 1; snprintf(o->path, sizeof o->path, "%s", path);
         return w64_handle_new(H_FILE, o);
     }
     int wr = (access & 0x40000000) || (access & 0x10000000) || (access & 0x2) || (access & 0x4);
@@ -272,8 +321,14 @@ static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint
                 FILE *src = fopen(path, "rb");
                 FILE *dst = src ? fopen(ov_buf, "wb") : NULL;
                 if (src && dst) {
-                    char cbuf[8192]; size_t cn;
-                    while ((cn = fread(cbuf, 1, sizeof cbuf, src)) > 0) fwrite(cbuf, 1, cn, dst);
+                    /* A failed copy must fail the open: a truncated overlay
+                     * would hand the game a corrupt file as if it were whole. */
+                    if (copy_fd(fileno(src), fileno(dst)) != 0) {
+                        int e = errno;
+                        fclose(src); fclose(dst); unlink(ov_buf);
+                        w64_set_last_error(errno_to_win(e));
+                        return INVALID_HANDLE;
+                    }
                 }
                 if (dst) fclose(dst);
                 if (src) fclose(src);
@@ -294,7 +349,9 @@ static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint
     int fd = open(path, of | O_CLOEXEC, 0666);
     if (fd < 0 && (of & O_ACCMODE) == O_RDWR && errno == EACCES) fd = open(path, (of & ~O_ACCMODE) | O_RDONLY | O_CLOEXEC, 0666);
     if (fd < 0) { w64_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
-    fobj_t *o = calloc(1, sizeof *o); o->fd = fd; snprintf(o->path, sizeof o->path, "%s", path);
+    fobj_t *o = calloc(1, sizeof *o);
+    if (!o) { close(fd); w64_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return INVALID_HANDLE; }
+    o->fd = fd; snprintf(o->path, sizeof o->path, "%s", path);
     w64_set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
     if (w64_trace) w64_log("[file] open %s -> fd %d", path, fd);
     return w64_handle_new(H_FILE, o);
@@ -322,6 +379,66 @@ static void CreateFileA_(CPU *c)
     RET(open_file(p, AU(1), AU(4), AU(5)));
 }
 
+/* Looped I/O: a single read()/write() on emulated storage (FUSE) or under
+ * signal delivery may transfer fewer bytes than requested. The old code
+ * returned that short count as success, so the game could see a truncated
+ * .pak chunk as EOF mid-stream. Helpers loop until the request is complete,
+ * EOF, or an error; they return the byte count and set *err to errno (0 when
+ * the short count is a clean EOF). A partial count with *err set means the
+ * transfer died mid-way: the caller reports the bytes got so far. */
+static ssize_t read_full(int fd, void *buf, size_t n, int *err)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    *err = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r < 0) { if (errno == EINTR) continue; if (!got) *err = errno; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+static ssize_t pread_full(int fd, void *buf, size_t n, off_t off, int *err)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    *err = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
+        if (r < 0) { if (errno == EINTR) continue; if (!got) *err = errno; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+static ssize_t write_full(int fd, const void *buf, size_t n, int *err)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t got = 0;
+    *err = 0;
+    while (got < n) {
+        ssize_t r = write(fd, p + got, n - got);
+        if (r < 0) { if (errno == EINTR) continue; if (!got) *err = errno; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+static ssize_t pwrite_full(int fd, const void *buf, size_t n, off_t off, int *err)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t got = 0;
+    *err = 0;
+    while (got < n) {
+        ssize_t r = pwrite(fd, p + got, n - got, off + (off_t)got);
+        if (r < 0) { if (errno == EINTR) continue; if (!got) *err = errno; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+
 extern void w64_event_signal(uint64_t h);
 static void ReadFile_(CPU *c)
 {
@@ -329,18 +446,19 @@ static void ReadFile_(CPU *c)
     if (!o) { w64_set_last_error(ERROR_INVALID_HANDLE); RET(0); }
     uint64_t ov = A(4);
     ssize_t n;
+    int err = 0;
     if (ov) {
         off_t off = (off_t)(rd32(ov + 16) | ((uint64_t)rd32(ov + 20) << 32));
-        n = pread(o->fd, AP(1), AU(2), off);
-        if (n >= 0) {
+        n = pread_full(o->fd, AP(1), AU(2), off, &err);
+        if (!err && n >= 0) {
             wr64(ov, 0); wr64(ov + 8, (uint64_t)n);
             uint64_t hev = rd64(ov + 24) & ~1ull;
             if (hev) w64_event_signal(hev);
         }
     } else {
-        n = read(o->fd, AP(1), AU(2));
+        n = read_full(o->fd, AP(1), AU(2), &err);
     }
-    if (n < 0) { w64_set_last_error(errno_to_win(errno)); if (A(3)) wr32(A(3), 0); RET(0); }
+    if (err) { w64_set_last_error(errno_to_win(err)); if (A(3)) wr32(A(3), 0); RET(0); }
     if (A(3)) wr32(A(3), (uint32_t)n);
     if (ov && n == 0 && AU(2)) { w64_set_last_error(38 /* ERROR_HANDLE_EOF */); RET(0); }
     RET(1);
@@ -378,16 +496,19 @@ static void WriteFile_(CPU *c)
         n = AU(2);
     } else if (ov) {
         off_t off = (off_t)(rd32(ov + 16) | ((uint64_t)rd32(ov + 20) << 32));
-        n = pwrite(o->fd, AP(1), AU(2), off);
+        int err = 0;
+        n = pwrite_full(o->fd, AP(1), AU(2), off, &err);
+        if (err) { w64_set_last_error(errno_to_win(err)); if (A(3)) wr32(A(3), (uint32_t)n); RET(0); }
         if (n >= 0) {
             wr64(ov, 0); wr64(ov + 8, (uint64_t)n);
             uint64_t hev = rd64(ov + 24) & ~1ull;
             if (hev) w64_event_signal(hev);
         }
     } else {
-        n = write(o->fd, AP(1), AU(2));
+        int err = 0;
+        n = write_full(o->fd, AP(1), AU(2), &err);
+        if (err) { w64_set_last_error(errno_to_win(err)); if (A(3)) wr32(A(3), (uint32_t)n); RET(0); }
     }
-    if (n < 0) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     if (A(3)) wr32(A(3), (uint32_t)n);
     RET(1);
 }
@@ -520,12 +641,21 @@ static void CreateFileMappingW_(CPU *c)
 {
     fobj_t *o = fobj(A(0));
     mapobj_t *m = calloc(1, sizeof *m);
+    if (!m) { w64_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); RET(0); }
     m->fd = o ? o->fd : -1;
     m->size = ((uint64_t)AU(3) << 32) | AU(4);
     m->prot = AU(2);
     if (m->fd >= 0 && m->size) {
         struct stat st;
-        if (!fstat(m->fd, &st) && (uint64_t)st.st_size < m->size && (m->prot & 0x04)) if (ftruncate(m->fd, (off_t)m->size)) {}
+        if (!fstat(m->fd, &st) && (uint64_t)st.st_size < m->size && (m->prot & 0x04)) {
+            if (ftruncate(m->fd, (off_t)m->size) != 0) {
+                w64_log("[file] CreateFileMapping: cannot extend file to %llu: %s",
+                        (unsigned long long)m->size, strerror(errno));
+                free(m);
+                w64_set_last_error(errno_to_win(errno));
+                RET(0);
+            }
+        }
     }
     RET(w64_handle_new(H_MAPPING, m));
 }
@@ -543,7 +673,7 @@ static void MapViewOfFile_(CPU *c)
                          : mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) RET(0);
     pthread_mutex_lock(&g_view_mu);
-    if (g_nview == g_capview) { g_capview = g_capview ? g_capview * 2 : 64; g_views = realloc(g_views, sizeof *g_views * (size_t)g_capview); }
+    if (g_nview == g_capview) { int ncap = g_capview ? g_capview * 2 : 64; view_t *nv = realloc(g_views, sizeof *nv * (size_t)ncap); if (!nv) { munmap(p, n); pthread_mutex_unlock(&g_view_mu); RET(0); } g_views = nv; g_capview = ncap; }
     g_views[g_nview++] = (view_t){ (uintptr_t)p, n };
     pthread_mutex_unlock(&g_view_mu);
     RET((uintptr_t)p);
@@ -648,8 +778,7 @@ static void CopyFileExW_(CPU *c)
     if ((AU(5) & 1) && access(b, F_OK) == 0) { close(in); w64_set_last_error(ERROR_FILE_EXISTS); RET(0); }
     int out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (out < 0) { close(in); w64_set_last_error(errno_to_win(errno)); RET(0); }
-    char buf[65536]; ssize_t n;
-    while ((n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) break;
+    if (copy_fd(in, out) != 0) { int e = errno; close(in); close(out); unlink(b); w64_set_last_error(errno_to_win(e)); RET(0); }
     close(in); close(out);
     RET(1);
 }
@@ -689,6 +818,7 @@ static uint64_t find_first(const char *win, uint8_t *data)
     char p[1024];
     w64_host_path(win, p, sizeof p);
     findobj_t *f = calloc(1, sizeof *f);
+    if (!f) { w64_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return INVALID_HANDLE; }
     char *sl = strrchr(p, '/');
     if (sl) { *sl = 0; snprintf(f->dir, sizeof f->dir, "%s", p[0] ? p : "/"); snprintf(f->pat, sizeof f->pat, "%s", sl + 1); }
     else { snprintf(f->dir, sizeof f->dir, "."); snprintf(f->pat, sizeof f->pat, "%s", p); }
@@ -1024,8 +1154,7 @@ static void CopyFileW_(CPU *c)
     if (AU(2) && access(b, F_OK) == 0) { close(in); w64_set_last_error(ERROR_FILE_EXISTS); RET(0); }
     int out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (out < 0) { close(in); w64_set_last_error(errno_to_win(errno)); RET(0); }
-    char buf[65536]; ssize_t n;
-    while ((n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) break;
+    if (copy_fd(in, out) != 0) { int e = errno; close(in); close(out); unlink(b); w64_set_last_error(errno_to_win(e)); RET(0); }
     close(in); close(out);
     RET(1);
 }

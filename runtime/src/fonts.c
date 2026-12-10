@@ -52,11 +52,13 @@ static int write_renamed(const char *src, const char *dst, const char *const str
     if (n < 12 || n > (64 << 20)) { fclose(f); return -1; }
     size_t cap = (size_t)n + 4096;
     uint8_t *b = calloc(1, cap);
+    if (!b) { fclose(f); return -1; }
     if (fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return -1; }
     fclose(f);
     uint32_t ver = be32(b);
     if (ver != 0x00010000u && ver != 0x74727565u /* 'true' */ && ver != 0x4F54544Fu /* 'OTTO' */) { free(b); return -1; }
     uint16_t nt = be16(b + 4);
+    if (nt > (n - 12) / 16) { free(b); return -1; }   /* table would run past the file */
     uint8_t *rec = NULL;
     for (int i = 0; i < nt; i++)
         if (!memcmp(b + 12 + 16 * i, "name", 4)) rec = b + 12 + 16 * i;

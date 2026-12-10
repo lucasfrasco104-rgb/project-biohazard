@@ -56,6 +56,23 @@ static int g_nfree, g_capfree;
 static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_arena_live;
 
+/* H6: cap on live arena bytes (RAM minus a reserve for the rest of the
+ * process, or W64_ARENA_CAP_MB). Without it the 48 GB memfd arena
+ * overcommits until a first touch faults SIGBUS and the process dies with
+ * no graceful failure; with the cap, arena_alloc returns NULL and the
+ * existing fallbacks run (heap_alloc -> malloc, VirtualAlloc_ ->
+ * ERROR_NOT_ENOUGH_MEMORY). */
+static uint64_t g_arena_cap; /* bytes */
+static uint64_t arena_cap(void)
+{
+    if (g_arena_cap) return g_arena_cap;
+    const char *e = getenv("W64_ARENA_CAP_MB");
+    if (e && atoi(e) > 0) return g_arena_cap = (uint64_t)atoi(e) << 20;
+    uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+    g_arena_cap = ram > (1536ull << 20) ? ram - (1536ull << 20) : ram / 2;
+    return g_arena_cap;
+}
+
 static int arena_on(void)
 {
     if (g_arena_state) return g_arena_state > 0;
@@ -80,6 +97,7 @@ static int arena_on(void)
                     if (GRAN - off) munmap(a + ARENA, GRAN - off);
                     g_arena = a; g_arena_off = off; g_arena_fd = fd; g_arena_state = 1;
                     g_capfree = 1024; g_free = malloc(sizeof *g_free * (size_t)g_capfree);
+                    if (!g_free) { munmap(a, ARENA); close(fd); g_arena = NULL; g_arena_state = -1; w64_log("[lowmem] memfd arena unavailable (free-list malloc failed)"); pthread_mutex_unlock(&g_arena_mu); return 0; }
                     g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
                     w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
                 }
@@ -113,6 +131,14 @@ static void *arena_alloc(size_t bytes)
 {
     uint64_t need = (bytes + GRAN - 1) / GRAN;
     pthread_mutex_lock(&g_arena_mu);
+    if (g_arena_live + need * GRAN > arena_cap()) {
+        pthread_mutex_unlock(&g_arena_mu);
+        w64_log("[lowmem] arena cap hit: live %llu MB, cap %llu MB, want %llu MB",
+                (unsigned long long)(g_arena_live >> 20),
+                (unsigned long long)(arena_cap() >> 20),
+                (unsigned long long)((need * GRAN) >> 20));
+        return NULL;
+    }
     for (int i = 0; i < g_nfree; i++)
         if (g_free[i].len >= need) {
             uint64_t st = g_free[i].start;
@@ -128,12 +154,21 @@ static void *arena_alloc(size_t bytes)
 static void arena_free(void *p, size_t bytes)
 {
     uint64_t st = (uint64_t)((uint8_t *)p - g_arena) / GRAN, len = (bytes + GRAN - 1) / GRAN;
-    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + st * GRAN), (off_t)(len * GRAN));
+    if (fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + st * GRAN), (off_t)(len * GRAN)) != 0)
+        w64_log("[lowmem] punch-hole failed (%s) off=%llu len=%llu",
+                strerror(errno),
+                (unsigned long long)(g_arena_off + st * GRAN),
+                (unsigned long long)(len * GRAN));
     pthread_mutex_lock(&g_arena_mu);
     g_arena_live -= len * GRAN;
     int i = 0;
     while (i < g_nfree && g_free[i].start < st) i++;
-    if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof *g_free * (size_t)g_capfree); }
+    if (g_nfree + 1 > g_capfree) {
+        g_capfree *= 2;
+        struct run *ng = realloc(g_free, sizeof *g_free * (size_t)g_capfree);
+        if (!ng) { w64_log("[lowmem] arena free-list realloc failed, leaking %llu granules of VA", (unsigned long long)len); pthread_mutex_unlock(&g_arena_mu); return; }
+        g_free = ng;
+    }
     memmove(&g_free[i + 1], &g_free[i], sizeof *g_free * (size_t)(g_nfree - i));
     g_free[i].start = st; g_free[i].len = len; g_nfree++;
     if (i + 1 < g_nfree && g_free[i].start + g_free[i].len == g_free[i + 1].start) {
@@ -330,6 +365,7 @@ static void VirtualAlloc_(CPU *c)
     if (g_alloclog && g_alloclog != (size_t)-1 && size >= g_alloclog)
         w64_log("[alloc]   -> %p..%p type %#x", p, (void *)((uint8_t *)p + size), type);
     vreg_t *r = malloc(sizeof *r);
+    if (!r) { if (in_arena(p)) arena_free(p, size); else munmap(p, size); w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     r->base = (uint64_t)(uintptr_t)p; r->size = size;
     w64_vmem_live += size;
     pthread_mutex_lock(&g_vmu);
@@ -348,7 +384,11 @@ static void VirtualFree_(CPU *c)
         if (sz) {
             if (in_arena((void *)(uintptr_t)a0)) {
                 uint64_t off = g_arena_off + (a0 - (uint64_t)(uintptr_t)g_arena);
-                fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)sz);
+                if (fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)sz) != 0)
+                    w64_log("[lowmem] punch-hole failed (%s) off=%llu len=%llu",
+                            strerror(errno),
+                            (unsigned long long)off,
+                            (unsigned long long)sz);
             } else {
                 madvise((void *)(uintptr_t)a0, sz, MADV_DONTNEED);
             }
@@ -905,6 +945,7 @@ static wobj_t *wobj_alloc(int kind)
     wobj_t *o = NULL;
     if (posix_memalign((void **)&o, 64, sizeof *o) != 0 || !o) o = calloc(1, sizeof *o);
     else memset(o, 0, sizeof *o);
+    if (!o) w64_fatal(NULL, "out of memory (wobj)");
     o->kind = kind;
     pthread_mutex_init(&o->mu, NULL);
     pthread_cond_init(&o->cv, NULL);
@@ -1411,7 +1452,7 @@ static void *thread_main(void *arg)
         nice_val = t->obj->want_nice;
     }
     pthread_mutex_unlock(&t->obj->mu);
-    if (apply_nice) setpriority(PRIO_PROCESS, 0, nice_val);
+    if (apply_nice && setpriority(PRIO_PROCESS, 0, nice_val) != 0) w64_log("[thread] setpriority(%d) failed: %s", nice_val, strerror(errno));
     t_thr = t;
     w64_preset_tid = t->tid;
     CPU *c = w64_cpu();          /* guest stack, TEB, TLS, DLL_THREAD_ATTACH callbacks */
@@ -1422,8 +1463,9 @@ static void *thread_main(void *arg)
     fls_run_callbacks(c);
     w64_thread_detach();
     pthread_mutex_lock(&t->obj->mu);
+    t->obj->code = t->exit_code;   /* L17: code BEFORE exited -- a waiter that sees
+                                    * exited==1 must already see the final code */
     t->obj->exited = 1;
-    t->obj->code = t->exit_code;
     wobj_wake_unlock(t->obj, 1, 1);
     t_thr = NULL;
     free(t);
@@ -1433,6 +1475,7 @@ static void *thread_main(void *arg)
 static void CreateThread_(CPU *c)
 {
     thr_t *t = calloc(1, sizeof *t);
+    if (!t) { w64_log("[thread] CreateThread: out of memory"); RET(0); }
     t->start = A(2); t->param = A(3); t->tid = w64_alloc_tid();
     t->obj = wobj_alloc(H_THREAD);
     t->obj->tid = t->tid;
@@ -1453,6 +1496,20 @@ static void CreateThread_(CPU *c)
     if (w64_trace) w64_log("[thread] start %#llx param %#llx", (unsigned long long)t->start, (unsigned long long)t->param);
     RET(h);
 }
+/* H7/H9/M9: one checked pthread_create for every threadpool/timer/wait
+ * site. A failed create used to be ignored while counters (pending) had
+ * already been bumped or a pthread_t was detached uninitialised, which hangs
+ * WaitForThreadpoolWorkCallbacks_ forever or detaches a garbage thread id.
+ * Returns 0 on success, the error number otherwise; callers undo their own
+ * registration on failure. Log prefix unified to [thread]. */
+static int w64_pthread_create_checked(pthread_t *th, const pthread_attr_t *at,
+                                      void *(*fn)(void *), void *arg, const char *what)
+{
+    int perr = pthread_create(th, at, fn, arg);
+    if (perr) w64_log("[thread] %s: pthread_create failed: err=%d (%s)", what, perr, strerror(perr));
+    return perr;
+}
+
 /* ---- thread pool timers: a host thread per timer calls fn(instance, context, timer) ---- */
 typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_t due_ns; uint32_t period; int armed, closing, running; pthread_t th; } tptimer_t;
 static void *tptimer_main(void *arg)
@@ -1485,10 +1542,17 @@ static void *tptimer_main(void *arg)
 static void CreateThreadpoolTimer_(CPU *c)
 {
     tptimer_t *t = calloc(1, sizeof *t);
+    if (!t) RET(0);
     t->fn = A(0); t->ctx = A(1);
     pthread_mutex_init(&t->m, NULL); pthread_cond_init(&t->cv, NULL);
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_create(&t->th, &at, tptimer_main, t);
+    if (w64_pthread_create_checked(&t->th, &at, tptimer_main, t, "CreateThreadpoolTimer") != 0) {
+        pthread_attr_destroy(&at);
+        pthread_mutex_destroy(&t->m); pthread_cond_destroy(&t->cv);
+        free(t);
+        RET(0);
+    }
+    pthread_attr_destroy(&at);
     RET((uintptr_t)t);
 }
 static void SetThreadpoolTimer_(CPU *c)                  /* (timer, FILETIME *due, period ms, window) */
@@ -1693,7 +1757,7 @@ static void SetThreadPriority_(CPU *c)
     uint64_t h = A(0);
     int nice_val = win_prio_to_nice(AI(1));
     if (h == (uint64_t)-2) {
-        setpriority(PRIO_PROCESS, 0, nice_val);
+        if (setpriority(PRIO_PROCESS, 0, nice_val) != 0) w64_log("[thread] setpriority(%d) failed: %s", nice_val, strerror(errno));
         RET(1);
     }
     wobj_t *o = wobj(h);
@@ -1703,13 +1767,24 @@ static void SetThreadPriority_(CPU *c)
     o->has_nice = 1;
     pid_t ktid = o->linux_tid;
     pthread_mutex_unlock(&o->mu);
-    if (ktid > 0) setpriority(PRIO_PROCESS, (id_t)ktid, nice_val);
+    if (ktid > 0 && setpriority(PRIO_PROCESS, (id_t)ktid, nice_val) != 0) w64_log("[thread] setpriority(%d) failed: %s", nice_val, strerror(errno));
     RET(1);
 }
 static void Sleep_(CPU *c)
 {
     uint32_t ms = AU(0);
-    if (ms == 0) sched_yield(); else usleep((useconds_t)ms * 1000);
+    /* L15 (Sleep_ only): the old `usleep((useconds_t)ms * 1000)` wrapped the
+     * 32-bit multiplication -- e.g. Sleep(5000) slept ~705 ms. nanosleep with
+     * 64-bit math, retrying on EINTR; INFINITE sleeps forever in 1 s chunks
+     * (same pattern SleepEx_ already uses). */
+    if (ms == 0) sched_yield();
+    else if (ms == INFINITE_) { for (;;) sleep(1000); }
+    else {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(ms / 1000);
+        ts.tv_nsec = (long)((ms % 1000) * 1000000u);
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
     RETV();
 }
 
@@ -1721,7 +1796,7 @@ static uint64_t tls_slot_addr(uint32_t i)
     uint64_t teb = (uint64_t)(uintptr_t)w64_teb;
     if (i < 64) return teb + TEB_TLS_SLOTS + 8 * i;
     uint64_t ex = rd64(teb + TEB_TLS_EXP);
-    if (!ex) { ex = (uint64_t)(uintptr_t)calloc(1024, 8); wr64(teb + TEB_TLS_EXP, ex); }
+    if (!ex) { ex = (uint64_t)(uintptr_t)calloc(1024, 8); if (!ex) w64_fatal(NULL, "out of memory (TLS expansion)"); wr64(teb + TEB_TLS_EXP, ex); }
     return ex + 8 * (uint64_t)(i - 64);
 }
 static void TlsAlloc_(CPU *c)
@@ -1732,7 +1807,11 @@ static void TlsAlloc_(CPU *c)
     pthread_mutex_unlock(&g_tls_mu);
     RET(0xFFFFFFFFu);
 }
-static void TlsFree_(CPU *c) { uint32_t i = AU(0); if (i < 1088) g_tls_used[i] = 0; RET(1); }
+static void TlsFree_(CPU *c) {
+    uint32_t i = AU(0);
+    if (i < 1088) { pthread_mutex_lock(&g_tls_mu); g_tls_used[i] = 0; pthread_mutex_unlock(&g_tls_mu); }
+    RET(1);
+}
 static void TlsGetValue_(CPU *c) { uint32_t i = AU(0); w64_set_last_error(0); RET(i < 1088 ? rd64(tls_slot_addr(i)) : 0); }
 static void TlsSetValue_(CPU *c) { uint32_t i = AU(0); if (i >= 1088) RET(0); wr64(tls_slot_addr(i), A(1)); RET(1); }
 
@@ -1744,7 +1823,11 @@ static void FlsAlloc_(CPU *c)
     pthread_mutex_unlock(&g_fls_mu);
     RET(0xFFFFFFFFu);
 }
-static void FlsFree_(CPU *c) { uint32_t i = AU(0); if (i < FLS_MAX) { g_fls_used[i] = 0; g_fls_cb[i] = 0; } RET(1); }
+static void FlsFree_(CPU *c) {
+    uint32_t i = AU(0);
+    if (i < FLS_MAX) { pthread_mutex_lock(&g_fls_mu); g_fls_used[i] = 0; g_fls_cb[i] = 0; pthread_mutex_unlock(&g_fls_mu); }
+    RET(1);
+}
 static void FlsGetValue_(CPU *c) { uint32_t i = AU(0); RET(i < FLS_MAX ? t_fls[i] : 0); }
 static void FlsSetValue_(CPU *c) { uint32_t i = AU(0); if (i >= FLS_MAX) RET(0); t_fls[i] = A(1); RET(1); }
 
@@ -1837,7 +1920,7 @@ static void wtimer_disarm_handle(uint64_t h)
 static void *wtimer_dispatch_main(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -12);
+    if (setpriority(PRIO_PROCESS, 0, -12) != 0) w64_log("[thread] wtimer setpriority(-12) failed: %s", strerror(errno));
     pthread_mutex_lock(&g_wtim_mu);
     for (;;) {
         uint64_t now = w64_now_ns();
@@ -1892,8 +1975,9 @@ static void wtimer_ensure_started_locked(void)
     pthread_cond_init(&g_wtim_cv, &ca);
     pthread_condattr_destroy(&ca);
     pthread_t th;
-    pthread_create(&th, NULL, wtimer_dispatch_main, NULL);
-    pthread_detach(th);
+    if (w64_pthread_create_checked(&th, NULL, wtimer_dispatch_main, NULL, "wtimer_dispatch") == 0) pthread_detach(th);
+    /* On failure the dispatch thread never starts and timers stay unarmed
+     * (logged above) instead of detaching a garbage pthread_t. */
 }
 
 static void create_wtimer(CPU *c, int manual)
@@ -1920,6 +2004,7 @@ static void SetWaitableTimer_(CPU *c)
     uint64_t h = A(0);
     wobj_t *o = wobj(h);
     if (!o) RET(0);
+    if (!A(1)) { w64_set_last_error(87 /* ERROR_INVALID_PARAMETER */); RET(0); }
     int64_t due = (int64_t)rd64(A(1));
     event_reset_fast(o);
     uint64_t now = w64_now_ns(), target;
@@ -1964,9 +2049,13 @@ static void *rwait_main(void *arg)
 static void RegisterWaitForSingleObject_(CPU *c)
 {
     rwait_t *w = calloc(1, sizeof *w);
+    if (!w) RET(0);
     w->h = A(1); w->cb = A(2); w->ctx = A(3); w->ms = AU(4); w->flags = (uint32_t)w64_arg(c, 5);
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th; pthread_create(&th, &at, rwait_main, w); pthread_detach(th);
+    pthread_t th;
+    if (w64_pthread_create_checked(&th, &at, rwait_main, w, "RegisterWaitForSingleObject") == 0) pthread_detach(th);
+    else { pthread_attr_destroy(&at); free(w); RET(0); }   /* fail the call: no thread, no callback */
+    pthread_attr_destroy(&at);
     wr64(A(0), (uint64_t)(uintptr_t)w);
     RET(1);
 }
@@ -1990,9 +2079,13 @@ static void CreateTimerQueue_(CPU *c) { RET(0x7E0Eull); }
 static void CreateTimerQueueTimer_(CPU *c)
 {
     tqt_t *t = calloc(1, sizeof *t);
+    if (!t) RET(0);
     t->cb = A(2); t->prm = A(3); t->due = (uint32_t)w64_arg(c, 4); t->period = (uint32_t)w64_arg(c, 5);
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th; pthread_create(&th, &at, tqt_main, t); pthread_detach(th);
+    pthread_t th;
+    if (w64_pthread_create_checked(&th, &at, tqt_main, t, "CreateTimerQueueTimer") == 0) pthread_detach(th);
+    else { pthread_attr_destroy(&at); free(t); RET(0); }   /* fail the call: no thread, no callback */
+    pthread_attr_destroy(&at);
     wr64(A(0), (uint64_t)(uintptr_t)t);
     RET(1);
 }
@@ -2024,6 +2117,7 @@ static void *tp_main(void *arg)
 static void CreateThreadpoolWork_(CPU *c)
 {
     tpw_t *w = calloc(1, sizeof *w);
+    if (!w) RET(0);
     w->cb = A(0); w->ctx = A(1);
     pthread_mutex_init(&w->m, NULL); pthread_cond_init(&w->cv, NULL);
     RET((uintptr_t)w);
@@ -2036,7 +2130,14 @@ static void SubmitThreadpoolWork_(CPU *c)
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_create(&th, &at, tp_main, w);
+    int perr = w64_pthread_create_checked(&th, &at, tp_main, w, "SubmitThreadpoolWork");
+    pthread_attr_destroy(&at);
+    if (perr) {
+        pthread_mutex_lock(&w->m);
+        w->pending--;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->m);
+    }
     RETV();
 }
 static void WaitForThreadpoolWorkCallbacks_(CPU *c)

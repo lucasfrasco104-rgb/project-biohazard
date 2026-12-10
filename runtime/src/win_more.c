@@ -52,6 +52,7 @@ static void Ok1b_(CPU *c) { RET(1); }
 static uint64_t bstr_alloc(const uint16_t *src, uint32_t nchars)
 {
     uint8_t *b = malloc(4 + (size_t)nchars * 2 + 2);
+    if (!b) return 0;
     uint32_t bytes = nchars * 2;
     memcpy(b, &bytes, 4);
     if (src) memcpy(b + 4, src, bytes); else memset(b + 4, 0, bytes);
@@ -172,6 +173,7 @@ static void WindowsCreateString_(CPU *c)
     if (!out) RET(0x80070057u);
     if (!len || !src) { wr64(out, 0); RET(0); }
     w64_hstr_t *h = malloc(sizeof(w64_hstr_t) + ((size_t)len + 1) * 2);
+    if (!h) RET(0x8007000Eu /* E_OUTOFMEMORY */);
     uint16_t *buf = (uint16_t *)(h + 1);
     memcpy(buf, src, (size_t)len * 2);
     buf[len] = 0;
@@ -204,6 +206,7 @@ static void WindowsDuplicateString_(CPU *c)
     if (!out) RET(0x80070057u);
     if (!h) { wr64(out, 0); RET(0); }
     w64_hstr_t *n = malloc(sizeof(w64_hstr_t) + ((size_t)h->len + 1) * 2);
+    if (!n) RET(0x8007000Eu /* E_OUTOFMEMORY */);
     uint16_t *buf = (uint16_t *)(n + 1);
     memcpy(buf, h->ptr, (size_t)h->len * 2);
     buf[h->len] = 0;

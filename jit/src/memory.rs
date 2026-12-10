@@ -109,7 +109,17 @@ unsafe fn region_ptr(c: *mut SeCpu, addr: u64, size: usize, write: bool) -> *mut
 #[inline]
 unsafe fn mem_ptr_flex(c: *mut SeCpu, addr: u64, size: usize, write: bool, identity: bool) -> *mut u8 {
     if identity {
-        if addr < 0x10000 {
+        /* H4 (alignment only): the identity path used to accept any address
+         * >= 64 KiB as a host pointer, and the atomic helpers cast it
+         * straight to AtomicU16/32/64 -- a misaligned atomic is UB/SIGBUS
+         * on ARM64. All mem_ptr_flex callers are LOCK atomics (1/2/4/8/16
+         * bytes) or the H3 return-address push (8 bytes), so requiring
+         * natural alignment here cannot reject a legal unaligned x86 access
+         * (plain loads/stores go through region_ptr, not here). The
+         * guest-range part of H4 (guest_range_contains) is NOT included:
+         * that helper does not exist in the repo and the annex does not
+         * implement it -- retained, see the manifest. */
+        if addr < 0x10000 || (addr as usize) % size.max(1) != 0 {
             (*c).error = SE_MEMORY;
             return core::ptr::null_mut();
         }
@@ -477,6 +487,21 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
     disp(c, target)
 }
 
+/// Like `nt_dispatch_one`, but the caller already probed the table and missed:
+/// skip the second probe for the same target and go straight to
+/// `c->dispatch(c, target)`. (If another thread compiled the target in the
+/// meantime, `dispatch` re-probes via `w64_jit_dispatch` -> `w64_jit_call`,
+/// so the call still lands -- just through the slow bridge that one time.)
+#[inline]
+unsafe fn nt_dispatch_one_known_miss(c: *mut SeCpu, target: u64) -> i32 {
+    let Some(disp) = (*c).dispatch else {
+        (*c).rip = target;
+        (*c).error = SE_TARGET;
+        return SE_TARGET;
+    };
+    disp(c, target)
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
@@ -507,13 +532,20 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
         return SE_STEPS;
     }
     let new_rsp = cpu.r[4].wrapping_sub(8);
+    /* H3: validate RSP before writing the return address: a corrupted RSP
+     * used to fault SIGSEGV/SIGBUS natively inside the JIT instead of
+     * returning SE_MEMORY like the cold path (se_jit_call_guest). */
+    let p = mem_ptr_flex(c, new_rsp, 8, true, /*identity=*/ true);
+    if p.is_null() { return cpu.error; } /* SE_MEMORY, without touching invalid memory */
+    core::ptr::write_unaligned(p as *mut u64, resume);
     cpu.r[4] = new_rsp;
-    core::ptr::write_unaligned(new_rsp as *mut u64, resume);
     cpu.call_depth += 1;
     let rc = if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
         invoke_jit(c, target, func, has_eh)
     } else {
-        nt_dispatch_one(c, target, resume, new_rsp)
+        // Lookup already missed once above; do not probe the table a second
+        // time for the same target (see nt_dispatch_one_known_miss).
+        nt_dispatch_one_known_miss(c, target)
     };
     if rc == SE_OK && cpu.rip == resume {
         cpu.call_depth -= 1;
@@ -534,8 +566,12 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
         return SE_STEPS;
     }
     let new_rsp = cpu.r[4].wrapping_sub(8);
+    /* H3: validate RSP before writing the return address (see
+     * se_jit_call_nt_direct above). */
+    let p = mem_ptr_flex(c, new_rsp, 8, true, /*identity=*/ true);
+    if p.is_null() { return cpu.error; } /* SE_MEMORY, without touching invalid memory */
+    core::ptr::write_unaligned(p as *mut u64, resume);
     cpu.r[4] = new_rsp;
-    core::ptr::write_unaligned(new_rsp as *mut u64, resume);
 
     cpu.call_depth += 1;
     let rc = nt_dispatch_one(c, target, resume, new_rsp);

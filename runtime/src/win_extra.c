@@ -439,6 +439,7 @@ static void SHGetKnownFolderPath_(CPU *c)
     mkdir(hp, 0777);
     int n = utf8_to_w16(p, NULL, 0);
     uint16_t *w = malloc((size_t)n * 2);
+    if (!w) { wr64(A(3), 0); RET(0x8007000Eu /* E_OUTOFMEMORY */); }
     utf8_to_w16(p, w, n);
     wr64(A(3), (uint64_t)(uintptr_t)w);
     RET(0);
@@ -458,13 +459,22 @@ static void reg_save(void)
     char t[1110]; snprintf(t, sizeof t, "%s.tmp", p);
     FILE *f = fopen(t, "wb");
     if (!f) return;
+    /* One big stdio buffer instead of the 4 KiB default: reg_save rewrites
+     * the whole table after every change, as ~7 tiny fwrites per value. */
+    setvbuf(f, NULL, _IOFBF, 65536);
+    int ok = 1;
     for (int i = 0; i < g_nreg; i++) {
         uint32_t kl = (uint32_t)strlen(g_reg[i].key), nl = (uint32_t)strlen(g_reg[i].name);
-        fwrite(&kl, 4, 1, f); fwrite(g_reg[i].key, 1, kl, f);
-        fwrite(&nl, 4, 1, f); fwrite(g_reg[i].name, 1, nl, f);
-        fwrite(&g_reg[i].type, 4, 1, f); fwrite(&g_reg[i].size, 4, 1, f); fwrite(g_reg[i].data, 1, g_reg[i].size, f);
+        ok &= fwrite(&kl, 4, 1, f) == 1; ok &= fwrite(g_reg[i].key, 1, kl, f) == kl;
+        ok &= fwrite(&nl, 4, 1, f) == 1; ok &= fwrite(g_reg[i].name, 1, nl, f) == nl;
+        ok &= fwrite(&g_reg[i].type, 4, 1, f) == 1; ok &= fwrite(&g_reg[i].size, 4, 1, f) == 1;
+        ok &= fwrite(g_reg[i].data, 1, g_reg[i].size, f) == g_reg[i].size;
+        if (!ok) break;
     }
-    fclose(f);
+    if (fclose(f) != 0) ok = 0;
+    /* Never rename a truncated tmp over the good registry.dat (disk full):
+     * keep the old file and drop the tmp instead. */
+    if (!ok) { remove(t); return; }
     rename(t, p);
 }
 static void reg_load(void)
@@ -478,12 +488,12 @@ static void reg_load(void)
     for (;;) {
         uint32_t kl, nl, ty, sz;
         if (fread(&kl, 4, 1, f) != 1 || kl > 4096) break;
-        char *k = calloc(1, kl + 1); if (fread(k, 1, kl, f) != kl) break;
+        char *k = calloc(1, kl + 1); if (!k) break; if (fread(k, 1, kl, f) != kl) break;
         if (fread(&nl, 4, 1, f) != 1 || nl > 4096) break;
-        char *n = calloc(1, nl + 1); if (fread(n, 1, nl, f) != nl) break;
+        char *n = calloc(1, nl + 1); if (!n) break; if (fread(n, 1, nl, f) != nl) break;
         if (fread(&ty, 4, 1, f) != 1 || fread(&sz, 4, 1, f) != 1 || sz > (64u << 20)) break;
-        uint8_t *d = malloc(sz ? sz : 1); if (fread(d, 1, sz, f) != sz) break;
-        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        uint8_t *d = malloc(sz ? sz : 1); if (!d) break; if (fread(d, 1, sz, f) != sz) break;
+        if (g_nreg == g_capreg) { int ncap = g_capreg ? g_capreg * 2 : 64; regval_t *ng = realloc(g_reg, sizeof *ng * (size_t)ncap); if (!ng) break; g_reg = ng; g_capreg = ncap; }
         g_reg[g_nreg++] = (regval_t){ k, n, ty, sz, d };
     }
     fclose(f);
@@ -508,7 +518,7 @@ static int key_path(uint64_t h, const char *sub, char *out)
     size_t l = strlen(out); while (l && out[l - 1] == '\\') out[--l] = 0;
     return 0;
 }
-static uint64_t key_open(const char *path) { regkey_t *k = calloc(1, sizeof *k); snprintf(k->path, sizeof k->path, "%s", path); return w64_handle_new(H_OTHER, k); }
+static uint64_t key_open(const char *path) { regkey_t *k = calloc(1, sizeof *k); if (!k) return 0; snprintf(k->path, sizeof k->path, "%s", path); return w64_handle_new(H_OTHER, k); }
 static int key_exists(const char *path)
 {
     size_t l = strlen(path);
@@ -583,7 +593,7 @@ static void reg_set(CPU *c, int wide)
     const uint8_t *d = (const uint8_t *)(uintptr_t)w64_arg(c, 4);
     regval_t *v = val_find(path, n);
     if (!v) {
-        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        if (g_nreg == g_capreg) { int ncap = g_capreg ? g_capreg * 2 : 64; regval_t *ng = realloc(g_reg, sizeof *ng * (size_t)ncap); if (!ng) { free(n); pthread_mutex_unlock(&g_reg_mu); RET(8 /* ERROR_NOT_ENOUGH_MEMORY */); } g_reg = ng; g_capreg = ncap; }
         v = &g_reg[g_nreg++];
         v->key = strdup(path); v->name = n; v->data = NULL;
     } else free(n);
@@ -600,7 +610,7 @@ void w64_reg_default(const char *key, const char *name, uint32_t type, const voi
 {
     pthread_mutex_lock(&g_reg_mu); reg_load();
     if (!val_find(key, name)) {
-        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        if (g_nreg == g_capreg) { int ncap = g_capreg ? g_capreg * 2 : 64; regval_t *ng = realloc(g_reg, sizeof *ng * (size_t)ncap); if (!ng) { pthread_mutex_unlock(&g_reg_mu); return; } g_reg = ng; g_capreg = ncap; }
         regval_t *v = &g_reg[g_nreg++];
         v->key = strdup(key); v->name = strdup(name); v->type = type; v->size = size;
         v->data = malloc(size ? size : 1); memcpy(v->data, data, size);
@@ -615,7 +625,7 @@ void w64_reg_force(const char *key, const char *name, uint32_t type, const void 
     pthread_mutex_lock(&g_reg_mu); reg_load();
     regval_t *v = val_find(key, name);
     if (!v) {
-        if (g_nreg == g_capreg) { g_capreg = g_capreg ? g_capreg * 2 : 64; g_reg = realloc(g_reg, sizeof *g_reg * (size_t)g_capreg); }
+        if (g_nreg == g_capreg) { int ncap = g_capreg ? g_capreg * 2 : 64; regval_t *ng = realloc(g_reg, sizeof *ng * (size_t)ncap); if (!ng) { pthread_mutex_unlock(&g_reg_mu); return; } g_reg = ng; g_capreg = ncap; }
         v = &g_reg[g_nreg++]; v->key = strdup(key); v->name = strdup(name); v->data = NULL;
     }
     free(v->data);

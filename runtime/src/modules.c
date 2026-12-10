@@ -68,40 +68,75 @@ static int map_module(w64_module_t *m, const char *gamedir)
     int fd = open(path, O_RDONLY);
     if (fd < 0) { w64_log("[mod] cannot open %s: %s", path, strerror(errno)); return -1; }
     struct stat st;
-    fstat(fd, &st);
-    uint8_t *f = malloc((size_t)st.st_size);
-    if (!f || read(fd, f, (size_t)st.st_size) != st.st_size) { close(fd); free(f); return -1; }
+    if (fstat(fd, &st) != 0 || st.st_size < 64) { close(fd); return -1; }
+    size_t fsize = (size_t)st.st_size;
+    /* Map the file instead of malloc+read: the old code did one malloc of the
+     * whole image (~142 MiB for re7.exe) plus a single read() — a short read
+     * (signal/FUSE) failed the whole boot, and the file lived twice in RAM
+     * (heap copy + mapped image). A MAP_PRIVATE mapping is page-cache backed,
+     * faults in only the pages the section copy touches, and needs no heap.
+     * Falls back to a looped read when mmap is unavailable. */
+    uint8_t *f = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    int f_is_map = (f != MAP_FAILED);
+    if (!f_is_map) {
+        f = malloc(fsize);
+        if (!f) { close(fd); return -1; }
+        size_t got = 0;
+        while (got < fsize) {
+            ssize_t n = read(fd, f + got, fsize - got);
+            if (n < 0) { if (errno == EINTR) continue; close(fd); free(f); return -1; }
+            if (n == 0) { close(fd); free(f); return -1; }   /* short file: fail, don't boot truncated */
+            got += (size_t)n;
+        }
+    }
     close(fd);
+#define UNMAP_FILE() do { if (f_is_map) munmap(f, fsize); else free(f); } while (0)
+/* H5: every offset/size read from the PE header must be validated against
+ * the file size before use (a truncated copy of re7.exe used to OOB-read the
+ * heap and OOB-write outside the image mapping at boot). Adapted to the
+ * mmap-based loader: cleanup is UNMAP_FILE() (fd already closed). */
+#define NEED(off, n) do { if ((uint64_t)(off) + (n) > (uint64_t)st.st_size) { UNMAP_FILE(); return -1; } } while (0)
     uint32_t pe; memcpy(&pe, f + 0x3c, 4);
+    NEED(pe, 24 + 112);                       /* PE sig + COFF + optional header minimum + data dirs */
     uint16_t magic; memcpy(&magic, f + pe + 24, 2);
-    if (memcmp(f + pe, "PE\0\0", 4) || magic != 0x20b) { w64_log("[mod] %s: not a PE32+ image", path); free(f); return -1; }
+    if (memcmp(f + pe, "PE\0\0", 4) || magic != 0x20b) { w64_log("[mod] %s: not a PE32+ image", path); UNMAP_FILE(); return -1; }
     uint16_t nsec, optsz; memcpy(&nsec, f + pe + 6, 2); memcpy(&optsz, f + pe + 20, 2);
+    NEED(pe + 24 + optsz, 0);
     const uint8_t *opt = f + pe + 24;
     uint64_t linked; memcpy(&linked, opt + 24, 8);
     uint32_t soi, hdrs, entry; memcpy(&soi, opt + 56, 4); memcpy(&hdrs, opt + 60, 4); memcpy(&entry, opt + 16, 4);
+    if (!soi || hdrs > (uint32_t)st.st_size) { UNMAP_FILE(); return -1; }
     uint64_t base = m->spec->base;
     void *img = mmap((void *)(uintptr_t)base, soi, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (img == MAP_FAILED || (uint64_t)(uintptr_t)img != base) {
         w64_log("[mod] cannot map %s at %#llx: %s", m->spec->name, (unsigned long long)base, strerror(errno));
-        free(f);
+        UNMAP_FILE();
         return -1;
     }
     memcpy(img, f, hdrs);
     const uint8_t *sh = opt + optsz;
+    NEED((uint64_t)(sh - f) + (uint64_t)nsec * 40, 0);
     for (int i = 0; i < nsec; i++, sh += 40) {
         uint32_t vsz, va, rsz, raw;
         memcpy(&vsz, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsz, sh + 16, 4); memcpy(&raw, sh + 20, 4);
         uint32_t n = rsz < vsz || !vsz ? rsz : vsz;
-        if (raw && n) memcpy((uint8_t *)img + va, f + raw, n);
+        if (va > soi || n > soi - va) continue;              /* section outside the image: skip */
+        if (raw && n) {
+            if ((uint64_t)raw + n > (uint64_t)st.st_size) continue;
+            memcpy((uint8_t *)img + va, f + raw, n);
+        }
     }
-    free(f);
+    UNMAP_FILE();
+#undef UNMAP_FILE
+#undef NEED
     uint64_t optva = base + pe + 24;
     /* relocate to the lift base, exactly as tools/rebase.py did to the lifted copy */
     int64_t delta = (int64_t)(base - linked);
     if (delta) {
         uint32_t rrva = u32(optva + 112 + 5 * 8), rsz = u32(optva + 112 + 5 * 8 + 4);
         if (!rrva) { w64_log("[mod] %s has no relocations", m->spec->name); return -1; }
+        if (rrva > soi || rsz > soi - rrva) return -1;   /* reloc table outside the image */
         uint64_t p = base + rrva, end = p + rsz;
         uint64_t n64 = 0;
         while (p < end) {
@@ -312,11 +347,14 @@ int w64_modules_init(const char *gamedir)
 uint64_t w64_tls_array_new(void)
 {
     uint64_t *arr = calloc(W64_MAX_MODULES, sizeof *arr);
+    if (!arr) return 0;
     for (int i = 0; i < g_nmods; i++) {
         w64_module_t *m = &g_mods[i];
         if (m->tls_index < 0) continue;
+        if (m->tls_end < m->tls_start || m->tls_end - m->tls_start > (64u << 20)) continue;
         size_t raw = (size_t)(m->tls_end - m->tls_start);
         uint8_t *blk = calloc(1, raw + m->tls_zero + 64);
+        if (!blk) continue;
         memcpy(blk, (void *)(uintptr_t)m->tls_start, raw);
         arr[m->tls_index] = (uint64_t)(uintptr_t)blk;
     }

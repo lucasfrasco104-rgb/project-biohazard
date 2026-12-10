@@ -235,11 +235,14 @@ static void Initialize_(CPU *c)               /* (this, mode, flags, hnsBuffer, 
     cl->frame_bytes = ch * bits / 8;
     cl->buf_frames = frames; cl->period_frames = period;
     cl->ring = calloc(frames, cl->frame_bytes);
+    if (!cl->ring) RET(0x8007000Eu /* E_OUTOFMEMORY */);
     cl->inited = 1;
     g_client = cl;
     w64_log("[wasapi] Initialize: %u ch %u-bit %s, flags %#x, buffer %u frames (asked %lld hns)", ch, bits, fl ? "float" : "pcm",
             AU(2), frames, (long long)hns);
-    pthread_create(&cl->pump, NULL, pump_thread, cl);
+    int perr = pthread_create(&cl->pump, NULL, pump_thread, cl);
+    if (perr) { w64_log("[wasapi] Initialize: pthread_create failed: err=%d (%s)", perr, strerror(perr)); RET(0x8007000Eu /* E_OUTOFMEMORY */); }
+    pthread_detach(cl->pump);
     RET(S_OK_);
 }
 static void GetBufferSize_(CPU *c) { client_t *cl = AP(0); if (!cl->inited) RET(AUDCLNT_E_NOT_INITIALIZED); wr32(A(1), cl->buf_frames); RET(S_OK_); }
@@ -354,6 +357,7 @@ static void *pump_thread(void *arg)
     int have_sink = w64_audio_sink_open(RATE, CH) == 0;
     w64_log("[wasapi] output %s", have_sink ? "to the platform sink" : "discarded (no sink)");
     float *out = malloc(sizeof(float) * CH * cl->period_frames);
+    if (!out) { w64_log("[wasapi] pump: out of memory"); return NULL; }
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         next.tv_nsec += 10000000;

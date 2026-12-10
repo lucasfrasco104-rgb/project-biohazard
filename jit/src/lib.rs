@@ -145,6 +145,24 @@ pub unsafe extern "C" fn w64_jit_lookup_host_pc(host_pc: usize, off_out: *mut us
 }
 
 #[no_mangle]
+pub extern "C" fn w64_jit_lookup_stats(hits_out: *mut u64, miss_out: *mut u64, slow_out: *mut u64) {
+    if let Some(eng) = ENGINE.get() {
+        let (hits, miss, slow) = eng.nt_table.lookup_stats();
+        unsafe {
+            if !hits_out.is_null() {
+                *hits_out = hits;
+            }
+            if !miss_out.is_null() {
+                *miss_out = miss;
+            }
+            if !slow_out.is_null() {
+                *slow_out = slow;
+            }
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn w64_jit_set_eh_hook(eh_call_fn: *mut c_void) {
     memory::EH_CALL_HOOK.store(eh_call_fn, Ordering::Release);
 }

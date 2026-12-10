@@ -822,6 +822,15 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
     ISA.get_or_init(|| {
         let mut fb = settings::builder();
         fb.set("opt_level", "speed").unwrap();
+        // The Cranelift IR verifier defaults to ON (`enable_verifier = true` in
+        // cranelift-codegen-meta/src/shared/settings.rs) and runs at strategic
+        // points of every compile. On-device lazy compilation happens on the
+        // game thread under `compile_lock`, so the verifier is paid per miss.
+        // Disable it in release builds only: debug builds, the offline AOT
+        // compiler (`aarch64_android_isa_with_caps`) and the unit-test ISA keep
+        // the verifier on, so lowering bugs are still caught loudly there.
+        fb.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
+            .unwrap();
         // `is_pic = false` keeps internal branches PC-relative while emitting exact
         // `Reloc::Abs8` 8-byte helper slots for colocated=false symbols (ASLR-safe disk cache).
         fb.set("is_pic", "false").unwrap();
@@ -970,16 +979,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.load_state_from_cpu_ex(self.usage.uses_flags);
     }
 
-    pub(crate) fn load_state_from_cpu_ex(&mut self, load_flags: bool) {
+    /// Reload only the guest registers a helper may have clobbered.
+    /// `gprs`/`xmms` are bitmasks over the 16 GPRs / 16 XMMs (bit `i` =
+    /// `r[i]` / `xmm[i]`), intersected with `FunctionUsage` exactly like the
+    /// full reload. Helpers that touch nothing at all pass zero masks
+    /// (LockXadd, X87Op). Each call site documents the helper's proven
+    /// clobber set; if a helper ever writes another register, its site's
+    /// mask must grow with it.
+    pub(crate) fn load_state_from_cpu_mask(&mut self, gprs: u16, xmms: u16, load_flags: bool) {
         let mf = mf_trusted();
-        let used = self.usage.used_gprs;
+        let used = self.usage.used_gprs & gprs;
         for i in 0..16 {
             if (used & (1u16 << i)) != 0 {
                 let v = self.b.ins().load(types::I64, mf, self.cpu, (i * 8) as i32);
                 self.b.def_var(self.regs[i], v);
             }
         }
-        let ux = self.usage.used_xmms;
+        let ux = self.usage.used_xmms & xmms;
         if ux != 0 {
             let mfx = mf_xmm();
             for i in 0..16 {
@@ -1010,6 +1026,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.b.def_var(self.af, v_af);
             self.b.def_var(self.df, v_df);
         }
+    }
+
+    pub(crate) fn load_state_from_cpu_ex(&mut self, load_flags: bool) {
+        self.load_state_from_cpu_mask(self.usage.used_gprs, self.usage.used_xmms, load_flags);
     }
 
     pub(crate) fn flush_state_to_cpu(&mut self) {
@@ -1809,7 +1829,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let p_v = self.b.ins().iconst(types::I32, packed as i64);
                 let call = self.b.ins().call_indirect(self.sig_xadd, fn_addr, &[self.cpu, addr, rhs, p_v]);
                 let s_old = self.b.inst_results(call)[0];
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0, 0, true); // se_jit_lock_rmw: flags only
                 self.b.ins().jump(merge_blk, &[s_old.into()]);
                 self.b.seal_block(slow_blk);
 
@@ -1844,7 +1864,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let p_v = self.b.ins().iconst(types::I32, packed as i64);
         let call = self.b.ins().call_indirect(self.sig_xadd, fn_addr, &[self.cpu, addr, rhs, p_v]);
         let old = self.b.inst_results(call)[0];
-        self.load_state_from_cpu();
+        self.load_state_from_cpu_mask(0, 0, true); // se_jit_lock_rmw: flags only
         old
     }
 
@@ -2486,7 +2506,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let sgn = self.b.ins().iconst(types::I32, 1);
                     let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
                     let ov = self.b.inst_results(call)[0];
-                    self.load_state_from_cpu();
+                    self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_mul128: r0, r2
                     let ov8 = self.b.ins().ireduce(types::I8, ov);
                     self.b.def_var(self.cf, ov8);
                     self.b.def_var(self.of, ov8);
@@ -2513,7 +2533,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let sgn = self.b.ins().iconst(types::I32, 0);
                 let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
                 let ov = self.b.inst_results(call)[0];
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_mul128: r0, r2
                 let ov8 = self.b.ins().ireduce(types::I8, ov);
                 self.b.def_var(self.cf, ov8);
                 self.b.def_var(self.of, ov8);
@@ -2537,7 +2557,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.b.seal_block(err_blk);
                 self.b.switch_to_block(ok_blk);
                 self.b.seal_block(ok_blk);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_idiv: r0, r2
                 return Ok(false);
             }
 
@@ -2872,7 +2892,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let sz = self.b.ins().iconst(types::I32, (w | 0x100) as i64);
                         let call = self.b.ins().call_indirect(self.sig_cmpxchg, fn_addr, &[self.cpu, addr, desired, sz]);
                         let ok32 = self.b.inst_results(call)[0];
-                        self.load_state_from_cpu();
+                        self.load_state_from_cpu_mask(0x0001, 0, false); // se_jit_lock_cmpxchg: r0
                         let s_eq = self.b.ins().ireduce(types::I8, ok32);
                         let s_rax = self.b.use_var(self.regs[0]);
                         self.b.ins().jump(merge_blk, &[s_rax.into(), s_eq.into()]);
@@ -2912,7 +2932,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let sz = self.b.ins().iconst(types::I32, (w | if self.identity_mem { 0x100 } else { 0 }) as i64);
                 let call = self.b.ins().call_indirect(self.sig_cmpxchg, fn_addr, &[self.cpu, addr, desired, sz]);
                 let ok = self.b.inst_results(call)[0];
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0, 0, false); // se_jit_lock_xadd: no cpu state
                 let zf8 = self.b.ins().ireduce(types::I8, ok);
                 self.b.def_var(self.zf, zf8);
                 return Ok(false);
@@ -2948,7 +2968,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let sz = self.b.ins().iconst(types::I32, (w | 0x100) as i64);
                         let call = self.b.ins().call_indirect(self.sig_xadd, fn_addr, &[self.cpu, addr, addend, sz]);
                         let s_old = self.b.inst_results(call)[0];
-                        self.load_state_from_cpu();
+                        self.load_state_from_cpu_mask(0x0001, 0, false); // se_jit_lock_cmpxchg: r0
                         self.b.ins().jump(merge_blk, &[s_old.into()]);
                         self.b.seal_block(slow_blk);
 
@@ -2962,7 +2982,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let sz = self.b.ins().iconst(types::I32, (w | if self.identity_mem { 0x100 } else { 0 }) as i64);
                     let call = self.b.ins().call_indirect(self.sig_xadd, fn_addr, &[self.cpu, addr, addend, sz]);
                     let o = self.b.inst_results(call)[0];
-                    self.load_state_from_cpu();
+                    self.load_state_from_cpu_mask(0, 0, false); // se_jit_lock_xadd: no cpu state
                     o
                 };
                 self.write_op(ins, 1, old, w);
@@ -2994,7 +3014,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let o = self.b.ins().iconst(types::I32, flags as i64);
                 let s = self.b.ins().iconst(types::I32, esz as i64);
                 self.b.ins().call_indirect(self.sig_rep, fn_addr, &[self.cpu, o, s]);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x00C2, 0, false); // se_jit_rep_string MOVS/STOS: r1, r6, r7
                 return Ok(false);
             }
 
@@ -3002,14 +3022,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.flush_state_to_cpu();
                 let fn_addr = self.helper_ptr(HelperId::Cpuid);
                 self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x000F, 0, false); // se_jit_cpuid: r0-r3
                 return Ok(false);
             }
             Mnemonic::Xgetbv => {
                 self.flush_state_to_cpu();
                 let fn_addr = self.helper_ptr(HelperId::Xgetbv);
                 self.b.ins().call_indirect(self.sig_cpu_i32, fn_addr, &[self.cpu]);
-                self.load_state_from_cpu();
+                self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_xgetbv: r0, r2
                 return Ok(false);
             }
 

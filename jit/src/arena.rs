@@ -4,14 +4,18 @@
 use crate::cpu::SeNtFn64;
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const CACHE_SLOTS: usize = 1 << 19; // 524,288 slots (~8 MiB, holds full 314k-function RE2 AOT bundle)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
-const L1_SLOTS: usize = 1024; // 16 KiB per-thread direct-mapped L1d cache
+const L1_SLOTS: usize = 4096; // 64 KiB per-thread direct-mapped L1d cache
 const L1_MASK: usize = L1_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
+
+/// One-time logs for which arena backend is active (dual-map vs legacy).
+static DUAL_MAP_LOGGED: AtomicBool = AtomicBool::new(false);
+static DUAL_MAP_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 struct ThreadL1 {
     gen: u64,
@@ -36,6 +40,11 @@ pub struct CodeTable {
     slots: Box<[Slot]>,
     gen: AtomicU64,
     fallback: Mutex<HashMap<u64, usize>>,
+    /// Cumulative lookup telemetry (Relaxed: exact per-thread ordering is
+    /// irrelevant, only the totals matter). Reported in the `[sys]` line.
+    l1_hits: AtomicU64,
+    l1_miss: AtomicU64,
+    slow_probes: AtomicU64,
 }
 
 impl CodeTable {
@@ -51,6 +60,9 @@ impl CodeTable {
             slots: v.into_boxed_slice(),
             gen: AtomicU64::new(1),
             fallback: Mutex::new(HashMap::new()),
+            l1_hits: AtomicU64::new(0),
+            l1_miss: AtomicU64::new(0),
+            slow_probes: AtomicU64::new(0),
         }
     }
 
@@ -88,8 +100,10 @@ impl CodeTable {
             }
             None
         }) {
+            self.l1_hits.fetch_add(1, Ordering::Relaxed);
             return Some(hit);
         }
+        self.l1_miss.fetch_add(1, Ordering::Relaxed);
 
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
@@ -112,6 +126,7 @@ impl CodeTable {
     #[cold]
     #[inline(never)]
     fn get_slow_raw(&self, target: u64, h: usize) -> Option<usize> {
+        self.slow_probes.fetch_add(1, Ordering::Relaxed);
         for probe in 1..8 {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let k = slot.target.load(Ordering::Relaxed);
@@ -151,6 +166,18 @@ impl CodeTable {
         self.fallback.lock().unwrap().insert(target, raw);
     }
 
+    /// Cumulative lookup counters: (L1 hits, L1 misses, slow-path probes).
+    /// L1 hit rate = hits / (hits + misses). A low rate with a hot working
+    /// set means the 4096-slot L1 is thrashing and the main-table probe
+    /// (random access into an 8 MiB table) is on the hot path.
+    pub fn lookup_stats(&self) -> (u64, u64, u64) {
+        (
+            self.l1_hits.load(Ordering::Relaxed),
+            self.l1_miss.load(Ordering::Relaxed),
+            self.slow_probes.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn clear(&self) {
         for slot in self.slots.iter() {
             slot.fn_ptr.store(ptr::null_mut(), Ordering::Release);
@@ -181,13 +208,19 @@ impl CodeTable {
 
 struct Slab {
     base: *mut u8,
+    /// RW alias of the same memfd backing (`base` is the RX alias), or null
+    /// on legacy anonymous slabs (see `alloc_dual_slab`).
+    rw: *mut u8,
     len: usize,
     used: usize,
 }
 unsafe impl Send for Slab {}
 
-/// Strict W^X arena: switches current slab RW -> copy -> RX + icache flush.
-/// Never maps a page PROT_WRITE|PROT_EXEC simultaneously (Android SELinux safe).
+/// Strict W^X arena: dual-mapped slabs are written through an RW alias and
+/// executed through an RX alias of the same memfd backing (no `mprotect` on
+/// live code, functions packed 16-byte aligned); legacy slabs fall back to
+/// RX -> RW -> copy -> RX + icache flush. Never maps a page
+/// PROT_WRITE|PROT_EXEC simultaneously (Android SELinux safe).
 pub struct WxArena {
     slabs: Mutex<Vec<Slab>>,
     page_size: usize,
@@ -203,8 +236,82 @@ impl WxArena {
         }
     }
 
+    /// Try to allocate a dual-mapped slab: one memfd mapped twice, once RX
+    /// (executed) and once RW (written), sharing the same backing pages.
+    /// This is the same design ART uses for its JIT code cache on Android.
+    /// Returns `None` on any failure; the caller falls back to an anonymous
+    /// RX slab (old behaviour). The fd is closed once both mappings exist:
+    /// the mappings keep the backing alive, so no fd leaks.
+    #[cfg(target_os = "linux")]
+    fn alloc_dual_slab(size: usize) -> Option<Slab> {
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                b"re2jit\0".as_ptr() as *const libc::c_char,
+                libc::MFD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let fd = fd as libc::c_int;
+        if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let rx = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if rx == libc::MAP_FAILED {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let rw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        unsafe { libc::close(fd) };
+        if rw == libc::MAP_FAILED {
+            unsafe { libc::munmap(rx, size) };
+            return None;
+        }
+        Some(Slab {
+            base: rx as *mut u8,
+            rw: rw as *mut u8,
+            len: size,
+            used: 0,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn alloc_dual_slab(_size: usize) -> Option<Slab> {
+        None
+    }
+
     fn alloc_slab(&self, min_size: usize) -> Result<Slab, String> {
         let size = (min_size.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
+        if let Some(slab) = Self::alloc_dual_slab(size) {
+            if !DUAL_MAP_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("[jit] arena: dual-map memfd active (packed emit_live, no mprotect)");
+            }
+            return Ok(slab);
+        }
+        if !DUAL_MAP_FAILED_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("[jit] arena: memfd dual-map unavailable, using page-per-function emit_live");
+        }
         let p = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -220,52 +327,10 @@ impl WxArena {
         }
         Ok(Slab {
             base: p as *mut u8,
+            rw: ptr::null_mut(),
             len: size,
             used: 0,
         })
-    }
-
-    /// Emit machine code bytes aligned to 16 bytes into an executable W^X page.
-    pub fn emit(&self, code: &[u8]) -> Result<*const u8, String> {
-        if code.is_empty() {
-            return Err("empty machine code".into());
-        }
-        let mut slabs = self.slabs.lock().unwrap();
-        let need = (code.len() + 15) & !15;
-        let has_room = slabs
-            .last()
-            .map(|s| s.used + need <= s.len)
-            .unwrap_or(false);
-        if !has_room {
-            let slab = self.alloc_slab(need)?;
-            slabs.push(slab);
-        }
-        let slab = slabs.last_mut().unwrap();
-        let start_off = slab.used;
-        let end_off = start_off + need;
-        let page_start = start_off & !(self.page_size - 1);
-        let page_end = (end_off + self.page_size - 1) & !(self.page_size - 1);
-        let prot_ptr = unsafe { slab.base.add(page_start) };
-        let prot_len = page_end - page_start;
-
-        // W^X transition: RX -> RW -> copy -> RX -> clear icache.
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-            return Err("mprotect RW failed".into());
-        }
-        let dst = unsafe { slab.base.add(start_off) };
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            // Pad remaining alignment bytes with safe traps/nops
-            if need > code.len() {
-                ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
-            }
-        }
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
-            return Err("mprotect RX failed".into());
-        }
-        clear_icache(dst, code.len());
-        slab.used = end_off;
-        Ok(dst)
     }
 
     /// Batch-emit many compiled functions at startup (single RW -> RX mprotect per 4 MiB slab).
@@ -306,24 +371,31 @@ impl WxArena {
             let page_end = (cursor + self.page_size - 1) & !(self.page_size - 1);
             let prot_ptr = unsafe { slab.base.add(page_start) };
             let prot_len = page_end - page_start;
-            if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-                return Err("batch mprotect RW failed".into());
+            let dual = !slab.rw.is_null();
+            if !dual {
+                if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                    return Err("batch mprotect RW failed".into());
+                }
             }
             let mut off = batch_start;
             for code in &slices[idx..end_idx] {
                 let need = (code.len() + 15) & !15;
                 let dst = unsafe { slab.base.add(off) };
+                // Dual-mapped slab: copy through the RW alias at the same offset.
+                let wdst = if dual { unsafe { slab.rw.add(off) } } else { dst };
                 unsafe {
-                    ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                    ptr::copy_nonoverlapping(code.as_ptr(), wdst, code.len());
                     if need > code.len() {
-                        ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+                        fill_pad(wdst.add(code.len()), need - code.len());
                     }
                 }
                 out.push(dst as *const u8);
                 off += need;
             }
-            if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
-                return Err("batch mprotect RX failed".into());
+            if !dual {
+                if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+                    return Err("batch mprotect RX failed".into());
+                }
             }
             clear_icache(unsafe { slab.base.add(batch_start) }, cursor - batch_start);
             slab.used = cursor;
@@ -332,43 +404,105 @@ impl WxArena {
         Ok(out)
     }
 
-    /// Concurrent-safe W^X emit for multi-threaded Unity runtime: always starts on an
-    /// unused page so no live thread executing earlier code can ever hit an RW transition.
+    /// Concurrent-safe W^X emit for multi-threaded Unity runtime. On dual-mapped
+    /// slabs, functions are packed 16-byte aligned and written through the RW
+    /// alias, so no live thread executing earlier code can ever hit an RW
+    /// transition and no page is wasted per function (H1: ~308 MB RSS in test 1).
+    /// On legacy (anonymous) slabs, keeps the old one-fresh-page-per-function
+    /// behaviour. Never maps PROT_WRITE|PROT_EXEC simultaneously.
     pub fn emit_live(&self, code: &[u8]) -> Result<*const u8, String> {
         if code.is_empty() {
             return Err("empty machine code".into());
         }
         let mut slabs = self.slabs.lock().unwrap();
-        let need = (code.len() + self.page_size - 1) & !(self.page_size - 1);
-        let can_fit = slabs
+        let need = (code.len() + 15) & !15;
+        // Packed path: dual-mapped slab with room.
+        let packed_ok = slabs
+            .last()
+            .map(|s| !s.rw.is_null() && s.used + need <= s.len)
+            .unwrap_or(false);
+        // Legacy path: anonymous slab with room for one fresh page.
+        // (A dual slab never takes this path: mprotecting its RX alias would
+        // drop PROT_EXEC on a page that may hold packed live code.)
+        let need_page = (code.len() + self.page_size - 1) & !(self.page_size - 1);
+        let legacy_ok = slabs
             .last()
             .map(|s| {
-                let aligned = (s.used + self.page_size - 1) & !(self.page_size - 1);
-                aligned + need <= s.len
+                s.rw.is_null()
+                    && {
+                        let aligned = (s.used + self.page_size - 1) & !(self.page_size - 1);
+                        aligned + need_page <= s.len
+                    }
             })
             .unwrap_or(false);
-        if !can_fit {
-            let slab = self.alloc_slab(need)?;
+        if !packed_ok && !legacy_ok {
+            let slab = self.alloc_slab(need_page)?;
             slabs.push(slab);
         }
         let slab = slabs.last_mut().unwrap();
+        if !slab.rw.is_null() {
+            let start_off = slab.used;
+            let wdst = unsafe { slab.rw.add(start_off) };
+            let dst = unsafe { slab.base.add(start_off) };
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), wdst, code.len());
+                if need > code.len() {
+                    fill_pad(wdst.add(code.len()), need - code.len());
+                }
+            }
+            // Flush before publishing: the pointer only reaches the CodeTable
+            // after this returns, so no thread can execute it unflushed.
+            // Flush everything written, including the trap padding.
+            clear_icache(dst, need);
+            slab.used = start_off + need;
+            return Ok(dst);
+        }
         let start_off = (slab.used + self.page_size - 1) & !(self.page_size - 1);
         let dst = unsafe { slab.base.add(start_off) };
-        if unsafe { libc::mprotect(dst as *mut _, need, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+        if unsafe { libc::mprotect(dst as *mut _, need_page, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
             return Err("mprotect RW failed".into());
         }
         unsafe {
             ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            if need > code.len() {
-                ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+            if need_page > code.len() {
+                fill_pad(dst.add(code.len()), need_page - code.len());
             }
         }
-        if unsafe { libc::mprotect(dst as *mut _, need, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+        if unsafe { libc::mprotect(dst as *mut _, need_page, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
             return Err("mprotect RX failed".into());
         }
-        clear_icache(dst, code.len());
-        slab.used = start_off + need;
+        // Flush everything written, including the trap padding.
+        clear_icache(dst, need_page);
+        slab.used = start_off + need_page;
         Ok(dst)
+    }
+}
+
+/// Fill `len` alignment-pad bytes with a trapping instruction so a
+/// fall-through past the last real instruction faults loudly at the exact
+/// spot, instead of executing zero bytes (on AArch64, 0x00000000 is UDF,
+/// not a NOP) or sliding into the next function (NOP fill). On AArch64
+/// `len` is a multiple of 4 in practice (fixed 4-byte instructions); a
+/// short tail, if any, is left as zeros.
+unsafe fn fill_pad(dst: *mut u8, mut len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut p = dst;
+        while len >= 4 {
+            // BRK #0 (0xD4200000).
+            ptr::write_unaligned(p as *mut u32, 0xD420_0000);
+            p = p.add(4);
+            len -= 4;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // INT3.
+        ptr::write_bytes(dst, 0xCC, len);
+        len = 0;
+    }
+    if len > 0 {
+        ptr::write_bytes(dst, 0, len);
     }
 }
 
@@ -397,8 +531,14 @@ fn clear_icache(start: *const u8, len: usize) {
         }
         core::arch::asm!("dsb ish; isb", options(nostack, preserves_flags));
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    // x86_64 has a coherent instruction cache: no explicit flush is needed.
+    #[cfg(all(not(target_arch = "aarch64"), target_arch = "x86_64"))]
     {
         let _ = (start, len);
     }
 }
+
+// Any other target (e.g. 32-bit ARM) has no icache flush implemented here:
+// fail the build loudly instead of silently executing stale instructions.
+#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+compile_error!("WxArena::clear_icache: no icache flush implemented for this target");

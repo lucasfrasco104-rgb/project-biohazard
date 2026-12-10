@@ -212,7 +212,11 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         if (__builtin_expect(dst && src && len, 1)) {
             uint8_t *d = (uint8_t *)(uintptr_t)dst;
             const uint8_t *s = (const uint8_t *)(uintptr_t)src;
-            if (len <= 16 && (dst - src >= len)) {
+            /* H2 (overlap only): the old `dst - src >= len` wrapped unsigned
+             * when dst < src and picked memcpy for overlapping buffers.
+             * Subtraction form of `dst >= src + len || src >= dst + len`,
+             * overflow-safe: each subtraction only runs after its >= guard. */
+            if (len <= 16 && ((dst >= src && dst - src >= len) || (src >= dst && src - dst >= len))) {
                 if (len == 16) { uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + 8, 8); memcpy(d, &a, 8); memcpy(d + 8, &b, 8); }
                 else if (len == 8) { uint64_t a; memcpy(&a, s, 8); memcpy(d, &a, 8); }
                 else if (len == 4) { uint32_t a; memcpy(&a, s, 4); memcpy(d, &a, 4); }
@@ -565,6 +569,7 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
     SeCpu local_sc;
     if (!sc) {
         sc = calloc(1, sizeof(SeCpu));
+        if (!sc) w64_fatal(NULL, "out of memory (SeCpu)");
         t_secpu = sc;
     } else {
         /* Nested host->guest callback (e.g. WndProc, TLS callback, catch funclet):

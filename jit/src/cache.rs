@@ -10,13 +10,19 @@ use crate::cpu::SeNtFn64;
 use crate::lower::{arm_tso_mode, host_arm64_caps, patch_relocs, CompiledCode};
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"RE2JIT04";
 pub const CACHE_VERSION: u32 = 4;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
+
+/// On-disk cap for the mutable Lazy-JIT cache file. The cache grew
+/// 110 MiB -> 128 MiB in a single session with no bound; past the cap the
+/// JIT keeps working, it just stops persisting new functions (see `append`).
+pub const CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const FLAG_EH: u32 = 4;
 
@@ -101,6 +107,10 @@ struct LoadResult {
     valid_len: u64,
     skipped_dups: usize,
     kept_raw: Vec<u8>,
+    /// `emit_batch` (arena `mmap`) failed mid-load: the file on disk is
+    /// intact, only this session ran out of memory. Must never be treated
+    /// like a bad header (which truncates the file).
+    arena_failed: bool,
 }
 
 fn load_cache_file(
@@ -116,7 +126,11 @@ fn load_cache_file(
     let mut skipped_dups = 0usize;
     let mut kept_raw: Vec<u8> = Vec::new();
 
-    if let Ok(mut f) = File::open(path) {
+    // Buffered reads: without this, the per-record `read_exact` calls below
+    // cost ~3 `read` syscalls per record (~128k syscalls for a 42k-function
+    // cache at boot). 1 MiB keeps the boot-time peak low.
+    if let Ok(file) = File::open(path) {
+        let mut f = std::io::BufReader::with_capacity(1024 * 1024, file);
         let mut hdr = [0u8; 24];
         if f.read_exact(&mut hdr).is_ok()
             && &hdr[0..8] == CACHE_MAGIC
@@ -152,6 +166,10 @@ fn load_cache_file(
                 *bytes = 0;
                 true
             };
+            // Reused across records: the old code allocated 2 fresh Vecs per
+            // record (~85k allocations for the test-2 cache).
+            let mut rel_buf: Vec<u8> = Vec::new();
+            let mut code_buf: Vec<u8> = Vec::new();
             while f.read_exact(&mut rec_hdr).is_ok() {
                 let rmagic = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap());
                 if rmagic != RECORD_MAGIC {
@@ -164,23 +182,24 @@ fn load_cache_file(
                 if code_len == 0 || code_len > 4 * 1024 * 1024 || reloc_count > 65536 {
                     break;
                 }
-                let mut rel_buf = vec![0u8; reloc_count * 8];
+                rel_buf.resize(reloc_count * 8, 0);
                 if f.read_exact(&mut rel_buf).is_err() {
                     break;
                 }
-                let mut code_buf = vec![0u8; code_len];
+                code_buf.resize(code_len, 0);
                 if f.read_exact(&mut code_buf).is_err() {
                     break;
                 }
-                valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
+                // Only count this record as valid AFTER its relocs patch
+                // successfully: a record with a bad helper id fails the patch
+                // deterministically on every boot, and counting it here would
+                // preserve it forever (via `set_len(valid_len)`) while hiding
+                // every function after it from the cache.
+                let rec_len = 24 + (reloc_count as u64) * 8 + (code_len as u64);
                 if skip_existing && nt_table.get_tagged(va).is_some() {
                     skipped_dups += 1;
+                    valid_len += rec_len;
                     continue;
-                }
-                if skip_existing {
-                    kept_raw.extend_from_slice(&rec_hdr);
-                    kept_raw.extend_from_slice(&rel_buf);
-                    kept_raw.extend_from_slice(&code_buf);
                 }
                 let mut relocs = Vec::with_capacity(reloc_count);
                 for i in 0..reloc_count {
@@ -191,21 +210,29 @@ fn load_cache_file(
                 if patch_relocs(&mut code_buf, &relocs).is_err() {
                     break;
                 }
+                valid_len += rec_len;
+                if skip_existing {
+                    kept_raw.extend_from_slice(&rec_hdr);
+                    kept_raw.extend_from_slice(&rel_buf);
+                    kept_raw.extend_from_slice(&code_buf);
+                }
                 pending_bytes += code_buf.len();
                 pending_meta.push((va, flags));
-                pending_code.push(code_buf);
+                // take() leaves an empty Vec with its capacity behind, so the
+                // next record reuses the same allocation.
+                pending_code.push(std::mem::take(&mut code_buf));
                 if pending_bytes >= 16 * 1024 * 1024 {
                     if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
-                        return LoadResult { header_ok: false, loaded, valid_len: 0, skipped_dups, kept_raw: Vec::new() };
+                        return LoadResult { header_ok: false, loaded, valid_len: 0, skipped_dups, kept_raw: Vec::new(), arena_failed: true };
                     }
                 }
             }
             if !flush_batch(&mut pending_meta, &mut pending_code, &mut pending_bytes, &mut loaded) {
-                return LoadResult { header_ok: false, loaded, valid_len: 0, skipped_dups, kept_raw: Vec::new() };
+                return LoadResult { header_ok: false, loaded, valid_len: 0, skipped_dups, kept_raw: Vec::new(), arena_failed: true };
             }
         }
     }
-    LoadResult { header_ok, loaded, valid_len, skipped_dups, kept_raw }
+    LoadResult { header_ok, loaded, valid_len, skipped_dups, kept_raw, arena_failed: false }
 }
 
 /// Find the highest-capability compatible bundled AOT file in `dir`:
@@ -243,7 +270,13 @@ fn find_compatible_aot_bundle(
 
 pub struct DiskCache {
     path: PathBuf,
-    writer: Mutex<Option<File>>,
+    writer: Mutex<Option<BufWriter<File>>>,
+    /// Bytes already in the file (set to its size at open, then grown per append).
+    written: AtomicU64,
+    /// Whether the "cache full" warning was already logged once.
+    full_logged: AtomicBool,
+    /// Bytes buffered (not yet flushed) in the BufWriter.
+    since_flush: Mutex<u64>,
 }
 
 impl DiskCache {
@@ -306,7 +339,19 @@ impl DiskCache {
         let loaded = aot_loaded + res.loaded;
         let mut valid_len = res.valid_len;
 
-        let writer = if res.header_ok && res.skipped_dups == 0 {
+        let writer_file = if res.arena_failed {
+            // Arena OOM mid-load: the file on disk is intact (only this
+            // session ran out of RAM while emitting). Never truncate it:
+            // open append-only at the end; records past the loaded prefix
+            // stay in place and load normally on the next boot.
+            eprintln!("[jit] cache load stopped early (arena out of memory); keeping file intact");
+            let mut f = OpenOptions::new().read(true).write(true).open(&path).ok();
+            if let Some(ref mut file) = f {
+                let _ = file.seek(SeekFrom::End(0));
+                valid_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            }
+            f
+        } else if res.header_ok && res.skipped_dups == 0 {
             let mut f = OpenOptions::new().read(true).write(true).open(&path).ok();
             if let Some(ref mut file) = f {
                 let _ = file.set_len(valid_len);
@@ -343,6 +388,13 @@ impl DiskCache {
             f
         };
 
+        // Buffer appends: the old code did one unbuffered write() syscall per
+        // lazily compiled function (~19.7k ~1 KiB writes during test 1, on
+        // the compiling game thread). Flush at most once per MiB; a kill
+        // loses at most the buffered tail, and the loader ignores a truncated
+        // tail record, so this cannot corrupt the cache.
+        let writer = writer_file.map(|file| BufWriter::with_capacity(256 * 1024, file));
+
         eprintln!(
             "[jit] cache path={} loaded={} bytes={}",
             path.display(),
@@ -354,12 +406,28 @@ impl DiskCache {
             Some(Self {
                 path,
                 writer: Mutex::new(writer),
+                written: AtomicU64::new(valid_len),
+                full_logged: AtomicBool::new(false),
+                since_flush: Mutex::new(0),
             }),
             loaded,
         )
     }
 
     pub fn append(&self, va: u64, flags: u32, unpatched: &CompiledCode) {
+        // Disk cap: stop persisting new functions instead of growing the
+        // file without bound. The JIT keeps compiling and running; only the
+        // on-disk cache stops growing until it is cleared or the cap raised.
+        let rec_len = 24u64 + (unpatched.relocs.len() as u64) * 8 + (unpatched.bytes.len() as u64);
+        if self.written.load(Ordering::Relaxed) + rec_len > CACHE_MAX_BYTES {
+            if !self.full_logged.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[jit] cache full ({} MiB), append disabled",
+                    CACHE_MAX_BYTES / (1024 * 1024)
+                );
+            }
+            return;
+        }
         let Ok(mut guard) = self.writer.lock() else {
             return;
         };
@@ -380,6 +448,19 @@ impl DiskCache {
         buf.extend_from_slice(&unpatched.bytes);
         if f.write_all(&buf).is_err() {
             *guard = None;
+            return;
+        } else {
+            self.written.fetch_add(rec_len, Ordering::Relaxed);
+        }
+        if let Ok(mut n) = self.since_flush.lock() {
+            *n += buf.len() as u64;
+            if *n >= 1024 * 1024 {
+                if f.flush().is_err() {
+                    *guard = None;
+                    return;
+                }
+                *n = 0;
+            }
         }
     }
 

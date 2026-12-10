@@ -150,7 +150,7 @@ static uint32_t voice_avail_out_frames(const xavoice_t *v)
 static void *xa_mixer_thread(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -16);
+    if (setpriority(PRIO_PROCESS, 0, -16) != 0) w64_log("[thread] xa_mixer setpriority(-16) failed");
     int sink_ok = w64_audio_sink_open(XA_RATE, 2) == 0;
     int dev_frames = (sink_ok && w64_audio_sink_dev_frames) ? w64_audio_sink_dev_frames() : 1024;
     if (dev_frames < 256) dev_frames = 256;

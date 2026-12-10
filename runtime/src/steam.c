@@ -281,12 +281,22 @@ static void method(CPU *c)
             int32_t sz = AI(3);
             if (fn && buf && sz >= 0) {
                 steam_save_path(fn, sp, sizeof sp);
-                FILE *fp = fopen(sp, "wb");
+                /* Same tmp+rename pattern as the async path (k==2) below:
+                 * the old code wrote straight to the live save, so a kill or
+                 * full disk mid-write left a truncated save in place. */
+                char tmp[1300];
+                snprintf(tmp, sizeof tmp, "%s.tmp", sp);
+                FILE *fp = fopen(tmp, "wb");
                 if (fp) {
-                    if (sz > 0) fwrite(buf, 1, (size_t)sz, fp);
-                    fclose(fp);
-                    r = 1;
-                    w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok", fn, sz);
+                    size_t wn = sz > 0 ? fwrite(buf, 1, (size_t)sz, fp) : 0;
+                    int ok = (wn == (size_t)sz) && fclose(fp) == 0;
+                    if (ok && rename(tmp, sp) == 0) {
+                        r = 1;
+                        w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok", fn, sz);
+                    } else {
+                        unlink(tmp);
+                        w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> FAILED", fn, sz);
+                    }
                 }
             }
         } else if (k == 1) { /* FileRead(pchFile, pvData, cubDataToRead) */

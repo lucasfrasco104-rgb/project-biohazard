@@ -82,7 +82,11 @@ __attribute__((weak)) void w64_rumble_set(uint16_t left, uint16_t right) { (void
 static void XInputSetState_(CPU *c)
 {
     uint32_t i = AU(0);
-    if (i > 3 || !g_pads[i].connected) RET(ERROR_DEVICE_NOT_CONNECTED);
+    if (i > 3) RET(ERROR_DEVICE_NOT_CONNECTED);
+    pthread_mutex_lock(&g_mu);
+    int connected = g_pads[i].connected;
+    pthread_mutex_unlock(&g_mu);
+    if (!connected) RET(ERROR_DEVICE_NOT_CONNECTED);
     uint64_t vib = A(1);
     if (i == 0 && vib) w64_rumble_set(rd16(vib), rd16(vib + 2));
     RET(0);
@@ -91,7 +95,11 @@ static void XInputSetState_(CPU *c)
 static void XInputGetCapabilities_(CPU *c)
 {
     uint32_t i = AU(0);
-    if (i > 3 || !g_pads[i].connected) RET(ERROR_DEVICE_NOT_CONNECTED);
+    if (i > 3) RET(ERROR_DEVICE_NOT_CONNECTED);
+    pthread_mutex_lock(&g_mu);
+    int connected = g_pads[i].connected;
+    pthread_mutex_unlock(&g_mu);
+    if (!connected) RET(ERROR_DEVICE_NOT_CONNECTED);
     uint64_t s = A(2);
     memset((void *)(uintptr_t)s, 0, 20);
     wr8(s, 1 /* XINPUT_DEVTYPE_GAMEPAD */); wr8(s + 1, 1 /* GAMEPAD */);
@@ -101,9 +109,26 @@ static void XInputGetCapabilities_(CPU *c)
     RET(0);
 }
 static void XInputEnable_(CPU *c) { RETV(); }
-static void XInputGetKeystroke_(CPU *c) { uint32_t i = AU(0); RET(i <= 3 && g_pads[i].connected ? ERROR_EMPTY_ : ERROR_DEVICE_NOT_CONNECTED); }
+static void XInputGetKeystroke_(CPU *c)
+{
+    uint32_t i = AU(0);
+    if (i > 3) RET(ERROR_DEVICE_NOT_CONNECTED);
+    pthread_mutex_lock(&g_mu);
+    int connected = g_pads[i].connected;
+    pthread_mutex_unlock(&g_mu);
+    RET(connected ? ERROR_EMPTY_ : ERROR_DEVICE_NOT_CONNECTED);
+}
 /* XINPUT_BATTERY_INFORMATION: type 0 (WIRED 1), level 1 (FULL 3) */
-static void XInputGetBatteryInformation_(CPU *c) { uint32_t i = AU(0); if (i > 3 || !g_pads[i].connected) RET(ERROR_DEVICE_NOT_CONNECTED); wr8(A(2), 1); wr8(A(2) + 1, 3); RET(0); }
+static void XInputGetBatteryInformation_(CPU *c)
+{
+    uint32_t i = AU(0);
+    if (i > 3) RET(ERROR_DEVICE_NOT_CONNECTED);
+    pthread_mutex_lock(&g_mu);
+    int connected = g_pads[i].connected;
+    pthread_mutex_unlock(&g_mu);
+    if (!connected) RET(ERROR_DEVICE_NOT_CONNECTED);
+    wr8(A(2), 1); wr8(A(2) + 1, 3); RET(0);
+}
 
 #define XI(dll) \
     { dll, "XInputGetState", XInputGetState_ }, { dll, "XInputSetState", XInputSetState_ }, \
