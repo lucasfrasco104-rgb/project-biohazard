@@ -45,7 +45,10 @@ jobs:
           # runner cannot write SHA256SUMS.txt inside it (run 10 built and
           # signed the APK, then failed here with "Permission denied").
           sudo chown -R "$(id -u):$(id -g)" out
-          (cd out && sha256sum ProjectNemesis-Android-Lazy-*.apk > SHA256SUMS.txt)
+          # tools/build.sh names the APK ProjectBiohazard-Android-Lazy-<ver>.apk
+          # (run 11: the old ProjectNemesis-* glob matched nothing, so
+          # sha256sum failed after the APK was already built and signed).
+          (cd out && sha256sum ProjectBiohazard-Android-Lazy-*.apk > SHA256SUMS.txt)
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
 
@@ -54,7 +57,7 @@ jobs:
         with:
           name: project-nemesis-lazy-apk
           path: |
-            out/ProjectNemesis-Android-Lazy-*.apk
+            out/ProjectBiohazard-Android-Lazy-*.apk
             out/SHA256SUMS.txt
           retention-days: 30
 
@@ -68,7 +71,7 @@ jobs:
           else
             TAG="${{ github.event.inputs.release_tag || 'v0.1.0-lazy' }}"
           fi
-          APK=$(ls out/ProjectNemesis-Android-Lazy-*.apk | head -n 1)
+          APK=$(ls out/ProjectBiohazard-Android-Lazy-*.apk | head -n 1)
           NOTES="Clean-room **Lazy JIT Edition** (zero copyrighted game files, no PC build required). Install on ARM64 Android, import your legally owned **PC RE Engine (2019) (DirectX 11 non-RT branch)** folder or ZIP/ZIP64 pack (internal storage or removable SD card), and play — x86-64 code from \`re2.exe\` compiles on-device via Cranelift ARM64 JIT into a persistent cache."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" out/SHA256SUMS.txt --clobber
