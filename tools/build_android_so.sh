@@ -20,21 +20,33 @@ if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
 "$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_241 hp_dxvk_269
 J="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$J"
+# Never ship a stale .so from a previous run: $J is fully generated (gitignored).
+# If a backend is ever dropped or renamed, its old copy must not survive into the APK.
+rm -f "$J"/libmain.so "$J"/libSDL3.so "$J"/libhp_dxvk_*.so \
+  "$J"/libmain_hook.so "$J"/libfile_redirect_hook.so "$J"/libgsl_alloc_hook.so \
+  "$J"/libhook_impl.so "$J"/libvulkan_turnip.so
 S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-"$S" --strip-unneeded -o "$J/libmain.so" "$BD/libmain.so"
-"$S" --strip-unneeded -o "$J/libSDL3.so" "$(find "$BD" -name libSDL3.so | head -1)"
+# Fail fast if a .so the runtime loads is missing: a silent skip here once
+# shipped an APK without libhp_dxvk_241.so, which the loader then hid behind
+# a quiet fallback to 1.9.2 (patch 15 lesson). Every required .so must exist.
+copy_so() { # $1 = built .so path, $2 = file name in $J
+  [ -n "$1" ] && [ -f "$1" ] || { echo "ERROR: required native lib missing: $2 (not built under $BD)" >&2; exit 1; }
+  "$S" --strip-unneeded -o "$J/$2" "$1"
+}
+copy_so "$BD/libmain.so" libmain.so
+copy_so "$(find "$BD" -name libSDL3.so | head -n1)" libSDL3.so
 for b in libhp_dxvk_192.so libhp_dxvk_241.so libhp_dxvk_269.so; do
-  BSRC=$(find "$BD" -name "$b" | head -n1)
-  [ -n "$BSRC" ] && "$S" --strip-unneeded -o "$J/$b" "$BSRC"
+  copy_so "$(find "$BD" -name "$b" | head -n1)" "$b"
 done
 if [ -d "$BD/adrenotools" ]; then
   "$NINJA" -C "$BD" -j"${JOBS:-14}" main_hook file_redirect_hook gsl_alloc_hook hook_impl
   for h in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
-    SRC=$(find "$BD/adrenotools" -name "$h" | head -n1)
-    [ -n "$SRC" ] && "$S" --strip-unneeded -o "$J/$h" "$SRC"
+    copy_so "$(find "$BD/adrenotools" -name "$h" | head -n1)" "$h"
   done
 fi
 if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
   cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
+else
+  echo "warning: bundled Turnip not found, APK ships without libvulkan_turnip.so (System driver fallback)"
 fi
 ls -lh "$J"

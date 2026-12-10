@@ -29,9 +29,15 @@ if [ ! -d dxvk-native/.git ]; then
   echo "dxvk-native $DXVK_TAG"
 fi
 
+# dxvk-gplall has no release tag: GPLALL-master-2.6.9 is a moving branch, so
+# pin the exact commit CI builds today (HEAD of the branch on 2026-12-10,
+# verified with git ls-remote). A future upstream push must no silently
+# change what the next clean build compiles.
+DXVK_GPLALL_SHA=e9a8af02fa6412a4cd30d7abb7cc8c99c3c228b4
 if [ ! -d dxvk-gplall/.git ]; then
-  git clone -q --depth 1 --branch GPLALL-master-2.6.9 https://github.com/Digger1955/dxvk-gplall.git dxvk-gplall
-  echo "dxvk-gplall GPLALL-master-2.6.9"
+  git clone -q https://github.com/Digger1955/dxvk-gplall.git dxvk-gplall
+  git -C dxvk-gplall checkout -q "$DXVK_GPLALL_SHA"
+  echo "dxvk-gplall $DXVK_GPLALL_SHA (was branch GPLALL-master-2.6.9)"
 fi
 
 if [ ! -d dxvk-gplasync/.git ]; then
@@ -75,9 +81,17 @@ done
   tar xzf dl/SDL3-3.2.12.tar.gz
 }
 
+# libadrenotools has no tag: pin the exact commit CI builds today (HEAD on
+# 2026-12-10, verified with git ls-remote). Full clone (not --depth 1) so the
+# pinned commit can be checked out, then submodules at the commit recorded
+# by that checkout (lib/linkernsbypass). A future upstream push must no
+# silently change what the next clean build compiles.
+ADRENOTOOLS_SHA=8fae8ce254dfc1344527e05301e43f37dea2df80
 if [ ! -f libadrenotools/CMakeLists.txt ]; then
-  echo "fetch libadrenotools"
-  git clone -q --depth 1 --recursive https://github.com/bylaws/libadrenotools.git libadrenotools
+  echo "fetch libadrenotools $ADRENOTOOLS_SHA"
+  git clone -q https://github.com/bylaws/libadrenotools.git libadrenotools
+  git -C libadrenotools checkout -q "$ADRENOTOOLS_SHA"
+  git -C libadrenotools submodule update --init --recursive --depth 1
 fi
 
 if [ ! -f turnip/libvulkan_turnip.so ]; then
@@ -92,9 +106,17 @@ if [ ! -f turnip/libvulkan_turnip.so ]; then
   rm -f "$TMPZIP"
 fi
 
+# stb has no tag: pin the exact commit CI builds today (HEAD on 2026-12-10,
+# verified with git ls-remote; tarball download + extraction verified
+# 2026-12-10: the archive contains stb_vorbis.c at its top level). Same
+# get()+tar pattern already used for SDL3 above; no git checkout needed
+# because stb has no submodules.
+STB_SHA=6b5799bae8a1fe3792691ef4b72ae26434c3e799
 if [ ! -f stb/stb_vorbis.c ]; then
-  echo "fetch stb (stb_vorbis.c)"
-  git clone -q --depth 1 https://github.com/nothings/stb.git stb
+  echo "fetch stb $STB_SHA (stb_vorbis.c)"
+  get "https://codeload.github.com/nothings/stb/tar.gz/$STB_SHA" "dl/stb-$STB_SHA.tar.gz"
+  mkdir -p stb
+  tar xzf "dl/stb-$STB_SHA.tar.gz" --strip-components=1 -C stb
 fi
 
 echo "third_party ready"

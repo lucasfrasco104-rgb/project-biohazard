@@ -5,6 +5,17 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Storage (item 3, buildcfg 2026-12-10): intentionally NO storage permissions
+         (no READ/WRITE_EXTERNAL_STORAGE, MANAGE_EXTERNAL_STORAGE or READ_MEDIA_*).
+         Game data is reached only via the Storage Access Framework
+         (ACTION_OPEN_DOCUMENT_TREE / ACTION_OPEN_DOCUMENT in Launcher.pickFolder /
+         pickPack) and copied into app-specific external storage
+         (getExternalFilesDir -> Android/data/ch.plum.re7recomp/files/game), which
+         needs no permission on any API level; the native loader opens files only
+         under that dir (runtime/src/modules.c:map_module, argv[1] = game_dir).
+         Do NOT "fix" this by adding android:requestLegacyExternalStorage (ignored
+         at targetSdk 30+) or MANAGE_EXTERNAL_STORAGE (unnecessary: needs a Settings
+         flow + a Play-policy justification, and the APK is sideloaded). -->
     <!-- allowNativeHeapPointerTagging=false: guest x86-64 code treats pointers as plain 64-bit integers. -->
     <application
         android:label="@string/app_name"

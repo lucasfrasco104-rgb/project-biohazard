@@ -117,6 +117,17 @@ LIFTED=$("$NM" -D android/app/src/main/jniLibs/arm64-v8a/libmain.so 2>/dev/null 
 [ "$LIFTED" = "0" ] || { echo "ERROR: lifted symbols found in libmain.so ($LIFTED)"; exit 1; }
 "$READELF" -lW android/app/src/main/jniLibs/arm64-v8a/libmain.so | grep LOAD
 echo "Clean-room ELF check PASS (0 lifted symbols)"
+# Fail fast if a native lib the runtime loads is missing from jniLibs: the
+# loader falls back silently to DXVK 1.9.2 when a backend .so is absent, so a
+# missing file here must never reach the APK (patch 15 lesson).
+for _so in libmain.so libSDL3.so libhp_dxvk_192.so libhp_dxvk_241.so libhp_dxvk_269.so; do
+  [ -f "android/app/src/main/jniLibs/arm64-v8a/$_so" ] || { echo "ERROR: $_so missing from jniLibs/arm64-v8a" >&2; exit 1; }
+done
+for _so in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
+  [ -f "android/app/src/main/jniLibs/arm64-v8a/$_so" ] || echo "warning: optional adrenotools hook $_so missing from jniLibs"
+done
+[ -f "android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so" ] || echo "warning: bundled Turnip libvulkan_turnip.so missing from jniLibs"
+echo "Native libs check PASS (libmain + libSDL3 + 3 DXVK backends present)"
 
 echo "== 6/7 generate procedural launcher icons"
 if [ ! -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ] || [ ! -f docs/icon_512.png ] || [ -n "$FORCE" ]; then
@@ -154,6 +165,30 @@ fi
 rm -f "$OUT.idsig" "$ALIGNED"
 "$BT/zipalign" -c -P 16 4 "$OUT"
 "$BT/apksigner" verify --verbose "$OUT" | grep -E "Verifies|Verified using"
+# Verify the signed APK actually contains every native lib the runtime loads
+# (AGP packaging must not silently drop one): same list as step 5, checked
+# against lib/arm64-v8a/ inside the APK. Also fails on any non-arm64-v8a
+# native lib, which would mean a 32-bit ABI leaked into the build.
+python3 - "$OUT" <<'PYEOF'
+import sys, zipfile
+apk = sys.argv[1]
+names = set(zipfile.ZipFile(apk).namelist())
+want = ["libmain.so", "libSDL3.so", "libhp_dxvk_192.so",
+        "libhp_dxvk_241.so", "libhp_dxvk_269.so"]
+missing = [s for s in want if "lib/arm64-v8a/" + s not in names]
+if missing:
+    print("ERROR: APK %s is missing native libs: %s" % (apk, ", ".join(missing)), file=sys.stderr)
+    sys.exit(1)
+for s in ["libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so",
+          "libhook_impl.so", "libvulkan_turnip.so"]:
+    if "lib/arm64-v8a/" + s not in names:
+        print("warning: optional %s missing from APK" % s)
+extra32 = sorted(n for n in names if n.startswith("lib/") and not n.startswith("lib/arm64-v8a/"))
+if extra32:
+    print("ERROR: APK %s contains non-arm64-v8a native libs: %s" % (apk, ", ".join(extra32)), file=sys.stderr)
+    sys.exit(1)
+print("APK native libs check PASS (%d required .so in lib/arm64-v8a)" % len(want))
+PYEOF
 (cd out && sha256sum "$(basename "$OUT")" > SHA256SUMS.txt)
 ls -lh "$OUT"
 cat out/SHA256SUMS.txt

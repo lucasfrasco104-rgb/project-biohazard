@@ -16,7 +16,9 @@ if [ "$T" = host ]; then
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ >/dev/null
   ninja -C build/dxvk-host
 else
-  NDK=${ANDROID_NDK:-$(ls -d /sdk/ndk/* | tail -1)}
+  NDK=${ANDROID_NDK:-/sdk/ndk/27.3.13750724}
+  [ -d "$NDK" ] || NDK=$(ls -d /sdk/ndk/27.* 2>/dev/null | head -n1)
+  [ -d "$NDK" ] || { echo "ANDROID_SDK has no NDK 27.x"; exit 1; }
   cmake -S gfx/dxvk -B build/dxvk-android -G Ninja -DDXVK_SOURCE=$ROOT/$SRC -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
     -DANDROID_STL=c++_static >/dev/null
