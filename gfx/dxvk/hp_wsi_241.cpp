@@ -75,6 +75,13 @@ void* hp_wsi_set_window(ANativeWindow* window) {
         if (window == g_window) return g_handle;
         if (window) {
             ANativeWindow_acquire(window);
+            // Fill the window with the (smaller) render buffer: without this
+            // the compositor upscales preserving aspect, so a 640x360 render
+            // on a 2400x1080 (20:9) view pillarboxes. The view is already
+            // aspect-sized by the launcher, so scaling to the window is
+            // correct in every aspect mode (16:9/4:3 views are letterboxed
+            // to the right aspect; only aspect=full stretches, by ~25%).
+            ANativeWindow_setScalingMode(window, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
             if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
             else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
         }
