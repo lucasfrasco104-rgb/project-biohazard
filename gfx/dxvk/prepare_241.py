@@ -447,8 +447,11 @@ extern "C" const char* hp_userdir(void);
 // (called from the DxvkDevice init list) fills these in; the C export below
 // and the destructor save through them. A mutex guards the save path because
 // the host may call hp_dxvk_save_pipeline_cache at shutdown.
+// NOTE: this block sits at file scope, OUTSIDE namespace dxvk, so every DXVK
+// name here must be dxvk::-qualified (Rc, vk::DeviceFn, DxvkDevice::) —
+// run 7 failed at 4/7 with unqualified names here.
 static VkPipelineCache g_hpPipeCache = VK_NULL_HANDLE;
-static Rc<vk::DeviceFn> g_hpPipeVkd;
+static dxvk::Rc<dxvk::vk::DeviceFn> g_hpPipeVkd;
 static dxvk::mutex g_hpPipeCacheMu;
 
 static std::string hpPipeCachePath() {
@@ -483,7 +486,7 @@ extern "C" void hp_dxvk_save_pipeline_cache(void) {
   hpSavePipelineCacheStatic();
 }
 
-VkPipelineCache DxvkDevice::initHpPipelineCache(const Rc<vk::DeviceFn>& vkd) {
+VkPipelineCache dxvk::DxvkDevice::initHpPipelineCache(const dxvk::Rc<dxvk::vk::DeviceFn>& vkd) {
   std::vector<char> blob;
   std::string p = hpPipeCachePath();
   if (!p.empty()) {
@@ -513,7 +516,7 @@ VkPipelineCache DxvkDevice::initHpPipelineCache(const Rc<vk::DeviceFn>& vkd) {
   return VK_NULL_HANDLE;
 }
 
-void DxvkDevice::saveHpPipelineCache() {
+void dxvk::DxvkDevice::saveHpPipelineCache() {
   hpSavePipelineCacheStatic();
 }
 """,
