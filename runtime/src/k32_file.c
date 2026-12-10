@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -257,13 +258,23 @@ static void settings_defaults(const char *path)
  * 256 KiB read/write loop as fallback (emulated/FUSE storage rejects
  * copy_file_range with EINVAL/EXDEV). Both fds keep their offsets, so the
  * fallback resumes exactly where a partial copy_file_range stopped.
- * Returns 0 on success, -1 on error (errno set). Short writes are errors. */
+ * Returns 0 on success, -1 on error (errno set). Short writes are errors.
+ *
+ * NOTE: Bionic only declares the copy_file_range() libc wrapper at API 34
+ * (guarded by __BIONIC_AVAILABILITY_GUARD(34) in <unistd.h>); this TU
+ * targets API 29, so the wrapper is not declared here. Call the syscall
+ * directly instead: SYS_copy_file_range comes from <sys/syscall.h> (kernel
+ * __NR_* names, not availability-guarded; 285 on arm64) and syscall() is
+ * declared in <unistd.h> at every API level. Same kernel call, same
+ * zero-copy behaviour; on kernels older than 4.5 it fails with ENOSYS
+ * and the loop below takes over. */
 static int copy_fd(int in, int out)
 {
 #ifdef __linux__
+#  ifdef SYS_copy_file_range
     int cfr_ok = 0;
     for (;;) {
-        ssize_t n = copy_file_range(in, NULL, out, NULL, 1u << 20, 0);
+        ssize_t n = (ssize_t)syscall(SYS_copy_file_range, in, NULL, out, NULL, 1u << 20, 0);
         if (n == 0) return 0;
         if (n > 0) { cfr_ok = 1; continue; }
         if (errno == EINTR) continue;
@@ -271,6 +282,7 @@ static int copy_fd(int in, int out)
                         errno == EOPNOTSUPP || errno == EPERM)) break;
         return -1;
     }
+#  endif
 #endif
     char buf[256 * 1024];
     ssize_t n;
