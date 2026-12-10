@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -84,9 +85,18 @@ void* hp_wsi_set_window(ANativeWindow* window) {
             // aspect-sized by the launcher, so scaling to the window is
             // correct in every aspect mode (16:9/4:3 views are letterboxed
             // to the right aspect; only aspect=full stretches, by ~25%).
-            hp_native_window_set_scaling_mode(window, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
-            if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
+            // DIAG 0.3.10: capture + log the scaling call (logging only; the
+            // scaling + geometry calls below are unchanged).
+            int diag_magic = hp_diag_res_magic(window);
+            int diag_w0 = ANativeWindow_getWidth(window);
+            int diag_h0 = ANativeWindow_getHeight(window);
+            int diag_rc = hp_native_window_set_scaling_mode(window, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
+            int diag_geom_rc = 0;
+            if (g_screen_fixed) diag_geom_rc = ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
             else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
+            int diag_w1 = ANativeWindow_getWidth(window);
+            int diag_h1 = ANativeWindow_getHeight(window);
+            hp_diag_res_log_set_window(window, diag_magic, diag_rc, diag_geom_rc, diag_w0, diag_h0, diag_w1, diag_h1, g_screen_w, g_screen_h);
         }
         if (g_window) ANativeWindow_release(g_window);
         g_window = window;
@@ -106,6 +116,7 @@ void* hp_wsi_set_window(void*) { return nullptr; }
 #endif
 
 void hp_wsi_present_begin(void) {
+    hp_diag_res_log_first_present();  // DIAG 0.3.10: re-print attach state at first present.
     std::unique_lock<std::mutex> l(g_gate_mu);
     while (g_paused || !target_now()) g_gate_cv.wait_for(l, std::chrono::milliseconds(100));
     g_presenting = true;
@@ -185,8 +196,10 @@ public:
     void resizeWindow(HWND window, DxvkWindowState*, uint32_t w, uint32_t h) override {
         std::lock_guard<std::mutex> l(g_mu);
 #ifdef __ANDROID__
-        if (g_window && window && ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0) == 0) {
-            g_buf_w = w; g_buf_h = h;
+        if (g_window && window) {
+            int diag_rc = ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, 0);
+            hp_diag_res_log_resize(w, h, diag_rc);  // DIAG 0.3.10
+            if (diag_rc == 0) { g_buf_w = w; g_buf_h = h; }
         }
 #else
         (void)window; (void)w; (void)h;
@@ -213,7 +226,34 @@ public:
         if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
         VkAndroidSurfaceCreateInfoKHR info{ VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR };
         info.window = g_window;
-        return fn(inst, &info, nullptr, surface);
+        VkResult vr = fn(inst, &info, nullptr, surface);
+        // DIAG 0.3.10: log the surface capabilities the compositor reports (read-only query).
+        if (vr == VK_SUCCESS) {
+            auto enumDev = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
+            auto getCaps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+            if (enumDev && getCaps) {
+                uint32_t ndev = 0;
+                if (enumDev(inst, &ndev, nullptr) == VK_SUCCESS && ndev > 0) {
+                    std::vector<VkPhysicalDevice> devs(ndev);
+                    if (enumDev(inst, &ndev, devs.data()) == VK_SUCCESS && ndev > 0) {
+                        VkSurfaceCapabilitiesKHR caps{};
+                        if (getCaps(devs[0], *surface, &caps) == VK_SUCCESS) {
+                            std::fprintf(stderr, "[diag-res] surface caps: currentExtent=%ux%u minImageExtent=%ux%u maxImageExtent=%ux%u (currentExtent==render => layer is fixed size; ==view => layer is the view)\n",
+                                caps.currentExtent.width, caps.currentExtent.height,
+                                caps.minImageExtent.width, caps.minImageExtent.height,
+                                caps.maxImageExtent.width, caps.maxImageExtent.height);
+                        } else {
+                            std::fprintf(stderr, "[diag-res] surface caps: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed\n");
+                        }
+                    }
+                }
+            } else {
+                std::fprintf(stderr, "[diag-res] surface caps: could not load enumerate/caps functions\n");
+            }
+        } else {
+            std::fprintf(stderr, "[diag-res] createSurface failed vr=%d\n", (int)vr);
+        }
+        return vr;
 #else
         (void)gipa; (void)inst; (void)surface;
         return VK_ERROR_EXTENSION_NOT_PRESENT;

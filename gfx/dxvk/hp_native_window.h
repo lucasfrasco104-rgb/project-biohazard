@@ -34,6 +34,8 @@
 #include <android/native_window.h>
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <cstdio>
 
 #ifndef NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW
 #define NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW 1
@@ -98,6 +100,82 @@ static inline int hp_native_window_set_scaling_mode(ANativeWindow* window, int m
     if (w->common.magic != static_cast<int>(HP_NATIVE_WINDOW_MAGIC)) return -2;
     if (w->perform == nullptr) return -3;
     return w->perform(window, NATIVE_WINDOW_SET_SCALING_MODE, mode);
+}
+
+// ---- 0.3.10-diag: diagnostic logging state (logging only, no behavior change) ----
+// The scaling mode cannot be read back: AOSP system/window.h defines only
+// NATIVE_WINDOW_SET_SCALING_MODE (perform opcode 10); there is no GET opcode
+// and no query() attribute for the mode. So the diagnosis can only log what
+// was requested (the helper return IS the perform() return) and the window
+// geometry, plus the surface capabilities (currentExtent) at surface creation.
+struct hp_diag_res_state {
+    std::atomic<int> set_window_calls{0};
+    std::atomic<int> scaling_rc{-99};
+    std::atomic<int> magic{0};
+    std::atomic<int> win_w_before{0};
+    std::atomic<int> win_h_before{0};
+    std::atomic<int> win_w_after{0};
+    std::atomic<int> win_h_after{0};
+    std::atomic<int> geom_rc{0};
+    std::atomic<int> resize_calls{0};
+    std::atomic<int> first_present_logged{0};
+};
+
+static inline hp_diag_res_state& hp_diag_res() {
+    static hp_diag_res_state s;
+    return s;
+}
+
+// Read common.magic through the mirror (same read the helper does).
+static inline int hp_diag_res_magic(ANativeWindow* window) {
+    if (window == nullptr) return 0;
+    const struct hp_native_window* w =
+        reinterpret_cast<const struct hp_native_window*>(window);
+    return w->common.magic;
+}
+
+// Called from hp_wsi_set_window after the (unchanged) scaling + geometry calls.
+static inline void hp_diag_res_log_set_window(ANativeWindow* window, int magic, int rc, int geom_rc,
+                                              int w0, int h0, int w1, int h1,
+                                              uint32_t screen_w, uint32_t screen_h) {
+    hp_diag_res_state& d = hp_diag_res();
+    int n = d.set_window_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    d.scaling_rc.store(rc, std::memory_order_relaxed);
+    d.magic.store(magic, std::memory_order_relaxed);
+    d.win_w_before.store(w0, std::memory_order_relaxed);
+    d.win_h_before.store(h0, std::memory_order_relaxed);
+    d.win_w_after.store(w1, std::memory_order_relaxed);
+    d.win_h_after.store(h1, std::memory_order_relaxed);
+    d.geom_rc.store(geom_rc, std::memory_order_relaxed);
+    std::fprintf(stderr,
+        "[diag-res] set_window #%d win=%p magic=0x%08x (expect 0x5f776e64) scaling_rc=%d "
+        "(0=perform ok, -1 null, -2 magic, -3 perform null, else perform rc) geom_rc=%d "
+        "win %dx%d -> %dx%d screen %ux%u\n",
+        n, (void*)window, (unsigned)magic, rc, geom_rc, w0, h0, w1, h1, screen_w, screen_h);
+}
+
+// Called from hp_wsi_present_begin: re-prints the attach-time state at first present.
+static inline void hp_diag_res_log_first_present() {
+    hp_diag_res_state& d = hp_diag_res();
+    if (d.first_present_logged.exchange(1, std::memory_order_relaxed) != 0) return;
+    std::fprintf(stderr,
+        "[diag-res] first present: set_window_calls=%d scaling_rc=%d magic=0x%08x "
+        "win %dx%d -> %dx%d geom_rc=%d resize_calls=%d\n",
+        d.set_window_calls.load(std::memory_order_relaxed),
+        d.scaling_rc.load(std::memory_order_relaxed),
+        (unsigned)d.magic.load(std::memory_order_relaxed),
+        d.win_w_before.load(std::memory_order_relaxed),
+        d.win_h_before.load(std::memory_order_relaxed),
+        d.win_w_after.load(std::memory_order_relaxed),
+        d.win_h_after.load(std::memory_order_relaxed),
+        d.geom_rc.load(std::memory_order_relaxed),
+        d.resize_calls.load(std::memory_order_relaxed));
+}
+
+static inline void hp_diag_res_log_resize(uint32_t w, uint32_t h, int rc) {
+    hp_diag_res_state& d = hp_diag_res();
+    int n = d.resize_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::fprintf(stderr, "[diag-res] resizeWindow #%d -> %ux%u geom_rc=%d\n", n, w, h, rc);
 }
 
 #endif  // __ANDROID__
