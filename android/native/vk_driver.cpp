@@ -25,6 +25,13 @@
 #include <vector>
 #ifdef RE2_ADRENOTOOLS
 #include <adrenotools/driver.h>
+// VK_KHR_android_surface symbols (VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
+// VkAndroidSurfaceCreateInfoKHR) are only declared when
+// VK_USE_PLATFORM_ANDROID_KHR is defined before including vulkan.h -- the NDK
+// headers do not define it for you (run 16: 'use of undeclared identifier'
+// at the DXVK 2.x driver gate). Same pattern as gfx/dxvk/hp_wsi.cpp and
+// gfx/dxvk/CMakeLists.txt:28.
+#define VK_USE_PLATFORM_ANDROID_KHR
 #include <vulkan/vulkan.h>
 #endif
 
