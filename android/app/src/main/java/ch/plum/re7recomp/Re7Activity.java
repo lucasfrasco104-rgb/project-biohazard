@@ -292,9 +292,9 @@ public class Re7Activity extends SDLActivity {
         }
 
         if (!"native".equals(resMode) || forceAspect) {
-            int maxW = "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : "1080".equals(resMode) ? 1920 : "native".equals(resMode) ? viewW : 1280;
+            int maxW = "540".equals(resMode) ? 960 : "480".equals(resMode) ? 852 : "360".equals(resMode) ? 640 : "900".equals(resMode) ? 1600 : "1080".equals(resMode) ? 1920 : "native".equals(resMode) ? viewW : 1280;
             if ("4_3".equals(aspectMode) && !"native".equals(resMode)) {
-                maxW = "540".equals(resMode) ? 800 : "900".equals(resMode) ? 1200 : "1080".equals(resMode) ? 1440 : 960;
+                maxW = "540".equals(resMode) ? 800 : "480".equals(resMode) ? 640 : "360".equals(resMode) ? 480 : "900".equals(resMode) ? 1200 : "1080".equals(resMode) ? 1440 : 960;
             }
             int sw = Math.min(viewW, maxW);
             sw = Math.max(640, (sw / 4) * 4);
@@ -304,6 +304,8 @@ public class Re7Activity extends SDLActivity {
                 else if (sw == 1600) sh = 900;
                 else if (sw == 1280) sh = 720;
                 else if (sw == 960) sh = 540;
+                else if (sw == 852) sh = 480;
+                else if (sw == 640) sh = 360;
             } else if ("16_10".equals(aspectMode)) {
                 if (sw == 1920) sh = 1200;
                 else if (sw == 1600) sh = 1000;
@@ -314,6 +316,8 @@ public class Re7Activity extends SDLActivity {
                 else if (sw == 1200) sh = 900;
                 else if (sw == 960) sh = 720;
                 else if (sw == 800) sh = 600;
+                else if (sw == 640) sh = 480;
+                else if (sw == 480) sh = 360;
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
             mSurface.getHolder().setFixedSize(sw, sh);

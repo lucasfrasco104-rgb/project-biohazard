@@ -446,6 +446,29 @@ void w64_native_call(CPU *c, uint64_t fn)
         goto generic;
     case NK_RESIZE_BUFFERS:     /* (this, count, w, h, fmt, flags) */
         w64_log("[dxgi] ResizeBuffers(%u, %ux%u, fmt %u, flags %#x)", AU(1), AU(2), AU(3), AU(4), AU(5));
+        /* Lock the swapchain to the real surface size: RE Engine keeps asking for
+         * 1920x1080 (its display-mode table index 0) while the Android surface is
+         * the launcher render size (e.g. 960x432); every mismatch recreates the
+         * swapchain. DXVK already clamps the real buffers to the surface, so
+         * handing it the surface size is a no-op for the buffers and skips the
+         * recreation. W64_SCREEN is written by android_main at startup.
+         * HP_DXVK_LOCK_SWAPCHAIN=0 disables (pass-through). */
+        {
+            static int lock_init = 0, lock_on = 1, scr_w = 0, scr_h = 0;
+            if (!lock_init) {
+                lock_init = 1;
+                const char *le = getenv("HP_DXVK_LOCK_SWAPCHAIN");
+                if (le && *le && atoi(le) == 0) lock_on = 0;
+                const char *sc = getenv("W64_SCREEN");
+                if (sc && sscanf(sc, "%dx%d", &scr_w, &scr_h) != 2) { scr_w = 0; scr_h = 0; }
+            }
+            if (lock_on && scr_w > 0 && scr_h > 0 && AU(2) != 0 && AU(3) != 0 &&
+                    ((uint32_t)AU(2) != (uint32_t)scr_w || (uint32_t)AU(3) != (uint32_t)scr_h)) {
+                w64_log("[dxgi] ResizeBuffers locked to %dx%d (requested %ux%u)", scr_w, scr_h, AU(2), AU(3));
+                c->r8 = (uint64_t)(uint32_t)scr_w;
+                c->r9 = (uint64_t)(uint32_t)scr_h;
+            }
+        }
         goto generic;
     generic:
     default:

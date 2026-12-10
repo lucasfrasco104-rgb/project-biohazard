@@ -18,6 +18,8 @@
     <string name="preset_high">Hoch (PC-Qualität · 2–4 GB Tex)</string>
     <string name="setting_res">Auflösung: %1$s</string>
     <string name="res_540p">540p (Am schnellsten · 960 px)</string>
+    <string name="res_480p">480p (852 px)</string>
+    <string name="res_360p">360p (640 px)</string>
     <string name="res_720p">720p (Ausgewogen · 1280 px)</string>
     <string name="res_900p">900p (Scharf · 1600 px)</string>
     <string name="res_1080p">1080p (Full HD · 1920 px)</string>

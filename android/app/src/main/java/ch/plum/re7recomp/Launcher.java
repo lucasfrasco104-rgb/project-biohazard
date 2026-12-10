@@ -39,7 +39,7 @@ import java.util.Locale;
 public class Launcher extends Activity {
     private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4;
     static final String PREFS = "re7recomp";
-    static final String PREF_RES = "res_mode";     // 540 | 720 | 900 | 1080 | native
+    static final String PREF_RES = "res_mode";     // 360 | 480 | 540 | 720 | 900 | 1080 | native
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
     static final String PREF_FPS = "fps_cap";      // 30 | 48 | 60
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
@@ -271,6 +271,8 @@ public class Launcher extends Activity {
         String res = p.getString(PREF_RES, defaultRes());
         int resStr = R.string.res_720p;
         if ("540".equals(res)) resStr = R.string.res_540p;
+        else if ("480".equals(res)) resStr = R.string.res_480p;
+        else if ("360".equals(res)) resStr = R.string.res_360p;
         else if ("900".equals(res)) resStr = R.string.res_900p;
         else if ("1080".equals(res)) resStr = R.string.res_1080p;
         else if ("native".equals(res)) resStr = R.string.res_native;
@@ -703,7 +705,7 @@ public class Launcher extends Activity {
         resBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_RES, defaultRes());
-            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "1080" : "1080".equals(cur) ? "native" : "native".equals(cur) ? "540" : "720";
+            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "1080" : "1080".equals(cur) ? "native" : "native".equals(cur) ? "540" : "540".equals(cur) ? "480" : "480".equals(cur) ? "360" : "720";
             p.edit().putString(PREF_RES, next).apply();
             updateSettingButtons();
         });

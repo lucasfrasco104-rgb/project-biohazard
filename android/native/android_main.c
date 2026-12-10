@@ -754,14 +754,17 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
     int async_on = (strcmp(async_mode, "off") != 0);
-    int gpl_on = (strcmp(async_mode, "async") != 0);
-    /* GPL toggle (launcher pref dxvk_gpl): "0" forces Graphics Pipeline Library off
-     * even in gpl_async mode; anything else follows the async mode. */
+    /* GPL toggle (launcher pref dxvk_gpl): "0" forces Graphics Pipeline Library off;
+     * anything else enables it on 2.x backends. The async mode (gpl_async/async/off)
+     * only controls async shader compilation, NOT GPL — previously "async" silently
+     * forced GPL off even with gpl=auto (0.3.6-mali1 phone log: async=async, gpl=auto,
+     * GPL off). PanVK advertises VK_EXT_graphics_pipeline_library and DXVK decides
+     * at runtime with "Auto". */
     const char *gpl_env = getenv("HP_DXVK_GPL");
-    int gpl_lib = gpl_on && !(gpl_env && strcmp(gpl_env, "0") == 0);
+    int gpl_lib = !(gpl_env && strcmp(gpl_env, "0") == 0);
     const char *gpl_str = (is_dxvk_269 || is_dxvk_241) ? (gpl_lib ? "on" : "off") : "n/a";
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
-    setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_on) ? "1" : "0", 1);
+    setenv("DXVK_GPLASYNCCACHE", (async_on && gpl_lib) ? "1" : "0", 1);
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
     int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 2;
     if (compiler_threads < 1) compiler_threads = 1;
