@@ -183,11 +183,9 @@ public:
 #endif
     }
 
-    void saveWindowState(HWND, DxvkWindowState*, bool) override {}
-    void restoreWindowState(HWND, DxvkWindowState*, bool) override {}
-    bool setWindowMode(HMONITOR h, HWND w, DxvkWindowState*, const WsiMode&) override { return h == monitor() && isWindow(w); }
+    bool setWindowMode(HMONITOR h, HWND w, const WsiMode&) override { return h == monitor() && isWindow(w); }
     bool enterFullscreenMode(HMONITOR h, HWND w, DxvkWindowState*, bool) override { return h == monitor() && isWindow(w); }
-    bool leaveFullscreenMode(HWND w, DxvkWindowState*) override { return isWindow(w); }
+    bool leaveFullscreenMode(HWND w, DxvkWindowState*, bool) override { return isWindow(w); }
     bool restoreDisplayMode() override { return true; }
     HMONITOR getWindowMonitor(HWND w) override { return isWindow(w) ? monitor() : nullptr; }
     bool isWindow(HWND w) override { std::lock_guard<std::mutex> l(g_mu); return have_target() && w != nullptr; }
