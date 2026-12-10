@@ -398,6 +398,8 @@ public class Launcher extends Activity {
         if (lastRunView == null) return;
         File marker = new File(new File(getCacheDir(), "adrenotools"), "driver_failed.txt");
         String failReason = readSmallFile(marker);
+        File bcMarker = new File(new File(getCacheDir(), "adrenotools"), "bc_missing.txt");
+        String bcReason = readSmallFile(bcMarker);
         String lastDiag = readSmallFile(new File(userDir(this), "last_diag.txt"));
         String drvLine = "", dxvkLine = "";
         if (!lastDiag.isEmpty()) {
@@ -408,6 +410,10 @@ public class Launcher extends Activity {
         }
         if (!failReason.isEmpty()) {
             lastRunView.setText(getString(R.string.drv_failed_warn, failReason));
+            lastRunView.setTextColor(Color.rgb(255, 120, 110));
+            lastRunView.setVisibility(View.VISIBLE);
+        } else if (!bcReason.isEmpty()) {
+            lastRunView.setText(getString(R.string.bc_missing_warn, bcReason));
             lastRunView.setTextColor(Color.rgb(255, 120, 110));
             lastRunView.setVisibility(View.VISIBLE);
         } else if (!drvLine.isEmpty() || !dxvkLine.isEmpty()) {
@@ -985,7 +991,6 @@ public class Launcher extends Activity {
         File found = gameDir(this);
         boolean ok = GameImporter.installed(found);
         List<File> packSearch = new ArrayList<>(allObbDirs(this));
-        packSearch.add(GameImporter.HUB_FALLBACK);
         File pack = ok ? null : GameImporter.findPack(packSearch);
         if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
         play.setEnabled(ok);
@@ -1085,6 +1090,11 @@ public class Launcher extends Activity {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
+        // Write grant: onActivityResult deletes the source pack via
+        // DocumentsContract.deleteDocument after a successful unpack; without
+        // this flag ACTION_OPEN_DOCUMENT grants read-only and the delete throws
+        // SecurityException (silently ignored today, so the zip is never freed).
+        i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
         startActivityForResult(i, PICK_PACK);
     }

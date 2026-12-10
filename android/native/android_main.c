@@ -29,6 +29,8 @@ void re2LoadCustomVulkanDriver(const char *tempDir);
 void *re2GetVulkanInstanceProcAddr(void);
 const char *re2GetVulkanDriverSummary(void);
 const char *re2GetDetectedGpu(void);
+int re2GetVulkanTextureBC(void);
+const char *re2GetVulkanTextureCaps(void);
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa);
 int hp_dxvk_backend_ver(void);
 const char *hp_dxvk_backend_name(void);
@@ -117,6 +119,7 @@ static void *game_thread(void *arg)
     (void)arg;
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
     g_rc = w64_run_entry();
+    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
     w64_log("[android] game returned %d", g_rc);
     w64_shutdown(g_rc);
     return NULL;
@@ -736,6 +739,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
     re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
 
+    /* BC texture check (see vk_driver.cpp): DXVK's D3D11 baseline REQUIRES
+     * VkPhysicalDeviceFeatures.textureCompressionBC -- every RE7 texture is
+     * BCn and upstream DXVK has no software decode / ASTC / ETC2 fallback.
+     * Without it DXVK refuses the device and D3D11CreateDevice fails with
+     * E_FAIL. Abort here, before loading any DXVK backend, instead of
+     * letting the game hit that opaque failure: the reason is already in
+     * <cache>/adrenotools/bc_missing.txt and the launcher shows it in red.
+     * Only a definitive "no" aborts (-1 = never probed: carry on). */
+    if (re2GetVulkanTextureBC() == 0) {
+        w64_log("[android] FATAL: selected Vulkan driver has no textureCompressionBC (BC/DXT) support -- DXVK cannot create the D3D11 device, game cannot start (textures: %s)", re2GetVulkanTextureCaps());
+        return 1;
+    }
+
     /* Dynamically load selected DXVK backend (1.9.2 or 2.6.9-gplall) with automatic fallback. */
     const char *dxvk_req = getenv("RE2_DXVK_BACKEND");
     if (hp_dxvk_load_backend(dxvk_req, w64_userdir, re2GetVulkanInstanceProcAddr()) != 0) {
@@ -783,17 +799,23 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 tbdr_safe ? "False" : "True",
                 frame_q);
             if (is_dxvk_269 || is_dxvk_241) {
+                /* Pin the gplall frame-pacing mode on 2.6.9: the build default
+                 * is undocumented in the log, and the gplall docs warn that
+                 * "low-latency"/"low-latency-vrr-x" crash randomly on GPUs
+                 * without timestampValidBits = 64 (Mali included). Not set on
+                 * 2.4.1: that backend has no framepacer (added in 2.5.x). */
+                if (is_dxvk_269)
+                    fprintf(cf, "dxvk.framePace = \"max-frame-latency\"\n");
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = %s\n"
                     "dxvk.enableAsync = %s\n"
                     "dxvk.gplAsyncCache = %s\n"
                     "dxvk.numCompilerThreads = %d\n"
-                    "dxvk.minSwapchainLatency = %d\n",
+                    "dxvk.minSwapchainLatency = True\n",
                     gpl_lib ? "Auto" : "False",
                     async_on ? "True" : "False",
                     (async_on && gpl_lib) ? "True" : "False",
-                    compiler_threads,
-                    frame_q);
+                    compiler_threads);
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -839,10 +861,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
 
     /* Self-describing startup diagnostic header (also persisted for 1-Tap Copy Log). */
-    w64_log("[diag] GPU: %s | DXVK: %s | Async: %s | GPL: %s | VRAM: %s | Rumble: %d",
+    w64_log("[diag] GPU: %s | DXVK: %s | Async: %s | GPL: %s | VRAM: %s | Rumble: %d | Textures: %s",
             re2GetDetectedGpu(), hp_dxvk_backend_name(), async_mode, gpl_str,
             getenv("W64_VRAM_MB") && *getenv("W64_VRAM_MB") ? getenv("W64_VRAM_MB") : "auto",
-            __atomic_load_n(&g_rumble_mode, __ATOMIC_RELAXED));
+            __atomic_load_n(&g_rumble_mode, __ATOMIC_RELAXED),
+            re2GetVulkanTextureCaps());
     w64_log("[diag] %s", re2GetVulkanDriverSummary());
     w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | FrameQ: %d | TbdrSafe: %s | CPU: %s | Shaders: %s | Interlaced: %s | Telemetry: %s | GpuProf: %s | HUD: %s | Turbo: %s | JIT: re2jit-v4",
             g_sw, g_sh, preset, fps_cap, frame_q, tbdr_safe ? "on" : "off",
@@ -860,8 +883,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         snprintf(diagp, sizeof diagp, "%s/last_diag.txt", w64_userdir);
         FILE *df = fopen(diagp, "w");
         if (df) {
-            fprintf(df, "GPU: %s\n%s\nDXVK: %s | GPL: %s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v4\n",
-                    re2GetDetectedGpu(), re2GetVulkanDriverSummary(), hp_dxvk_backend_name(), gpl_str, g_sw, g_sh, preset, fps_cap);
+            fprintf(df, "GPU: %s\n%s\nDXVK: %s | GPL: %s\nTextures: %s\nRender: %dx%d | Preset: %s | FPS: %d | JIT: re2jit-v4\n",
+                    re2GetDetectedGpu(), re2GetVulkanDriverSummary(), hp_dxvk_backend_name(), gpl_str, re2GetVulkanTextureCaps(), g_sw, g_sh, preset, fps_cap);
             fclose(df);
         }
     }
@@ -922,6 +945,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 break;
             case SDL_EVENT_TERMINATING:
             case SDL_EVENT_QUIT:
+                if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
                 w64_shutdown(0);
                 break;
             default:
@@ -936,6 +960,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             else if (now - s_last_trim_ms >= 300000ull) {
                 s_last_trim_ms = now;
                 heap_trim();
+                /* Persist compiled pipelines every 5 min (SDL thread, not the
+                 * game thread): a crash / force-stop then loses at most 5 min
+                 * of compiles instead of the whole session. vkGetPipelineCacheData
+                 * is thread-safe and the backend serializes concurrent saves. */
+                if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
             }
         }
     }

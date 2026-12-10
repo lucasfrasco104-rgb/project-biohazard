@@ -39,6 +39,7 @@
     <string name="drv_import_failed">Driver import failed: %1$s</string>
     <string name="drv_import_no_so">No .so Vulkan driver library found in this file.</string>
     <string name="drv_failed_warn">Custom Vulkan driver failed to load (%1$s) — the game ran on the System driver.</string>
+    <string name="bc_missing_warn">BC texture support missing (%1$s) — DXVK cannot start the game. Install a driver with BC (DXT) support.</string>
     <string name="last_run">Last run: %1$s · %2$s</string>
     <string name="setting_touch">Touch Controls: %1$s</string>
     <string name="touch_auto">Auto (hide with gamepad)</string>

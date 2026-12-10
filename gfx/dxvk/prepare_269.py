@@ -46,13 +46,16 @@ def _overlay_native_headers(tag):
 
 _overlay_native_headers("dxvk-269")
 
-def replace(rel, old, new, optional=False):
+def replace(rel, old, new, optional=False, warn_if_multiple=False):
     p = dst / rel
     t = p.read_text()
     if old not in t:
         if optional:
+            print(f"[dxvk-269] NOTE: optional pattern skipped in {rel}")
             return
         sys.exit(f"prepare_269.py: pattern not found in {rel}:\n{old[:200]}")
+    if warn_if_multiple and t.count(old) > 1:
+        print(f"[dxvk-269] WARNING: pattern occurs {t.count(old)}x in {rel} (only the first is patched): {old[:120]}")
     p.write_text(t.replace(old, new, 1))
 
 # 1. Generate version.h & buildenv.h
@@ -70,7 +73,7 @@ n_sh = 0
 for d in shader_dirs:
     sd = dst / d
     if not sd.is_dir():
-        continue
+        sys.exit(f"prepare_269.py: missing shader dir {d}")
     for sh in sorted(sd.iterdir()):
         if sh.suffix not in (".comp", ".frag", ".vert", ".geom"):
             continue
@@ -81,10 +84,16 @@ for d in shader_dirs:
             check=True,
         )
         subprocess.run(
+            ["spirv-val", "--target-env", "vulkan1.3", str(spv)],
+            check=True,
+        )
+        subprocess.run(
             ["glslangValidator", "--quiet", "--target-env", "vulkan1.3", "--vn", sh.stem, str(sh), "-o", str(hdr)],
             check=True,
         )
         n_sh += 1
+if n_sh == 0:
+    sys.exit("prepare_269.py: no built-in shaders compiled")
 print(f"[dxvk-269] compiled {n_sh} built-in shaders for Vulkan 1.3")
 
 # 3. Custom Vulkan driver hook (libadrenotools Turnip / custom .so) in vulkan_loader.cpp
@@ -449,6 +458,10 @@ replace(
       Logger::info(str::format("DXVK-269: VkPipelineCache loaded (", blob.size() / 1024, " KiB)"));
       return cache;
     }
+    if (!blob.empty()) {
+      Logger::warn("DXVK-269: saved pipeline cache rejected by driver, discarding it");
+      std::remove(p.c_str());
+    }
     return VK_NULL_HANDLE;
   }
 
@@ -464,11 +477,16 @@ replace(
       return;
     std::string tmp = p + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return;
+    if (!f) {
+      Logger::warn("DXVK-269: cannot write pipeline cache file");
+      return;
+    }
     bool ok = (std::fwrite(blob.data(), 1, sz, f) == sz);
     std::fclose(f);
-    if (ok) std::rename(tmp.c_str(), p.c_str());
-    else std::remove(tmp.c_str());
+    if (ok) {
+      std::rename(tmp.c_str(), p.c_str());
+      Logger::info(str::format("DXVK-269: VkPipelineCache saved (", blob.size() / 1024, " KiB)"));
+    } else std::remove(tmp.c_str());
   }""",
 )
 replace(
@@ -496,16 +514,19 @@ replace(
     "src/dxvk/dxvk_graphics.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateComputePipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateComputePipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
+    warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_compute.cpp",
@@ -513,6 +534,7 @@ replace(
           VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);""",
     """    VkResult vr = vk->vkCreateComputePipelines(vk->device(),
           m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);""",
+    warn_if_multiple=True,
 )
 
 # Record SHA256 of prepare_269.py for incremental builds

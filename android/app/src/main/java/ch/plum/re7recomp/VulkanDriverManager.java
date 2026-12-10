@@ -140,7 +140,12 @@ final class VulkanDriverManager {
                         if ("meta.json".equalsIgnoreCase(bn)) {
                             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                             int n;
-                            while ((n = zis.read(buf)) > 0) baos.write(buf, 0, n);
+                            int totalMeta = 0;
+                            while ((n = zis.read(buf)) > 0) {
+                                totalMeta += n;
+                                if (totalMeta > 65536) throw new java.io.IOException("meta.json too large");
+                                baos.write(buf, 0, n);
+                            }
                             metaJson = baos.toString(StandardCharsets.UTF_8.name());
                         } else if (bn.toLowerCase(Locale.ROOT).endsWith(".so")) {
                             try (FileOutputStream out = new FileOutputStream(new File(dest, bn))) {

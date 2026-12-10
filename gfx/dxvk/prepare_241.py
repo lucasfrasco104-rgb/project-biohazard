@@ -63,7 +63,7 @@ def _overlay_native_headers(tag):
 
 _overlay_native_headers("dxvk-241")
 
-def replace(rel, old, new, optional=False):
+def replace(rel, old, new, optional=False, warn_if_multiple=False):
     p = dst / rel
     t = p.read_text()
     if old not in t:
@@ -71,6 +71,8 @@ def replace(rel, old, new, optional=False):
             print(f"[dxvk-241] NOTE: optional pattern skipped in {rel}")
             return
         sys.exit(f"prepare_241.py: pattern not found in {rel}:\n{old[:200]}")
+    if warn_if_multiple and t.count(old) > 1:
+        print(f"[dxvk-241] WARNING: pattern occurs {t.count(old)}x in {rel} (only the first is patched): {old[:120]}")
     p.write_text(t.replace(old, new, 1))
 
 def replace_any(rel, options, optional=False):
@@ -475,11 +477,16 @@ static void hpSavePipelineCacheStatic() {
     return;
   std::string tmp = p + ".tmp";
   FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) return;
+  if (!f) {
+    dxvk::Logger::warn("DXVK-241: cannot write pipeline cache file");
+    return;
+  }
   bool ok = (std::fwrite(blob.data(), 1, sz, f) == sz);
   std::fclose(f);
-  if (ok) std::rename(tmp.c_str(), p.c_str());
-  else std::remove(tmp.c_str());
+  if (ok) {
+    std::rename(tmp.c_str(), p.c_str());
+    dxvk::Logger::info(dxvk::str::format("DXVK-241: VkPipelineCache saved (", blob.size() / 1024, " KiB)"));
+  } else std::remove(tmp.c_str());
 }
 
 extern "C" void hp_dxvk_save_pipeline_cache(void) {
@@ -512,6 +519,10 @@ VkPipelineCache dxvk::DxvkDevice::initHpPipelineCache(const dxvk::Rc<dxvk::vk::D
     g_hpPipeCache = cache;
     g_hpPipeVkd = vkd;
     return cache;
+  }
+  if (!blob.empty()) {
+    Logger::warn("DXVK-241: saved pipeline cache rejected by driver, discarding it");
+    std::remove(p.c_str());
   }
   return VK_NULL_HANDLE;
 }
@@ -551,19 +562,19 @@ replace(
     "src/dxvk/dxvk_graphics.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
-    optional=True,
+    optional=True, warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateGraphicsPipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
-    optional=True,
+    optional=True, warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_shader.cpp",
     "vk->vkCreateComputePipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);",
     "vk->vkCreateComputePipelines(vk->device(), m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);",
-    optional=True,
+    optional=True, warn_if_multiple=True,
 )
 replace(
     "src/dxvk/dxvk_compute.cpp",
@@ -571,7 +582,7 @@ replace(
           VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);""",
     """    VkResult vr = vk->vkCreateComputePipelines(vk->device(),
           m_device->hpPipelineCache(), 1, &info, nullptr, &pipeline);""",
-    optional=True,
+    optional=True, warn_if_multiple=True,
 )
 
 # Record SHA256 of prepare_241.py for incremental builds

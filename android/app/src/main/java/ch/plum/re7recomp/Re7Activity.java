@@ -108,9 +108,10 @@ public class Re7Activity extends SDLActivity {
                     int n;
                     while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
                 }
-                if (out.exists()) out.delete();
                 if (tmp.renameTo(out)) {
                     Log.i("RE7Recomp", "Seeded bundled ARM64 AOT bundle: " + out.getName() + " (" + (out.length() >> 20) + " MiB)");
+                } else if (!out.exists()) {
+                    Log.w("RE7Recomp", "seedBundledAotCache: rename failed for " + name);
                 }
             }
         } catch (Throwable t) {

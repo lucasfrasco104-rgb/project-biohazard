@@ -122,6 +122,7 @@ struct Slot { int idx, kind; };
 
 // Is `self` (exactly) an object of interface T, and fn its method at one of the slots?
 template <class T> int probe(void* self, uint64_t fn, const Slot* slots, int n) {
+    if (!self || !fn) return 0;
     IUnknown* u = static_cast<IUnknown*>(self);
     void** vt0 = *reinterpret_cast<void***>(self);
     int cand = 0;       // only ask the object (QueryInterface) when fn sits in one of the slots
@@ -590,6 +591,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     };
     if ((k = probe<ID3D11DeviceContext1>(self, fn, ctx_fast, (int)(sizeof ctx_fast / sizeof ctx_fast[0])))) return k;
     /* IUnknown methods (QueryInterface, AddRef, Release) on any D3D11/DXGI COM object: <=3 args */
+    if (!self) return NK_GENERIC;
     void** vt = *reinterpret_cast<void***>(self);
     if (vt && (reinterpret_cast<uint64_t>(vt[0]) == fn ||
                reinterpret_cast<uint64_t>(vt[1]) == fn ||
@@ -710,8 +712,21 @@ static void pace_frame_if_capped() {
         return;
     }
     if (now < next_ns) {
-        if (next_ns - now > 600000ull) {
-            uint64_t wake = next_ns - 400000ull;
+        /* HP_PACER_SPIN_US: how long before the deadline the pacer stops
+         * sleeping and busy-spins (yield) for precision. Default 400, which
+         * reproduces the previous behaviour exactly (sleep until deadline -
+         * 400 us, then spin). 0 sleeps all the way to the deadline: no spin,
+         * less CPU/heat, at the risk of ~1 ms nanosleep overshoot jitter. */
+        static int spin_us = -1;
+        if (spin_us < 0) {
+            const char* e = getenv("HP_PACER_SPIN_US");
+            spin_us = (e && *e) ? atoi(e) : 400;
+            if (spin_us < 0) spin_us = 0;
+            if (spin_us > 2000) spin_us = 2000;
+        }
+        uint64_t spin_ns = (uint64_t)spin_us * 1000ull;
+        if (next_ns - now > spin_ns + 200000ull) {
+            uint64_t wake = next_ns - spin_ns;
             struct timespec ts;
             ts.tv_sec = (time_t)(wake / 1000000000ull);
             ts.tv_nsec = (long)(wake % 1000000000ull);
@@ -812,7 +827,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     if (hr != S_OK && !(flags & DXGI_PRESENT_TEST)) {
         if (bad++ < 20) w64_log("[dxgi] Present #%lu (sync %u flags %#x) -> %#x", n, sync, flags, unsigned(hr));
         IDXGISwapChain2* sc2 = nullptr;
-        if (SUCCEEDED(static_cast<IUnknown*>(self)->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
+        if (self && SUCCEEDED(static_cast<IUnknown*>(self)->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
             HANDLE h = sc2->GetFrameLatencyWaitableObject();
             if (h) w64_sem_release(reinterpret_cast<uint64_t>(h));
             sc2->Release();

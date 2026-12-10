@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #ifdef RE2_ADRENOTOOLS
 #include <adrenotools/driver.h>
 #include <vulkan/vulkan.h>
@@ -30,6 +31,27 @@
 static void* g_vk_gipa = nullptr;
 static char g_vk_summary[256] = "Vulkan driver: System (default)";
 static char g_vk_gpu[128] = "unknown";
+
+/* Texture-compression capabilities of the SELECTED driver, probed in
+ * probeVulkanDriverHasAdapter()/querySystemVulkanGpu(). -1 = never probed
+ * (unknown: never treat as missing), 0 = absent, 1 = present.
+ * DXVK's D3D11 baseline REQUIRES textureCompressionBC: every RE7 texture
+ * is BCn (BC1/BC3/BC7). Without it DXVK refuses the device and
+ * D3D11CreateDevice returns E_FAIL -- there is no software decode or
+ * ASTC/ETC2 fallback in upstream DXVK, and D3D11 has no ASTC/ETC2 formats
+ * at all, so ASTC/ETC2 can never substitute for BC here. */
+static int g_vk_tex_bc = -1;
+static int g_vk_tex_astc = -1;
+static int g_vk_tex_etc2 = -1;
+
+extern "C" int re2GetVulkanTextureBC(void) { return g_vk_tex_bc; }
+extern "C" const char* re2GetVulkanTextureCaps(void) {
+    static char buf[64];
+    if (g_vk_tex_bc < 0) return "unknown (not probed)";
+    std::snprintf(buf, sizeof(buf), "BC=%d ASTC=%d ETC2=%d",
+                  g_vk_tex_bc, g_vk_tex_astc, g_vk_tex_etc2);
+    return buf;
+}
 
 extern "C" void* re2GetVulkanInstanceProcAddr(void) { return g_vk_gipa; }
 extern "C" const char* re2GetVulkanDriverSummary(void) { return g_vk_summary; }
@@ -128,11 +150,59 @@ static void noteCustomDriverFailure(const char* dir, const std::string& reason) 
     if (f) { std::fputs(reason.c_str(), f); std::fclose(f); }
 }
 
-static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr) {
+/* Same channel, different cause: the selected driver LOADED but has no BC
+ * (DXT) texture support, so DXVK cannot create the D3D11 device at all.
+ * The launcher shows this file in red (bc_missing_warn); it must NOT reuse
+ * driver_failed.txt, whose text says the driver "failed to load" and the
+ * game "ran on the System driver" -- both false here. Cleared at the start
+ * of every load attempt, like driver_failed.txt. */
+static void clearBcMissingMarker(const char* dir) {
+    if (!dir || !*dir) return;
+    std::string p = std::string(dir) + "/bc_missing.txt";
+    std::remove(p.c_str());
+}
+static void noteBcMissing(const char* dir, const std::string& reason) {
+    if (!dir || !*dir) return;
+    std::string p = std::string(dir) + "/bc_missing.txt";
+    FILE* f = std::fopen(p.c_str(), "w");
+    if (f) { std::fputs(reason.c_str(), f); std::fclose(f); }
+}
+
+/* DXVK 2.x hard gate (upstream wiki "Driver support"): a Vulkan 1.3 capable
+ * driver, VK_EXT_robustness2 (nullDescriptor + robustBufferAccess2 required),
+ * VK_EXT_transform_feedback (required for D3D10/D3D11), plus the WSI pieces
+ * DXVK needs to present (VK_KHR_android_surface, VK_KHR_swapchain). The
+ * probe used to accept any driver that enumerated >= 1 adapter, so a driver
+ * missing one of these was accepted here and only failed later inside DXVK
+ * (D3D11CreateDevice FAILED -> black screen / game error, no fallback). */
+static bool probeHasExtension(const VkExtensionProperties* props, uint32_t count, const char* want) {
+    for (uint32_t i = 0; i < count; i++)
+        if (std::strcmp(props[i].extensionName, want) == 0) return true;
+    return false;
+}
+
+static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr, std::string* outReason = nullptr) {
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipaRaw);
     if (!gipa) return false;
     auto createInst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
     if (!createInst) return false;
+    /* DXVK needs the platform surface extension to create its instance at
+     * all: reject a driver without VK_KHR_android_surface before creating
+     * the probe instance. A missing query function is not a rejection. */
+    auto enumInstExts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    if (enumInstExts) {
+        uint32_t n = 0;
+        if (enumInstExts(nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+            std::vector<VkExtensionProperties> exts(n);
+            if (enumInstExts(nullptr, &n, exts.data()) == VK_SUCCESS &&
+                !probeHasExtension(exts.data(), n, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) {
+                if (outReason) *outReason = "missing instance extension VK_KHR_android_surface";
+                __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                    "Vulkan driver probe: rejected (missing VK_KHR_android_surface)");
+                return false;
+            }
+        }
+    }
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.apiVersion = VK_API_VERSION_1_1;
@@ -146,13 +216,77 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
     auto destroyInst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
     uint32_t count = 0;
     bool ok = enumDevs && enumDevs(inst, &count, nullptr) == VK_SUCCESS && count > 0;
-    if (ok && outName && getProps) {
-        VkPhysicalDevice dev = VK_NULL_HANDLE;
+    VkPhysicalDevice dev = VK_NULL_HANDLE;
+    if (ok) {
         uint32_t one = 1;
-        if (enumDevs(inst, &one, &dev) == VK_SUCCESS && dev != VK_NULL_HANDLE) {
-            VkPhysicalDeviceProperties props{};
-            getProps(dev, &props);
-            *outName = props.deviceName;
+        if (enumDevs(inst, &one, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) ok = false;
+    }
+    if (ok && getProps) {
+        VkPhysicalDeviceProperties props{};
+        getProps(dev, &props);
+        if (outName) *outName = props.deviceName;
+        /* DXVK 2.x requires a Vulkan 1.3 capable driver. */
+        if (props.apiVersion < VK_API_VERSION_1_3) {
+            if (outReason) {
+                char v[64];
+                std::snprintf(v, sizeof v, "Vulkan API %u.%u.%u < 1.3 (DXVK 2.x requires 1.3)",
+                    VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                    VK_API_VERSION_PATCH(props.apiVersion));
+                *outReason = v;
+            }
+            __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                "Vulkan driver probe: rejected (%s)", outReason ? outReason->c_str() : "Vulkan < 1.3");
+            if (destroyInst) destroyInst(inst, nullptr);
+            return false;
+        }
+        /* DXVK 2.x hard requirements (upstream wiki "Driver support"):
+         * VK_KHR_swapchain, VK_EXT_robustness2 (+ nullDescriptor and
+         * robustBufferAccess2 features) and VK_EXT_transform_feedback. */
+        auto enumDevExts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(inst, "vkEnumerateDeviceExtensionProperties"));
+        auto getFeat2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst, "vkGetPhysicalDeviceFeatures2"));
+        const char* missing = nullptr;
+        if (enumDevExts) {
+            uint32_t n = 0;
+            if (enumDevExts(dev, nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+                std::vector<VkExtensionProperties> exts(n);
+                if (enumDevExts(dev, nullptr, &n, exts.data()) == VK_SUCCESS) {
+                    if (!probeHasExtension(exts.data(), n, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) missing = "VK_KHR_swapchain";
+                    else if (!probeHasExtension(exts.data(), n, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) missing = "VK_EXT_robustness2";
+                    else if (!probeHasExtension(exts.data(), n, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) missing = "VK_EXT_transform_feedback";
+                }
+            }
+        }
+        if (!missing && getFeat2) {
+            VkPhysicalDeviceRobustness2FeaturesEXT rb2{};
+            rb2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &rb2;
+            getFeat2(dev, &f2);
+            if (!rb2.nullDescriptor) missing = "VK_EXT_robustness2 nullDescriptor feature";
+            else if (!rb2.robustBufferAccess2) missing = "VK_EXT_robustness2 robustBufferAccess2 feature";
+        }
+        if (missing) {
+            if (outReason) *outReason = std::string("missing DXVK 2.x requirement: ") + missing;
+            __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                "Vulkan driver probe: rejected (missing %s)", missing);
+            if (destroyInst) destroyInst(inst, nullptr);
+            return false;
+        }
+        /* Gate passed: record the texture-compression caps of THIS driver.
+         * (Placed after the gate on purpose: a driver rejected above is not
+         * the driver the game will use, so its caps must not leak into
+         * g_vk_tex_bc.) */
+        auto getFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures"));
+        if (getFeatures) {
+            VkPhysicalDeviceFeatures feats{};
+            getFeatures(dev, &feats);
+            g_vk_tex_bc = feats.textureCompressionBC ? 1 : 0;
+            g_vk_tex_astc = feats.textureCompressionASTC_LDR ? 1 : 0;
+            g_vk_tex_etc2 = feats.textureCompressionETC2 ? 1 : 0;
+            __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                "Vulkan driver: texture caps BC=%d ASTC=%d ETC2=%d",
+                g_vk_tex_bc, g_vk_tex_astc, g_vk_tex_etc2);
         }
     }
     if (destroyInst) destroyInst(inst, nullptr);
@@ -191,9 +325,10 @@ static std::string readKgslModel() {
     return std::string(buf, n);
 }
 
-static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiVersion) {
+static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiVersion, uint32_t* outTexBC = nullptr) {
     if (outVendorId) *outVendorId = 0;
     if (outApiVersion) *outApiVersion = 0;
+    if (outTexBC) *outTexBC = 0xFFFFFFFFu; /* stays unless really probed */
     void* sysVk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!sysVk) return {};
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(sysVk, "vkGetInstanceProcAddr"));
@@ -217,6 +352,14 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiV
                 if (enumDevs && getProps && enumDevs(inst, &count, &dev) == VK_SUCCESS && count > 0 && dev) {
                     VkPhysicalDeviceProperties props{};
                     getProps(dev, &props);
+                    if (outTexBC) {
+                        auto getFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures"));
+                        if (getFeatures) {
+                            VkPhysicalDeviceFeatures feats{};
+                            getFeatures(dev, &feats);
+                            *outTexBC = feats.textureCompressionBC ? 1u : 0u;
+                        }
+                    }
                     if (outVendorId) *outVendorId = props.vendorID;
                     if (outApiVersion) *outApiVersion = props.apiVersion;
                     name = props.deviceName;
@@ -253,14 +396,20 @@ static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId, uint32_t 
 extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
 #ifdef RE2_ADRENOTOOLS
     clearDriverFailedMarker(tempDir);
+    clearBcMissingMarker(tempDir);
     const char* turboEnv = std::getenv("RE2_ADRENO_TURBO");
     if (turboEnv && std::atoi(turboEnv) != 0) {
         adrenotools_set_turbo(true);
         __android_log_print(ANDROID_LOG_INFO, "RE2Recomp", "Adreno turbo clocks enabled (adrenotools_set_turbo)");
     }
-    uint32_t vendorId = 0, sysApiVersion = 0;
+    uint32_t vendorId = 0, sysApiVersion = 0, sysTexBC = 0xFFFFFFFFu;
     std::string detectedGpu = readKgslModel();
-    std::string vkGpu = querySystemVulkanGpu(&vendorId, &sysApiVersion);
+    std::string vkGpu = querySystemVulkanGpu(&vendorId, &sysApiVersion, &sysTexBC);
+    /* Default the texture caps to the SYSTEM driver: the probe below
+     * overwrites them when a custom/Turnip driver is actually selected and
+     * probed. Without this, the system-fallback paths leave BC "unknown"
+     * (-1) and the fail-fast in android_main never fires for them. */
+    if (sysTexBC != 0xFFFFFFFFu) g_vk_tex_bc = (int)sysTexBC;
     if (detectedGpu.empty()) detectedGpu = vkGpu;
     if (!detectedGpu.empty()) std::snprintf(g_vk_gpu, sizeof(g_vk_gpu), "%s", detectedGpu.c_str());
 
@@ -286,6 +435,9 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         const char* mode = std::getenv("RE2_VK_DRIVER");
         if (!mode || !*mode) mode = "auto";
         if (std::strcmp(mode, "system") == 0) {
+            if (sysTexBC == 0u) {
+                noteBcMissing(tempDir, "System driver has no BC (DXT) texture support -- DXVK cannot create the D3D11 device");
+            }
             setSummary("Vulkan driver: System (manual, gpu='%s')", detectedGpu.c_str());
             return;
         }
@@ -317,6 +469,9 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
             } else {
                 if (!isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion)) {
                     if (vendorId == 0x13B5) {
+                        if (sysTexBC == 0u) {
+                            noteBcMissing(tempDir, "System driver has no BC (DXT) texture support and no custom PanVK driver is installed -- DXVK cannot create the D3D11 device");
+                        }
                         setSummary("Vulkan driver: System (auto, Mali gpu='%s', no custom driver installed)", detectedGpu.c_str());
                     } else {
                         setSummary("Vulkan driver: System (auto, gpu='%s')", detectedGpu.c_str());
@@ -360,8 +515,9 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 }
             }
         }
-        std::string devName;
-        if (fn && probeVulkanDriverHasAdapter(fn, &devName)) {
+        std::string devName, probeReason;
+        if (!fn) probeReason = "no Vulkan entry point exported (neither vkGetInstanceProcAddr nor ICD symbols)";
+        if (fn && probeVulkanDriverHasAdapter(fn, &devName, &probeReason)) {
             std::string devLower;
             for (char c : devName) devLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
             if (!isCustom && devLower.find("turnip") == std::string::npos) {
@@ -371,6 +527,18 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 return;
             }
             g_vk_gipa = fn;
+            /* The driver loaded and has an adapter, but without BC the game
+             * still cannot start: DXVK refuses the device (see header note).
+             * Record it now -- android_main aborts before DXVK init on BC==0,
+             * and the launcher shows this marker in red on the next open. */
+            if (g_vk_tex_bc == 0) {
+                std::string bcReason = "driver '" +
+                    (isCustom ? (customName.empty() ? drvLib : customName) : std::string("Mesa Turnip")) +
+                    "' has no BC (DXT) texture support -- DXVK cannot create the D3D11 device";
+                noteBcMissing(tempDir, bcReason);
+                __android_log_print(ANDROID_LOG_ERROR, "RE2Recomp",
+                    "Vulkan driver: %s", bcReason.c_str());
+            }
             if (isCustom) {
                 std::string full = drvDir + drvLib;
                 if (maliAutoPick) {
@@ -390,11 +558,12 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
             dlclose(h);
             if (isCustom) {
                 std::string reason = "custom driver '" + (customName.empty() ? drvLib : customName) +
-                    "' loaded but reported 0 adapters (gpu='" + detectedGpu + "')";
+                    "' failed: " + (probeReason.empty() ? "reported 0 adapters" : probeReason) +
+                    " (gpu='" + detectedGpu + "')";
                 noteCustomDriverFailure(tempDir, reason);
-                setSummary("Vulkan driver: CUSTOM DRIVER FAILED, using System (0 adapters for %s, gpu='%s')", drvLib.c_str(), detectedGpu.c_str());
+                setSummary("Vulkan driver: CUSTOM DRIVER FAILED, using System (%s for %s, gpu='%s')", probeReason.empty() ? "0 adapters" : probeReason.c_str(), drvLib.c_str(), detectedGpu.c_str());
             } else {
-                setSummary("Vulkan driver: System fallback (0 adapters for %s, gpu='%s')", drvLib.c_str(), detectedGpu.c_str());
+                setSummary("Vulkan driver: System fallback (%s for %s, gpu='%s')", probeReason.empty() ? "0 adapters" : probeReason.c_str(), drvLib.c_str(), detectedGpu.c_str());
             }
         }
     } else {

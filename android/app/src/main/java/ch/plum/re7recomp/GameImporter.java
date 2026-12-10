@@ -158,7 +158,7 @@ final class GameImporter {
                 File out = new File(dest, d.rel);
                 if (out.isFile() && out.length() == d.size) { done += d.size; tick(d.rel); }
                 else try (InputStream in = cr.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, d.id))) {
-                    copy(in, out, d.rel);
+                    copy(in, out, d.rel, d.size);
                 }
             }
             return new Result(true, ctx.getString(R.string.imp_done, files.size(), total / 1e9));
@@ -167,16 +167,19 @@ final class GameImporter {
         }
     }
 
-    static final File HUB_FALLBACK = new File("/sdcard/recomp");
-
+    // NOTE (item 3, buildcfg 2026-12-10): there used to be a HUB_FALLBACK scan of
+    // /sdcard/recomp here. It is dead on every device this app supports
+    // (minSdk 29, targetSdk 35): scoped storage denies direct File access to
+    // shared-storage roots, so listFiles() on /sdcard/recomp always returns
+    // null. Packs are picked via SAF (pickPack) instead; do not re-add a raw
+    // shared-storage path without MANAGE_EXTERNAL_STORAGE + a Settings flow.
     static File findPack(List<File> dirs) {
         for (File dir : dirs) {
             File[] fs = dir == null ? null : dir.listFiles();
             if (fs == null) continue;
             for (File f : fs) {
                 String n = f.getName().toLowerCase(Locale.ROOT);
-                if (f.isFile() && f.canRead() && n.endsWith(".zip")
-                        && (!dir.equals(HUB_FALLBACK) || n.startsWith("re7") || n.startsWith("project-biohazard") || n.startsWith("biohazard")))
+                if (f.isFile() && f.canRead() && n.endsWith(".zip"))
                     return f;
             }
         }
@@ -357,7 +360,7 @@ final class GameImporter {
                 String rel = e.name;
                 File out = new File(dest, rel);
                 if (out.isFile() && out.length() == e.size) { done += e.size; tick(rel); }
-                else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel); }
+                else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel, e.size); }
             }
         } catch (Exception e) {
             return new Result(false, ctx.getString(R.string.imp_extract_failed, String.valueOf(e.getMessage())));
@@ -371,7 +374,7 @@ final class GameImporter {
         return MAIN_EXE.equalsIgnoreCase(rel) ? 0 : 1;
     }
 
-    private void copy(InputStream in, File out, String rel) throws IOException {
+    private void copy(InputStream in, File out, String rel, long expected) throws IOException {
         File parent = out.getParentFile();
         if (parent != null) parent.mkdirs();
         File part = new File(out.getPath() + ".part");
@@ -382,6 +385,11 @@ final class GameImporter {
                 o.write(buf, 0, k); done += k; tick(rel);
             }
         }
+        /* A truncated source (short zip entry, SAF stream cut off) used to
+         * install silently as a complete file and only break later at boot
+         * in the PE loader. Verify length before the rename. */
+        if (expected >= 0 && part.length() != expected)
+            throw new IOException(ctx.getString(R.string.imp_write_failed, out.getPath()));
         if (!part.renameTo(out)) { out.delete(); if (!part.renameTo(out)) throw new IOException(ctx.getString(R.string.imp_write_failed, out.getPath())); }
     }
 

@@ -44,8 +44,12 @@ if(ADRENO_DIR)
   target_link_libraries(main PRIVATE adrenotools)
   target_link_options(main PRIVATE "-Wl,--exclude-libs,libadrenotools.a:liblinkernsbypass.a")
 endif()
-target_compile_options(main PRIVATE $<$<COMPILE_LANGUAGE:C>:-O3 -march=armv8.2-a+dotprod+fp16 -flto=thin -fvisibility=hidden -g -fwrapv -fno-strict-aliasing -ffp-contract=off -fsigned-char -Wno-unused-function>
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=armv8.2-a+dotprod+fp16 -flto=thin -fvisibility=hidden -std=c++17 -w>)
+# -march=armv8.2-a is the CPU floor (Cortex-A55+; every Mali-G57-era SoC). No
+# +dotprod/+fp16: this codebase has no int8-dot or FP16 CPU loops, so the
+# extensions only add SIGILL surface on older cores. Keep C and CXX in sync:
+# the runtime C code is written for wrap/signed-char/no-TBAA semantics.
+target_compile_options(main PRIVATE $<$<COMPILE_LANGUAGE:C>:-O3 -march=armv8.2-a -flto=thin -fvisibility=hidden -fwrapv -fno-strict-aliasing -ffp-contract=off -fsigned-char -Wno-unused-function>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=armv8.2-a -flto=thin -fvisibility=hidden -std=c++17 -fwrapv -fno-strict-aliasing -ffp-contract=off -fsigned-char>)
 target_link_options(main PRIVATE "-flto=thin")
 target_link_libraries(main PRIVATE SDL3::SDL3-shared vulkan log android mediandk m)
 if(W64_LAZY_JIT)
