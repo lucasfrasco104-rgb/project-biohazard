@@ -17,14 +17,17 @@
 
 #ifdef __ANDROID__
 #include <android/native_window.h>
-// NATIVE_WINDOW_SCALING_MODE_* lives in AOSP system/window.h, which the NDK
-// does not expose: android/native_window.h only declares
-// ANativeWindow_setScalingMode(window, int32_t mode). Define the value we
-// need (1 = SCALE_TO_WINDOW: the buffer is scaled in both dimensions to
-// match the window size) ourselves, guarded in case an NDK ever defines it.
+// NATIVE_WINDOW_SCALING_MODE_* and ANativeWindow_setScalingMode live in AOSP
+// system/window.h / libandroid, which the NDK does not expose (run 15:
+// 'use of undeclared identifier' for both the enum and the function).
+// Define them ourselves: 1 = SCALE_TO_WINDOW (the buffer is scaled in both
+// dimensions to match the window size). The function exists in libandroid.so
+// since API 26, and this identical extern "C" declaration is a legal
+// redeclaration if an NDK ever declares it.
 #ifndef NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW
 #define NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW 1
 #endif
+extern "C" int32_t ANativeWindow_setScalingMode(ANativeWindow* window, int32_t mode);
 #define VK_USE_PLATFORM_ANDROID_KHR
 #else
 #define VK_USE_PLATFORM_XLIB_KHR
