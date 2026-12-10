@@ -10,27 +10,12 @@
 
 #ifdef __ANDROID__
 #include <android/native_window.h>
-// Scaling mode for ANativeWindow: there is NO ANativeWindow_setScalingMode
-// function in the NDK (or in any NDK stub lib). AOSP's
-// libs/nativewindow/ANativeWindow.cpp never defines it; the mode is set
-// internally by native_window_set_scaling_mode() (system/window.h), which
-// is just window->perform(window, NATIVE_WINDOW_SET_SCALING_MODE, mode)
-// -- opcode 10 of the public perform() hook of struct ANativeWindow
-// (<android/native_window.h>). Runs 15/18 assumed a missing lib symbol and
-// declared/linked for one that does not exist anywhere, so the link failed
-// in every backend (run 19, 3x 'undefined symbol:
-// ANativeWindow_setScalingMode'). Call perform() directly instead -- zero
-// link symbols, same behaviour as AOSP's helper. The 'nativewindow' lib
-// stays linked in the three DXVK CMakeLists as harmless insurance: no
-// symbol in repo code needs it after this fix (the other ANativeWindow_*
-// calls here are all libandroid), but DXVK upstream sources are fetched
-// at build time and were not covered by the repo sweep.
-#ifndef NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW
-#define NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW 1
-#endif
-#ifndef NATIVE_WINDOW_SET_SCALING_MODE
-#define NATIVE_WINDOW_SET_SCALING_MODE 10
-#endif
+// Scaling mode: see hp_native_window.h. There is NO ANativeWindow_setScalingMode
+// function in the NDK; the mode is set through the perform() hook of struct
+// ANativeWindow (AOSP system/window.h: native_window_set_scaling_mode), and the
+// NDK declares ANativeWindow opaque, so the hook is reached through a layout
+// mirror defined in that header (run 20 fix).
+#include "hp_native_window.h"
 #define VK_USE_PLATFORM_ANDROID_KHR
 #endif
 
@@ -99,7 +84,7 @@ void* hp_wsi_set_window(ANativeWindow* window) {
             // aspect-sized by the launcher, so scaling to the window is
             // correct in every aspect mode (16:9/4:3 views are letterboxed
             // to the right aspect; only aspect=full stretches, by ~25%).
-            window->perform(window, NATIVE_WINDOW_SET_SCALING_MODE, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
+            hp_native_window_set_scaling_mode(window, NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
             if (g_screen_fixed) ANativeWindow_setBuffersGeometry(window, (int32_t)g_screen_w, (int32_t)g_screen_h, 0);
             else { g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
         }
