@@ -33,4 +33,4 @@ target_include_directories(hp_dxvk_192 PRIVATE "${DXVK_SOURCE}" "${DXVK_SOURCE}/
 # -march=armv8.2-a, no +dotprod/+fp16 (see android/native/CMakeLists.txt).
 target_compile_options(hp_dxvk_192 PRIVATE -O3 -march=armv8.2-a -flto=thin -w -fvisibility=hidden)
 target_link_options(hp_dxvk_192 PRIVATE "-flto=thin" "-Wl,-z,max-page-size=16384")
-target_link_libraries(hp_dxvk_192 PRIVATE vulkan log android m dl)
+target_link_libraries(hp_dxvk_192 PRIVATE vulkan log android nativewindow m dl)
