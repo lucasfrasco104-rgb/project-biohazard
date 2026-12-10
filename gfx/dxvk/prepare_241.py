@@ -464,7 +464,7 @@ static std::string hpPipeCachePath() {
 
 static void hpSavePipelineCacheStatic() {
   std::lock_guard<dxvk::mutex> lk(g_hpPipeCacheMu);
-  if (!g_hpPipeCache || !g_hpPipeVkd) return;
+  if (!g_hpPipeCache || g_hpPipeVkd == nullptr) return;
   std::string p = hpPipeCachePath();
   if (p.empty()) return;
   size_t sz = 0;
