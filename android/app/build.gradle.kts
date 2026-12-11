@@ -16,8 +16,8 @@ android {
         // is reached via SAF + app-specific storage, which needs no permission
         // at any API level (see AndroidManifest.xml).
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.3.13-mali1"
+        versionCode = 25
+        versionName = "0.3.14-mali1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

@@ -285,16 +285,27 @@ static void dump_rt(ID3D11DeviceContext* c) {
 // and RSSetViewports is the last word on that. LOG ONLY, no behaviour change: remember the
 // first viewport set (x, y, w, h) and the extent of the render target bound at that moment
 // (same OMGetRenderTargets + GetDesc pattern as dump_rt above), and emit one [diag-vp] line
-// when either changes, plus one line at the first present (same values, so the phone log
-// answers the question even if the viewport never changes again).
+// when the viewport changes (the render target is sampled only then, so an unchanged
+// viewport costs four float compares and no COM queries), plus one line at the first
+// present (same values, so the phone log answers the question even if the viewport never
+// changes again). Change lines are capped so an oscillating viewport cannot flood the log.
 // How to read the answer: viewport ~378x170 on a 852x384 RT proves the fraction model
 // (render/display = 852/1920); a full 852x384 viewport points at an earlier copy.
 static float g_vp_x = 0, g_vp_y = 0, g_vp_w = 0, g_vp_h = 0;
 static unsigned g_vp_rtw = 0, g_vp_rth = 0;
 static int g_vp_seen = 0, g_vp_first_logged = 0;
+static unsigned g_vp_lines = 0;
 static void diag_vp_note(ID3D11DeviceContext* c, const D3D11_VIEWPORT* vps, UINT n) {
     float x = 0, y = 0, w = 0, h = 0;
     if (n && vps) { x = vps[0].TopLeftX; y = vps[0].TopLeftY; w = vps[0].Width; h = vps[0].Height; }
+    if (g_vp_seen && x == g_vp_x && y == g_vp_y && w == g_vp_w && h == g_vp_h) return;
+    if (g_vp_lines >= 128) {
+        if (g_vp_lines == 128) {
+            g_vp_lines++;
+            w64_log("[diag-vp] line limit reached; further viewport changes not logged");
+        }
+        return;
+    }
     unsigned rtw = 0, rth = 0;
     ID3D11RenderTargetView* rtv = nullptr;
     c->OMGetRenderTargets(1, &rtv, nullptr);
@@ -309,11 +320,10 @@ static void diag_vp_note(ID3D11DeviceContext* c, const D3D11_VIEWPORT* vps, UINT
         if (res) res->Release();
         rtv->Release();
     }
-    if (!g_vp_seen || x != g_vp_x || y != g_vp_y || w != g_vp_w || h != g_vp_h || rtw != g_vp_rtw || rth != g_vp_rth) {
-        g_vp_seen = 1;
-        g_vp_x = x; g_vp_y = y; g_vp_w = w; g_vp_h = h; g_vp_rtw = rtw; g_vp_rth = rth;
-        w64_log("[diag-vp] f%lu d%u viewport %.1f,%.1f %.1fx%.1f on RT %ux%u", g_frame, g_draw_no, x, y, w, h, rtw, rth);
-    }
+    g_vp_seen = 1;
+    g_vp_x = x; g_vp_y = y; g_vp_w = w; g_vp_h = h; g_vp_rtw = rtw; g_vp_rth = rth;
+    g_vp_lines++;
+    w64_log("[diag-vp] f%lu d%u viewport %.1f,%.1f %.1fx%.1f on RT %ux%u", g_frame, g_draw_no, x, y, w, h, rtw, rth);
 }
 static void diag_vp_first_present(void) {
     if (!g_vp_seen || g_vp_first_logged) return;
