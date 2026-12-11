@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run clean-tree audit (zero copyrighted game bytes)
         run: python3 tools/audit_clean_tree.py
@@ -41,16 +41,35 @@ jobs:
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
           ./build.sh --lazy
-          (cd out && sha256sum ProjectNemesis-Android-Lazy-*.apk > SHA256SUMS.txt)
+          # The Docker build runs as root, so out/ is root-owned and the
+          # runner cannot write SHA256SUMS.txt inside it (run 10 built and
+          # signed the APK, then failed here with "Permission denied").
+          sudo chown -R "$(id -u):$(id -g)" out
+          # tools/build.sh names the APK ProjectBiohazard-Android-Lazy-<ver>.apk
+          # (run 11: the old ProjectNemesis-* glob matched nothing, so
+          # sha256sum failed after the APK was already built and signed).
+          (cd out && sha256sum ProjectBiohazard-Android-Lazy-*.apk > SHA256SUMS.txt)
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
 
+      - name: Verify APK contains all required native libs
+        run: |
+          # CI gate: refuse to upload an APK missing a backend .so. The loader
+          # falls back silently to DXVK 1.9.2, so this must fail the run, not warn.
+          APK=$(ls out/ProjectBiohazard-Android-Lazy-*.apk | head -n 1)
+          echo "Checking native libs in $APK"
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/' || true
+          for so in libmain.so libSDL3.so libhp_dxvk_192.so libhp_dxvk_269.so; do
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/$so" || { echo "ERROR: APK is missing lib/arm64-v8a/$so" >&2; exit 1; }
+          done
+          echo "APK native libs check PASS"
+
       - name: Upload Lazy JIT APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: project-nemesis-lazy-apk
           path: |
-            out/ProjectNemesis-Android-Lazy-*.apk
+            out/ProjectBiohazard-Android-Lazy-*.apk
             out/SHA256SUMS.txt
           retention-days: 30
 
@@ -64,7 +83,7 @@ jobs:
           else
             TAG="${{ github.event.inputs.release_tag || 'v0.1.0-lazy' }}"
           fi
-          APK=$(ls out/ProjectNemesis-Android-Lazy-*.apk | head -n 1)
+          APK=$(ls out/ProjectBiohazard-Android-Lazy-*.apk | head -n 1)
           NOTES="Clean-room **Lazy JIT Edition** (zero copyrighted game files, no PC build required). Install on ARM64 Android, import your legally owned **PC RE Engine (2019) (DirectX 11 non-RT branch)** folder or ZIP/ZIP64 pack (internal storage or removable SD card), and play — x86-64 code from \`re2.exe\` compiles on-device via Cranelift ARM64 JIT into a persistent cache."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" out/SHA256SUMS.txt --clobber
