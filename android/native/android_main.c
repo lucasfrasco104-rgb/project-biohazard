@@ -545,7 +545,9 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     int auto_il = (low_ram && sw >= 1600);
     int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (auto_il ? 1 : 0);
     char want_sig[128], have_sig[128] = "";
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d\n",
+    /* modes2: reseed once so FullScreenDisplayMode is recomputed against the credible
+     * standard-mode list (with the render size inserted), not a stale one-mode index. */
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:modes2\n",
              preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
@@ -623,8 +625,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, mode_idx=%d, preset=%s, %d fps, rmethod=%s, tex=%s, low_ram=%d)",
+            sw, sh, res_idx, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", tex, low_ram);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
