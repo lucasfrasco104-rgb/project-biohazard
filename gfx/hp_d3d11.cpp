@@ -747,6 +747,18 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     else
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT)>(fn)(self, sync, flags);
     hp_wsi_present_end();
+    if (hr == E_FAIL && !hp_wsi_has_window()) {
+        /* Surface died while backgrounding: report occluded instead of a fatal
+         * E_FAIL so the game survives pause/resume on every backend. The
+         * frame-latency waitable is still released below (hr != S_OK). */
+#ifndef DXGI_STATUS_OCCLUDED
+#define DXGI_STATUS_OCCLUDED ((HRESULT)0x087A0001L)
+#endif
+        hr = DXGI_STATUS_OCCLUDED;
+        static unsigned long occluded_n;
+        if (occluded_n++ < 20)
+            w64_log("[dxgi] Present E_FAIL with no window -> DXGI_STATUS_OCCLUDED (backgrounding)");
+    }
     if (!(flags & DXGI_PRESENT_TEST)) {
 #ifdef HP_DXVK_PLUGIN
         if (g_host.adpf_report_frame) {

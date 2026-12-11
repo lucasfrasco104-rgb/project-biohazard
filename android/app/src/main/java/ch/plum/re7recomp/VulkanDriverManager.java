@@ -81,6 +81,14 @@ final class VulkanDriverManager {
         return null;
     }
 
+    static CustomDriver findPanVk(Context ctx) {
+        for (CustomDriver d : list(ctx)) {
+            String s = (d.name + " " + d.libName).toLowerCase(Locale.ROOT);
+            if (s.contains("panvk") || s.contains("panfrost") || s.contains("mali")) return d;
+        }
+        return null;
+    }
+
     static boolean remove(Context ctx, String id) {
         File d = new File(driversRoot(ctx), id);
         if (!d.exists()) return false;

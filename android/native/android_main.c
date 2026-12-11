@@ -25,6 +25,7 @@ void hp_wsi_set_screen(uint32_t w, uint32_t h);
 void hp_wsi_set_hz(uint32_t hz);
 void hp_wsi_pause(int paused, int wait_ms);
 void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
+void w64_jit_cache_sync(void) __attribute__((weak));
 void re2LoadCustomVulkanDriver(const char *tempDir);
 void *re2GetVulkanInstanceProcAddr(void);
 const char *re2GetVulkanDriverSummary(void);
@@ -91,8 +92,23 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
 
 void w64_shutdown(int code)
 {
+    /* Normal exit path (quit / game returned): persist caches before _exit,
+     * which would otherwise skip every DXVK/JIT destructor. */
+    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+    if (w64_jit_cache_sync) w64_jit_cache_sync();
     w64_log("[android] exit %d", code);
     _exit(code);
+}
+
+static void *cache_save_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep(300);
+        if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+        if (w64_jit_cache_sync) w64_jit_cache_sync();
+    }
+    return NULL;
 }
 
 static void env_from_property(void)
@@ -155,6 +171,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         hp_wsi_pause(1, 2000);
         hp_wsi_set_window(NULL);
         if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+        if (w64_jit_cache_sync) w64_jit_cache_sync();
         void w64_rumble_set(uint16_t left, uint16_t right);
         w64_rumble_set(0, 0);
         heap_trim();
@@ -740,6 +757,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (hp_dxvk_load_backend(dxvk_req, w64_userdir, re2GetVulkanInstanceProcAddr()) != 0) {
         w64_log("[android] FATAL: failed to load any DXVK backend");
         return 1;
+    }
+    {
+        pthread_t cache_th;
+        if (pthread_create(&cache_th, NULL, cache_save_thread, NULL) == 0)
+            pthread_detach(cache_th);
+        else
+            w64_log("[android] cache save thread create failed; exit/background saves still active");
     }
     int is_dxvk_269 = (strstr(hp_dxvk_backend_name(), "2.6") != NULL);
     if (is_dxvk_269) {

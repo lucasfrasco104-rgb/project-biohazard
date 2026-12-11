@@ -10,6 +10,8 @@
     <string name="btn_import_driver">Vulkan-Treiber importieren (.zip / .so)</string>
     <string name="btn_remove_driver">Eigenen Treiber entfernen</string>
     <string name="btn_clear_jit_cache">JIT-Cache leeren (%1$s)</string>
+    <string name="btn_clear_dxvk_cache">DXVK-/Pipeline-Cache leeren (%1$s)</string>
+    <string name="btn_clear_mesa_cache">Mesa-/Treiber-Cache leeren (%1$s)</string>
     <string name="btn_copy_log">Runtime-Log kopieren</string>
     <string name="btn_export_log">Log für GitHub exportieren</string>
     <string name="setting_preset">Grafik: %1$s</string>
@@ -27,7 +29,9 @@
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>
-    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3)</string>
+    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · PanVK auf Mali, falls importiert)</string>
+    <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
+    <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
     <string name="drv_turnip">Gebündeltes Turnip</string>
     <string name="drv_system">System-Vulkan</string>
     <string name="drv_custom">Benutzerdefiniert: %1$s</string>
@@ -76,13 +80,15 @@
     <string name="setting_async">Async-Shader: %1$s</string>
     <string name="async_gpl">An (GPL+Async)</string>
     <string name="async_only">Nur Async</string>
-    <string name="async_off">Aus</string>
+    <string name="async_off">Aus (nur GPL bei DXVK 2.6.9)</string>
     <string name="status_data_found">Spieldaten gefunden (%1$s · %2$s).</string>
     <string name="status_source_internal">Interner Speicher</string>
     <string name="status_source_sdcard">SD-Karte</string>
     <string name="status_source_hub">OBB / Plum Hub</string>
     <string name="status_no_data">Noch keine Spieldaten. Bitte deine PC-Version von RE Engine (2017) (DX11 Non-RT) importieren oder per USB/SD-Karte kopieren.</string>
     <string name="status_jit_cache_cleared">JIT-Code-Cache geleert. Funktionen werden beim nächsten Start frisch kompiliert.</string>
+    <string name="status_dxvk_cache_cleared">DXVK-/Pipeline-Cache geleert. Shader werden beim nächsten Start neu kompiliert; der JIT-Cache blieb erhalten.</string>
+    <string name="status_mesa_cache_cleared">Mesa-/Treiber-Cache geleert. JIT- und DXVK-Cache blieben erhalten.</string>
     <string name="status_jit_cache_empty">leer</string>
     <string name="status_log_copied">Diagnose-Header + Runtime-Log in die Zwischenablage kopiert (%1$d KB).</string>
     <string name="status_log_empty">Noch kein Runtime-Log vorhanden. Diagnose-Header wurde kopiert.</string>

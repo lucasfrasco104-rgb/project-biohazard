@@ -1468,6 +1468,12 @@ static void mf_CreateSourceReader_(CPU *c)
                 uint32_t *got_out = (uint32_t *)calloc(2, sizeof(uint32_t));
                 uint64_t total = 0;
                 uint8_t hdr[16] = { 0 };
+                uint32_t hdr_filled = 0;
+                int skipped_asf = 0;
+                static const uint8_t asf_guid[16] = {
+                    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+                    0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
+                };
                 if (chunk && pos_out && got_out && gvt) {
                     if (is_istream) {
                         /* IStream::Seek(this, 0, STREAM_SEEK_SET=0, &pos) -> slot 5 */
@@ -1486,7 +1492,20 @@ static void mf_CreateSourceReader_(CPU *c)
                                                        (uint64_t)(uintptr_t)got_out);
                         uint32_t got = *got_out;
                         if (got == 0 || hr < 0) break;
-                        if (total == 0) memcpy(hdr, chunk, got < 16 ? got : 16);
+                        if (hdr_filled < 16) {
+                            uint32_t take = got < (16 - hdr_filled) ? got : (16 - hdr_filled);
+                            memcpy(hdr + hdr_filled, chunk, take);
+                            hdr_filled += take;
+                            if (hdr_filled == 16 && memcmp(hdr, asf_guid, 16) == 0) {
+                                /* ASF/WMV: Android has no ASF extractor or VC-1/WMA decoder
+                                 * in this path (decoded=0 in every attempt). Skip straight
+                                 * to the shim placeholder instead of buffering the whole
+                                 * 61-119 MiB video first. */
+                                skipped_asf = 1;
+                                total = 0;
+                                break;
+                            }
+                        }
                         uint32_t off = 0;
                         while (off < got) {
                             ssize_t wr = write(fd, chunk + off, got - off);
@@ -1509,6 +1528,10 @@ static void mf_CreateSourceReader_(CPU *c)
                             isprint(hdr[6]) ? hdr[6] : '.', isprint(hdr[7]) ? hdr[7] : '.');
                     sr->vid = mf_vid_open_fd(fd, total, sr);
                     if (!sr->vid) close(fd);
+                } else if (skipped_asf) {
+                    w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
+                            (void *)sr);
+                    close(fd);
                 } else {
                     w64_log("[mf-codec] reader %p: stream empty/short (%llu bytes), using shim fallback",
                             (void *)sr, (unsigned long long)total);

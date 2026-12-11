@@ -241,6 +241,7 @@ public class Re7Activity extends SDLActivity {
         File mesaCache = new File(getCacheDir(), "mesa_cache");
         mesaCache.mkdirs();
         nativeSetenv("RE2_MESA_CACHE_DIR", mesaCache.getAbsolutePath());
+        nativeSetenv("RE2_VK_DRIVERS_DIR", VulkanDriverManager.driversRoot(this).getAbsolutePath());
         String vkMode = (in != null && in.hasExtra("vk_driver")) ? in.getStringExtra("vk_driver") : null;
         if ("custom".equals(vkMode)) {
             nativeSetenv("RE2_VK_DRIVER", "custom");

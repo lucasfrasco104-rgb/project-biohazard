@@ -10,6 +10,8 @@
     <string name="btn_import_driver">Import Vulkan Driver (.zip / .so)</string>
     <string name="btn_remove_driver">Remove Custom Driver</string>
     <string name="btn_clear_jit_cache">Clear JIT Cache (%1$s)</string>
+    <string name="btn_clear_dxvk_cache">Clear DXVK/Pipeline Cache (%1$s)</string>
+    <string name="btn_clear_mesa_cache">Clear Mesa/Driver Cache (%1$s)</string>
     <string name="btn_copy_log">Copy Runtime Log</string>
     <string name="btn_export_log">Export Log (GitHub)</string>
     <string name="setting_preset">Graphics: %1$s</string>
@@ -27,7 +29,9 @@
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>
-    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3)</string>
+    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · PanVK on Mali if imported)</string>
+    <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
+    <string name="drv_failed_warning">Warning: the custom Vulkan driver failed to load last launch; System Vulkan was used instead. Details: %1$s</string>
     <string name="drv_turnip">Bundled Turnip</string>
     <string name="drv_system">System Vulkan</string>
     <string name="drv_custom">Custom: %1$s</string>
@@ -76,13 +80,15 @@
     <string name="setting_async">Async Shaders: %1$s</string>
     <string name="async_gpl">On (GPL+Async)</string>
     <string name="async_only">Async Only</string>
-    <string name="async_off">Off</string>
+    <string name="async_off">Off (GPL only on DXVK 2.6.9)</string>
     <string name="status_data_found">Game data found (%1$s · %2$s).</string>
     <string name="status_source_internal">Internal storage</string>
     <string name="status_source_sdcard">SD card</string>
     <string name="status_source_hub">OBB / Plum Hub</string>
     <string name="status_no_data">No game data yet. Import your PC copy of Resident Evil 7: Biohazard (DX11 non-RT) or copy it via USB/SD card.</string>
     <string name="status_jit_cache_cleared">JIT code cache cleared. Functions will recompile cleanly on next launch.</string>
+    <string name="status_dxvk_cache_cleared">DXVK/pipeline cache cleared. Shaders will recompile on next launch; JIT cache was kept.</string>
+    <string name="status_mesa_cache_cleared">Mesa/driver cache cleared. JIT and DXVK caches were kept.</string>
     <string name="status_jit_cache_empty">empty</string>
     <string name="status_log_copied">Diagnostic header + runtime log copied to clipboard (%1$d KB).</string>
     <string name="status_log_empty">No runtime log found yet. Diagnostic header copied to clipboard.</string>

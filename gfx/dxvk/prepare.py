@@ -429,7 +429,7 @@ replace(PCH,
 replace(PCC,
         '#include "dxvk_pipecache.h"\n\nnamespace dxvk {',
         '#include "dxvk_pipecache.h"\n'
-        '#include <cstdio>\n#include <mutex>\n#include <thread>\n#include <vector>\n\n'
+        '#include <cerrno>\n#include <cstdio>\n#include <cstring>\n#include <mutex>\n#include <thread>\n#include <vector>\n#include <fcntl.h>\n#include <unistd.h>\n\n'
         'namespace dxvk {\n'
         '  static std::mutex g_hpPipeCacheMu;\n'
         '  static DxvkPipelineCache* g_hpPipeCache = nullptr;\n'
@@ -443,66 +443,140 @@ replace(PCC,
         "    info.initialDataSize  = 0;\n    info.pInitialData     = nullptr;\n    \n"
         "    if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n        &info, nullptr, &m_handle) != VK_SUCCESS)\n"
         "      throw DxvkError(\"DxvkPipelineCache: Failed to create cache\");\n  }",
-        "    std::vector<char> blob;\n"
-        "    std::string dir = env::getEnvVar(\"DXVK_STATE_CACHE_PATH\");\n"
-        "    if (!dir.empty()) {\n"
-        "      m_path = dir + (*dir.rbegin() == '/' ? \"\" : \"/\") + \"vk_pipeline.cache\";\n"
-        "      std::ifstream in(m_path, std::ios::binary | std::ios::ate);\n"
-        "      if (in) {\n"
-        "        auto sz = in.tellg();\n"
-        "        if (sz > 0 && sz <= (64 << 20)) {\n"
-        "          blob.resize(size_t(sz));\n"
-        "          in.seekg(0);\n"
-        "          if (!in.read(blob.data(), sz)) blob.clear();\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "    info.initialDataSize  = blob.size();\n"
-        "    info.pInitialData     = blob.empty() ? nullptr : blob.data();\n"
-        "    if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n        &info, nullptr, &m_handle) != VK_SUCCESS) {\n"
-        "      info.initialDataSize = 0; info.pInitialData = nullptr;\n"
-        "      if (m_vkd->vkCreatePipelineCache(m_vkd->device(),\n          &info, nullptr, &m_handle) != VK_SUCCESS)\n"
-        "        throw DxvkError(\"DxvkPipelineCache: Failed to create cache\");\n"
-        "    } else if (!blob.empty()) {\n"
-        "      Logger::warn(str::format(\"hp: loaded VkPipelineCache (\", blob.size() >> 10, \" KB)\"));\n"
-        "    }\n"
-        "    std::lock_guard<std::mutex> l(g_hpPipeCacheMu);\n"
-        "    g_hpPipeCache = this;\n"
-        "  }\n\n"
-        "  void DxvkPipelineCache::noteCompiled() {\n"
-        "    if (m_path.empty()) return;\n"
-        "    m_anyCompiled.store(true, std::memory_order_relaxed);\n"
-        "    uint32_t d = m_dirty.fetch_add(1, std::memory_order_relaxed) + 1;\n"
-        "    if (d < 32) return;\n"
-        "    auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(\n"
-        "      dxvk::high_resolution_clock::now().time_since_epoch()).count();\n"
-        "    int64_t prev = m_lastSaveMs.load(std::memory_order_relaxed);\n"
-        "    if (nowMs - prev < 15000) return;\n"
-        "    if (!m_lastSaveMs.compare_exchange_strong(prev, nowMs)) return;\n"
-        "    m_dirty.store(0, std::memory_order_relaxed);\n"
-        "    if (m_saving.exchange(true)) return;\n"
-        "    Rc<DxvkPipelineCache> self(this);\n"
-        "    std::thread([self] () {\n"
-        "      self->saveToDisk();\n"
-        "      self->m_saving.store(false);\n"
-        "    }).detach();\n"
-        "  }\n\n"
-        "  void DxvkPipelineCache::saveToDisk() {\n"
-        "    if (m_path.empty() || !m_handle || !m_anyCompiled.load(std::memory_order_relaxed)) return;\n"
-        "    std::lock_guard<std::mutex> sl(m_saveMu);\n"
-        "    size_t sz = 0;\n"
-        "    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, nullptr) != VK_SUCCESS || sz == 0)\n"
-        "      return;\n"
-        "    std::vector<char> buf(sz);\n"
-        "    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, buf.data()) != VK_SUCCESS || sz == 0)\n"
-        "      return;\n"
-        "    std::string tmp = m_path + \".tmp\";\n"
-        "    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);\n"
-        "    if (out && out.write(buf.data(), std::streamsize(sz))) {\n"
-        "      out.close();\n"
-        "      std::rename(tmp.c_str(), m_path.c_str());\n"
-        "    }\n"
-        "  }")
+        r"""    std::vector<char> blob;
+    std::string dir = env::getEnvVar("DXVK_STATE_CACHE_PATH");
+    long fileLen = 0;
+    int loadErrno = 0;
+    const char* reason = dir.empty() ? "no_path" : "absent";
+    if (!dir.empty()) {
+      m_path = dir + (*dir.rbegin() == '/' ? "" : "/") + "vk_pipeline.cache";
+      errno = 0;
+      FILE* in = std::fopen(m_path.c_str(), "rb");
+      if (!in) {
+        loadErrno = errno;
+        reason = loadErrno == ENOENT ? "absent" : "open_error";
+      } else {
+        if (std::fseek(in, 0, SEEK_END) == 0) {
+          long sz = std::ftell(in);
+          fileLen = sz > 0 ? sz : 0;
+          if (sz <= 0) {
+            reason = "empty";
+          } else if (sz > (64l << 20)) {
+            reason = "too_big";
+          } else {
+            std::rewind(in);
+            blob.resize(size_t(sz));
+            if (std::fread(blob.data(), 1, blob.size(), in) != blob.size()) {
+              blob.clear();
+              reason = "short_read";
+            } else {
+              reason = "ok";
+            }
+          }
+        } else {
+          loadErrno = errno;
+          reason = "seek_error";
+        }
+        std::fclose(in);
+      }
+    }
+    info.initialDataSize  = blob.size();
+    info.pInitialData     = blob.empty() ? nullptr : blob.data();
+    VkResult vr = m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &m_handle);
+    if (vr != VK_SUCCESS) {
+      Logger::warn(str::format("hp: VkPipelineCache create failed vr=", int(vr),
+        " path=", m_path, " file_len=", fileLen, " blob_len=", blob.size(), " reason=", reason));
+      info.initialDataSize = 0; info.pInitialData = nullptr;
+      if (m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &m_handle) != VK_SUCCESS)
+        throw DxvkError("DxvkPipelineCache: Failed to create cache");
+      Logger::warn(str::format("hp: loaded VkPipelineCache (0 KB) path=", m_path,
+        " reason=rejected_saved_blob"));
+    } else {
+      Logger::warn(str::format("hp: loaded VkPipelineCache (", blob.size() >> 10,
+        " KB) path=", m_path, " file_len=", fileLen, " reason=", reason,
+        " errno=", loadErrno, loadErrno ? std::strerror(loadErrno) : ""));
+    }
+    std::lock_guard<std::mutex> l(g_hpPipeCacheMu);
+    g_hpPipeCache = this;
+  }
+
+  void DxvkPipelineCache::noteCompiled() {
+    if (m_path.empty()) return;
+    m_anyCompiled.store(true, std::memory_order_relaxed);
+    uint32_t d = m_dirty.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (d < 32) return;
+    auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      dxvk::high_resolution_clock::now().time_since_epoch()).count();
+    int64_t prev = m_lastSaveMs.load(std::memory_order_relaxed);
+    if (nowMs - prev < 15000) return;
+    if (!m_lastSaveMs.compare_exchange_strong(prev, nowMs)) return;
+    m_dirty.store(0, std::memory_order_relaxed);
+    if (m_saving.exchange(true)) return;
+    Rc<DxvkPipelineCache> self(this);
+    std::thread([self] () {
+      self->saveToDisk();
+      self->m_saving.store(false);
+    }).detach();
+  }
+
+  void DxvkPipelineCache::saveToDisk() {
+    if (m_path.empty() || !m_handle) {
+      Logger::warn(str::format("hp: VkPipelineCache save skipped reason=",
+        m_path.empty() ? "no_path" : "no_cache_handle", " path=", m_path));
+      return;
+    }
+    if (!m_anyCompiled.load(std::memory_order_relaxed)) {
+      Logger::warn(str::format("hp: VkPipelineCache save skipped reason=no_new_compiles path=", m_path));
+      return;
+    }
+    std::lock_guard<std::mutex> sl(m_saveMu);
+    size_t sz = 0;
+    VkResult vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, nullptr);
+    if (vr != VK_SUCCESS || sz == 0) {
+      Logger::warn(str::format("hp: VkPipelineCache save failed stage=getdata_size vr=", int(vr),
+        " sz=", sz, " path=", m_path));
+      return;
+    }
+    std::vector<char> buf(sz);
+    vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_handle, &sz, buf.data());
+    if (vr != VK_SUCCESS || sz == 0) {
+      Logger::warn(str::format("hp: VkPipelineCache save failed stage=getdata vr=", int(vr),
+        " sz=", sz, " path=", m_path));
+      return;
+    }
+    std::string tmp = m_path + ".tmp";
+    errno = 0;
+    FILE* out = std::fopen(tmp.c_str(), "wb");
+    if (!out) {
+      int e = errno;
+      Logger::warn(str::format("hp: VkPipelineCache save failed stage=fopen path=", tmp,
+        " errno=", e, " ", std::strerror(e)));
+      return;
+    }
+    bool ok = (std::fwrite(buf.data(), 1, sz, out) == sz);
+    const char* stage = "fwrite";
+    if (ok && std::fflush(out) != 0) { ok = false; stage = "fflush"; }
+    if (ok && ::fsync(::fileno(out)) != 0) { ok = false; stage = "fsync"; }
+    int saveErrno = errno;
+    if (std::fclose(out) != 0 && ok) { ok = false; stage = "fclose"; saveErrno = errno; }
+    if (!ok) {
+      std::remove(tmp.c_str());
+      Logger::warn(str::format("hp: VkPipelineCache save failed stage=", stage,
+        " path=", tmp, " errno=", saveErrno, " ", std::strerror(saveErrno)));
+      return;
+    }
+    if (std::rename(tmp.c_str(), m_path.c_str()) != 0) {
+      int e = errno;
+      std::remove(tmp.c_str());
+      Logger::warn(str::format("hp: VkPipelineCache save failed stage=rename path=", m_path,
+        " errno=", e, " ", std::strerror(e)));
+      return;
+    }
+    std::string parent = m_path.substr(0, m_path.find_last_of('/'));
+    int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+    Logger::warn(str::format("hp: VkPipelineCache saved (", sz >> 10, " KB) path=", m_path));
+  }""")
 replace(PCC,
         "  DxvkPipelineCache::~DxvkPipelineCache() {\n"
         "    m_vkd->vkDestroyPipelineCache(\n      m_vkd->device(), m_handle, nullptr);\n  }",

@@ -64,7 +64,7 @@ public class Launcher extends Activity {
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
-    private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, copyLogBtn, exportLogBtn;
+    private Button presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn;
     private Button hudBtn, turboBtn, perfLogBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn;
     private android.os.ParcelFileDescriptor packFd;
@@ -191,6 +191,10 @@ public class Launcher extends Activity {
         if ("system".equals(mode)) return getString(R.string.drv_system);
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
+        if ("auto".equals(mode)) {
+            VulkanDriverManager.CustomDriver pan = VulkanDriverManager.findPanVk(this);
+            if (pan != null) return getString(R.string.drv_auto_custom, pan.name);
+        }
         return getString(R.string.drv_auto);
     }
 
@@ -320,21 +324,43 @@ public class Launcher extends Activity {
         updateSettingButtons();
     }
 
-    private void updateJitCacheButton() {
-        if (clearJitBtn == null) return;
-        File u = userDir(this);
-        long bytes = dirSize(jitCacheDir(this))
-                + dirSize(new File(u, "dxvk_cache"))
-                + dirSize(new File(u, "dxvk269_cache"))
-                + dirSize(new File(u, "mesa_cache"))
-                + dirSize(new File(getCacheDir(), "mesa_cache"))
-                + dirSize(new File(u, "app_process64.dxvk-cache"))
-                + dirSize(new File(u, "vk_pipeline.cache"));
-        String sz = bytes <= 0L
+    private String cacheSizeLabel(long bytes) {
+        return bytes <= 0L
                 ? getString(R.string.status_jit_cache_empty)
                 : String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
-        clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, sz));
-        clearJitBtn.setEnabled(bytes > 0L);
+    }
+
+    private void updateJitCacheButton() {
+        File u = userDir(this);
+        long jitBytes = dirSize(jitCacheDir(this));
+        long dxvkBytes = dirSize(new File(u, "dxvk_cache"))
+                + dirSize(new File(u, "dxvk269_cache"))
+                + dirSize(new File(u, "app_process64.dxvk-cache"))
+                + dirSize(new File(u, "vk_pipeline.cache"))
+                + dirSize(new File(u, "vk_pipeline.cache.tmp"));
+        long mesaBytes = dirSize(new File(u, "mesa_cache"))
+                + dirSize(new File(getCacheDir(), "mesa_cache"))
+                + dirSize(new File(getCacheDir(), "adrenotools"));
+        if (clearJitBtn != null) {
+            clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, cacheSizeLabel(jitBytes)));
+            clearJitBtn.setEnabled(jitBytes > 0L);
+        }
+        if (clearDxvkBtn != null) {
+            clearDxvkBtn.setText(getString(R.string.btn_clear_dxvk_cache, cacheSizeLabel(dxvkBytes)));
+            clearDxvkBtn.setEnabled(dxvkBytes > 0L);
+        }
+        if (clearMesaBtn != null) {
+            clearMesaBtn.setText(getString(R.string.btn_clear_mesa_cache, cacheSizeLabel(mesaBytes)));
+            clearMesaBtn.setEnabled(mesaBytes > 0L);
+        }
+    }
+
+    private void showDriverFailureWarning() {
+        File marker = new File(new File(getCacheDir(), "adrenotools"), "driver_failed.txt");
+        if (!marker.isFile()) return;
+        String detail = readSmallFile(marker);
+        if (detail.isEmpty()) detail = marker.getAbsolutePath();
+        status.setText(getString(R.string.drv_failed_warning, detail));
     }
 
     private String readSmallFile(File f) {
@@ -814,29 +840,49 @@ public class Launcher extends Activity {
         if (BuildConfig.LAZY_JIT) {
             clearJitBtn = new Button(this);
             clearJitBtn.setOnClickListener(v -> {
-                File u = userDir(this);
                 deleteRecursive(jitCacheDir(this));
-                deleteRecursive(new File(u, "dxvk_cache"));
-                deleteRecursive(new File(u, "dxvk269_cache"));
-                deleteRecursive(new File(u, "mesa_cache"));
-                deleteRecursive(new File(getCacheDir(), "mesa_cache"));
-                new File(u, "app_process64.dxvk-cache").delete();
-                new File(u, "vk_pipeline.cache").delete();
                 updateJitCacheButton();
                 status.setText(R.string.status_jit_cache_cleared);
             });
             toolsRow.addView(clearJitBtn, wp);
-            updateJitCacheButton();
         }
+        clearDxvkBtn = new Button(this);
+        clearDxvkBtn.setOnClickListener(v -> {
+            File u = userDir(this);
+            deleteRecursive(new File(u, "dxvk_cache"));
+            deleteRecursive(new File(u, "dxvk269_cache"));
+            new File(u, "app_process64.dxvk-cache").delete();
+            new File(u, "vk_pipeline.cache").delete();
+            new File(u, "vk_pipeline.cache.tmp").delete();
+            updateJitCacheButton();
+            status.setText(R.string.status_dxvk_cache_cleared);
+        });
+        toolsRow.addView(clearDxvkBtn, wp);
+        clearMesaBtn = new Button(this);
+        clearMesaBtn.setOnClickListener(v -> {
+            File u = userDir(this);
+            deleteRecursive(new File(u, "mesa_cache"));
+            deleteRecursive(new File(getCacheDir(), "mesa_cache"));
+            deleteRecursive(new File(getCacheDir(), "adrenotools"));
+            updateJitCacheButton();
+            status.setText(R.string.status_mesa_cache_cleared);
+        });
+        toolsRow.addView(clearMesaBtn, wp);
+        col.addView(toolsRow);
+        updateJitCacheButton();
+
+        LinearLayout logRow = new LinearLayout(this);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        logRow.setPadding(0, dp(6), 0, 0);
         copyLogBtn = new Button(this);
         copyLogBtn.setText(R.string.btn_copy_log);
         copyLogBtn.setOnClickListener(v -> copyRuntimeLog());
-        toolsRow.addView(copyLogBtn, wp);
+        logRow.addView(copyLogBtn, wp);
         exportLogBtn = new Button(this);
         exportLogBtn.setText(R.string.btn_export_log);
         exportLogBtn.setOnClickListener(v -> exportRuntimeLog());
-        toolsRow.addView(exportLogBtn, wp);
-        col.addView(toolsRow);
+        logRow.addView(exportLogBtn, wp);
+        col.addView(logRow);
 
         helpView = new TextView(this);
         helpView.setTextColor(Color.rgb(164, 156, 154));
@@ -860,6 +906,7 @@ public class Launcher extends Activity {
         updateJitCacheButton();
         updateSettingButtons();
         if (play != null && importer == null) refresh();
+        showDriverFailureWarning();
     }
 
     private void refresh() {

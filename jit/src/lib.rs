@@ -223,6 +223,17 @@ pub unsafe extern "C" fn w64_jit_init(
 }
 
 #[no_mangle]
+pub extern "C" fn w64_jit_cache_sync() {
+    if let Some(eng) = ENGINE.get() {
+        if let Ok(cache_guard) = eng.cache.read() {
+            if let Some(ref dc) = *cache_guard {
+                dc.sync();
+            }
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn w64_jit_add_image(
     image_base: u64,
     image_bytes: *const u8,

@@ -352,9 +352,13 @@ replace(
     "src/dxvk/dxvk_device.cpp",
     '#include "framepacer/dxvk_framepacer.h"\n',
     """#include "framepacer/dxvk_framepacer.h"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 extern "C" const char* hp_userdir(void);
 static dxvk::DxvkDevice* g_hpPipeCacheDev = nullptr;
@@ -400,16 +404,36 @@ replace(
   VkPipelineCache DxvkDevice::initHpPipelineCache(const Rc<vk::DeviceFn>& vkd) {
     std::vector<char> blob;
     std::string p = hpPipeCachePath();
+    long fileLen = 0;
+    int loadErrno = 0;
+    const char* reason = p.empty() ? "no_path" : "absent";
     if (!p.empty()) {
+      errno = 0;
       FILE* f = std::fopen(p.c_str(), "rb");
-      if (f) {
+      if (!f) {
+        loadErrno = errno;
+        reason = loadErrno == ENOENT ? "absent" : "open_error";
+      } else {
         if (std::fseek(f, 0, SEEK_END) == 0) {
           long sz = std::ftell(f);
-          if (sz > 0 && sz < (128l << 20)) {
+          fileLen = sz > 0 ? sz : 0;
+          if (sz <= 0) {
+            reason = "empty";
+          } else if (sz >= (128l << 20)) {
+            reason = "too_big";
+          } else {
             std::rewind(f);
             blob.resize(size_t(sz));
-            if (std::fread(blob.data(), 1, blob.size(), f) != blob.size()) blob.clear();
+            if (std::fread(blob.data(), 1, blob.size(), f) != blob.size()) {
+              blob.clear();
+              reason = "short_read";
+            } else {
+              reason = "ok";
+            }
           }
+        } else {
+          loadErrno = errno;
+          reason = "seek_error";
         }
         std::fclose(f);
       }
@@ -418,31 +442,90 @@ replace(
     ci.initialDataSize = blob.size();
     ci.pInitialData = blob.empty() ? nullptr : blob.data();
     VkPipelineCache cache = VK_NULL_HANDLE;
-    if (vkd->vkCreatePipelineCache(vkd->device(), &ci, nullptr, &cache) == VK_SUCCESS) {
-      Logger::info(str::format("DXVK-269: VkPipelineCache loaded (", blob.size() / 1024, " KiB)"));
+    VkResult vr = vkd->vkCreatePipelineCache(vkd->device(), &ci, nullptr, &cache);
+    if (vr == VK_SUCCESS) {
+      Logger::info(str::format("DXVK-269: VkPipelineCache loaded (", blob.size() / 1024,
+        " KiB) path=", p, " file_len=", fileLen, " reason=", reason,
+        " errno=", loadErrno, loadErrno ? std::strerror(loadErrno) : ""));
       return cache;
+    }
+    Logger::warn(str::format("DXVK-269: VkPipelineCache create failed vr=", int(vr),
+      " path=", p, " file_len=", fileLen, " blob_len=", blob.size(), " reason=", reason));
+    if (!blob.empty()) {
+      // Saved blob rejected (driver/header changed): retry empty so this session
+      // still gets a working cache that the next save can overwrite.
+      ci.initialDataSize = 0;
+      ci.pInitialData = nullptr;
+      cache = VK_NULL_HANDLE;
+      vr = vkd->vkCreatePipelineCache(vkd->device(), &ci, nullptr, &cache);
+      if (vr == VK_SUCCESS) {
+        Logger::warn(str::format("DXVK-269: VkPipelineCache loaded (0 KiB) path=", p,
+          " reason=rejected_saved_blob"));
+        return cache;
+      }
+      Logger::warn(str::format("DXVK-269: VkPipelineCache empty retry failed vr=", int(vr), " path=", p));
     }
     return VK_NULL_HANDLE;
   }
 
   void DxvkDevice::saveHpPipelineCache() {
-    if (!m_hpPipeCache) return;
+    if (!m_hpPipeCache) {
+      Logger::warn("DXVK-269: VkPipelineCache save skipped reason=no_cache_handle");
+      return;
+    }
     std::string p = hpPipeCachePath();
-    if (p.empty()) return;
+    if (p.empty()) {
+      Logger::warn("DXVK-269: VkPipelineCache save skipped reason=no_path");
+      return;
+    }
     size_t sz = 0;
-    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_hpPipeCache, &sz, nullptr) != VK_SUCCESS || sz == 0)
+    VkResult vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_hpPipeCache, &sz, nullptr);
+    if (vr != VK_SUCCESS || sz == 0) {
+      Logger::warn(str::format("DXVK-269: VkPipelineCache save failed stage=getdata_size vr=", int(vr),
+        " sz=", sz, " path=", p));
       return;
+    }
     std::vector<char> blob(sz);
-    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_hpPipeCache, &sz, blob.data()) != VK_SUCCESS || sz == 0)
+    vr = m_vkd->vkGetPipelineCacheData(m_vkd->device(), m_hpPipeCache, &sz, blob.data());
+    if (vr != VK_SUCCESS || sz == 0) {
+      Logger::warn(str::format("DXVK-269: VkPipelineCache save failed stage=getdata vr=", int(vr),
+        " sz=", sz, " path=", p));
       return;
+    }
     std::string tmp = p + ".tmp";
+    errno = 0;
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return;
+    if (!f) {
+      int e = errno;
+      Logger::warn(str::format("DXVK-269: VkPipelineCache save failed stage=fopen path=", tmp,
+        " errno=", e, " ", std::strerror(e)));
+      return;
+    }
     bool ok = (std::fwrite(blob.data(), 1, sz, f) == sz);
-    std::fclose(f);
-    if (ok) std::rename(tmp.c_str(), p.c_str());
-    else std::remove(tmp.c_str());
-  }""",
+    const char* stage = "fwrite";
+    if (ok && std::fflush(f) != 0) { ok = false; stage = "fflush"; }
+    if (ok && ::fsync(::fileno(f)) != 0) { ok = false; stage = "fsync"; }
+    int saveErrno = errno;
+    if (std::fclose(f) != 0 && ok) { ok = false; stage = "fclose"; saveErrno = errno; }
+    if (!ok) {
+      std::remove(tmp.c_str());
+      Logger::warn(str::format("DXVK-269: VkPipelineCache save failed stage=", stage,
+        " path=", tmp, " errno=", saveErrno, " ", std::strerror(saveErrno)));
+      return;
+    }
+    if (std::rename(tmp.c_str(), p.c_str()) != 0) {
+      int e = errno;
+      std::remove(tmp.c_str());
+      Logger::warn(str::format("DXVK-269: VkPipelineCache save failed stage=rename path=", p,
+        " errno=", e, " ", std::strerror(e)));
+      return;
+    }
+    std::string dir = p.substr(0, p.find_last_of('/'));
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+    Logger::info(str::format("DXVK-269: VkPipelineCache saved (", sz / 1024, " KiB) path=", p));
+  }
+""",
 )
 replace(
     "src/dxvk/dxvk_device.cpp",
