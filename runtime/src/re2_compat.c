@@ -10,7 +10,11 @@
 #include "hp_spike_prof.h"
 #include "hp_wave3.h"
 #include "hp_wave8.h" /* wave8 item 7: MF buffer release decision */
-#include <malloc.h> /* malloc_trim (bionic + glibc) */
+#include <malloc.h>
+/* bionic ships malloc_trim (API 26+, minSdk 29) but its <malloc.h>
+ * does not declare it (CI run 49867476260); declare it explicitly.
+ * Identical redeclaration where glibc already declares it. */
+extern int malloc_trim(size_t pad);
 #include <time.h>
 #include <arpa/inet.h>
 #include <ctype.h>
