@@ -5,10 +5,13 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave2.h"
+#include "hp_wave12.h"
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -471,17 +474,22 @@ static inline void spin_backoff(int spin)
     int n = spin < 32 ? 1 : 4;
     while (n--) w64_cpu_relax();
 }
-static _Atomic uint64_t g_spin_cs_acq, g_spin_cs_futex;
-static _Atomic uint64_t g_spin_srw_acq, g_spin_srw_futex;
-static _Atomic uint64_t g_spin_ev_acq, g_spin_ev_futex;
+/* wave12 item 4: one counter per cache line. These are incremented by
+ * contended threads on different cores/clusters (CS vs SRW vs event,
+ * acquire vs futex fallback); packed 8-byte neighbours false-shared
+ * one line, so a CS contention bump invalidated the SRW/event
+ * counters on every other core. Host-only, 384 B total. */
+static hp_w12_counter64_t g_spin_cs_acq, g_spin_cs_futex;
+static hp_w12_counter64_t g_spin_srw_acq, g_spin_srw_futex;
+static hp_w12_counter64_t g_spin_ev_acq, g_spin_ev_futex;
 void w64_spin_stats(uint64_t out[6])
 {
-    out[0] = atomic_load_explicit(&g_spin_cs_acq, memory_order_relaxed);
-    out[1] = atomic_load_explicit(&g_spin_cs_futex, memory_order_relaxed);
-    out[2] = atomic_load_explicit(&g_spin_srw_acq, memory_order_relaxed);
-    out[3] = atomic_load_explicit(&g_spin_srw_futex, memory_order_relaxed);
-    out[4] = atomic_load_explicit(&g_spin_ev_acq, memory_order_relaxed);
-    out[5] = atomic_load_explicit(&g_spin_ev_futex, memory_order_relaxed);
+    out[0] = atomic_load_explicit(&g_spin_cs_acq.v, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_spin_cs_futex.v, memory_order_relaxed);
+    out[2] = atomic_load_explicit(&g_spin_srw_acq.v, memory_order_relaxed);
+    out[3] = atomic_load_explicit(&g_spin_srw_futex.v, memory_order_relaxed);
+    out[4] = atomic_load_explicit(&g_spin_ev_acq.v, memory_order_relaxed);
+    out[5] = atomic_load_explicit(&g_spin_ev_futex.v, memory_order_relaxed);
 }
 
 /* ------------------------------------------------------------------ critical sections */
@@ -534,13 +542,13 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
                     &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed)) {
                 atomic_store_explicit(&m->owner, me, memory_order_relaxed);
                 m->rec = 1;
-                atomic_fetch_add_explicit(&g_spin_cs_acq, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_spin_cs_acq.v, 1, memory_order_relaxed);
                 return;
             }
         }
         spin_backoff(spin);
     }
-    atomic_fetch_add_explicit(&g_spin_cs_futex, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spin_cs_futex.v, 1, memory_order_relaxed);
     uint32_t prev = atomic_exchange_explicit(&m->state, 2, memory_order_acquire);
     while (prev != 0) {
         syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
@@ -680,13 +688,13 @@ static void srw_lock_x(srw_t *s)
             if (atomic_compare_exchange_weak_explicit(
                     &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
                 atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
-                atomic_fetch_add_explicit(&g_spin_srw_acq, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_spin_srw_acq.v, 1, memory_order_relaxed);
                 return;
             }
         }
         spin_backoff(spin);
     }
-    atomic_fetch_add_explicit(&g_spin_srw_futex, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spin_srw_futex.v, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         uint32_t cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -716,14 +724,14 @@ static void srw_lock_s(srw_t *s)
         if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
             if (atomic_compare_exchange_weak_explicit(
                     &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
-                atomic_fetch_add_explicit(&g_spin_srw_acq, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_spin_srw_acq.v, 1, memory_order_relaxed);
                 return;
             }
             continue;
         }
         spin_backoff(spin);
     }
-    atomic_fetch_add_explicit(&g_spin_srw_futex, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spin_srw_futex.v, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -872,10 +880,45 @@ static void SleepConditionVariableCS_(CPU *c)
 static void InitializeConditionVariable_(CPU *c) { wr64(A(0), 0); RETV(); }
 static void InitializeSRWLock_(CPU *c) { wr64(A(0), 0); RETV(); }
 
+/* Wave2 item 8 kill-switch, shared name across runtime files:
+ * HP_IDLE_POLL=0 restores the fixed short polling slices. */
+static int idle_poll_enabled(void)
+{
+    static int cfg = -1;
+    if (cfg < 0) {
+        const char *e = getenv("HP_IDLE_POLL");
+        cfg = (!e || !*e || atoi(e) != 0) ? 1 : 0;
+    }
+    return cfg;
+}
+static _Atomic uint64_t g_initonce_waits;
+static _Atomic uint64_t g_initonce_backed_off;
+/* Wait for another thread's INIT_ONCE to finish. Old code polled the
+ * atomic every 50 us (20k wakeups/s per waiter) for as long as the
+ * initializer ran; back off 50 us -> 1 ms cap instead. Completion
+ * latency grows by at most the current slice (<=1 ms), once per
+ * contended init. This is sleep-poll backoff, distinct from the
+ * existing spin_backoff on lock acquisition. */
+static void initonce_wait(uint32_t *slice_us)
+{
+    atomic_fetch_add_explicit(&g_initonce_waits, 1, memory_order_relaxed);
+    if (!idle_poll_enabled()) { usleep(50); return; }
+    if (*slice_us > 50)
+        atomic_fetch_add_explicit(&g_initonce_backed_off, 1, memory_order_relaxed);
+    usleep(*slice_us);
+    *slice_us = hp_poll_next_ms(*slice_us, 0, 50, 1000);
+}
+void w64_idle_poll_sync_stats(uint64_t out[2])
+{
+    out[0] = atomic_load_explicit(&g_initonce_waits, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_initonce_backed_off, memory_order_relaxed);
+}
+
 /* INIT_ONCE: 0 = fresh, 1 = running, 2 = done (low bits; context pointers are not stored) */
 static void InitOnceExecuteOnce_(CPU *c)                 /* (initonce, fn, param, *context) */
 {
     uint64_t *p = (uint64_t *)AP(0);
+    uint32_t slice_us = 50;
     for (;;) {
         uint64_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         if (v == 2) { if (A(3)) wr64(A(3), 0); RET(1); }
@@ -886,7 +929,7 @@ static void InitOnceExecuteOnce_(CPU *c)                 /* (initonce, fn, param
             __atomic_store_n(p, ok ? 2 : 0, __ATOMIC_RELEASE);
             RET(ok);
         }
-        usleep(50);
+        initonce_wait(&slice_us);
     }
 }
 static void InitOnceBeginInitialize_(CPU *c)
@@ -894,6 +937,7 @@ static void InitOnceBeginInitialize_(CPU *c)
     uint64_t *p = (uint64_t *)AP(0);
     uint32_t fl = AU(1);
     uint64_t pend = A(2);
+    uint32_t slice_us = 50;
     for (;;) {
         uint64_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         if (v == 2) { if (pend) wr32(pend, 0); if (A(3)) wr64(A(3), 0); RET(1); }
@@ -903,7 +947,7 @@ static void InitOnceBeginInitialize_(CPU *c)
             if (pend) wr32(pend, 1);
             RET(1);
         }
-        usleep(50);
+        initonce_wait(&slice_us);
     }
 }
 static void InitOnceComplete_(CPU *c)
@@ -917,7 +961,6 @@ static void InitOnceComplete_(CPU *c)
 typedef struct {
     int kind;                    /* H_EVENT, H_MUTEX, H_SEM, H_THREAD */
     int manual;                  /* event manual-reset flag */
-    _Atomic int32_t signaled;    /* event state (lock-free atomic + futex) */
     int32_t max;                 /* semaphore max */
     uint64_t owner; int rec;     /* mutex */
     int exited; uint32_t code;   /* thread */
@@ -928,13 +971,30 @@ typedef struct {
     int start_hold;              /* thread: CREATE_SUSPENDED count not yet resumed */
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    /* Hot fields last, one per cache line (wave12 item 4; count/
+     * waiters already were). _Alignas alone only pads BEFORE a field,
+     * so hot fields must be trailing/consecutive-aligned or the cold
+     * fields after them refill the line: signaled used to share with
+     * owner/mu/cv (mutex/cond writes invalidated event spinners on
+     * other cores), and spinners/multi_waiters shared the waiters
+     * line that wakers read on every post/set. Host-only struct,
+     * never freed, no guest/ABI layout. */
+    _Alignas(64) _Atomic int32_t signaled;    /* event state (lock-free atomic + futex) */
     /* Dedicated cache line for semaphore count so ARM64 LDAXR+WFE monitors on `count` are
      * never spuriously woken by unrelated writes to waiters/spinners on other cores. */
     _Alignas(64) _Atomic int32_t count;
     _Alignas(64) _Atomic uint32_t waiters;       /* WaitForSingleObject / CREATE_SUSPENDED waiters */
-    _Atomic uint32_t spinners;                   /* threads waiting in ARM64 WFE / user-space poll */
-    _Atomic uint32_t multi_waiters;              /* WaitForMultipleObjects waiters watching THIS object */
+    _Alignas(64) _Atomic uint32_t spinners;      /* threads waiting in ARM64 WFE / user-space poll */
+    _Alignas(64) _Atomic uint32_t multi_waiters; /* WaitForMultipleObjects waiters watching THIS object */
 } wobj_t;
+/* wave12 item 4 layout proof: each hot field starts its own line
+ * (wobj_alloc 64-aligns the base), no two share a line. */
+_Static_assert(offsetof(wobj_t, signaled) % 64 == 0, "signaled line");
+_Static_assert(offsetof(wobj_t, count) % 64 == 0, "count line");
+_Static_assert(offsetof(wobj_t, waiters) % 64 == 0, "waiters line");
+_Static_assert(offsetof(wobj_t, spinners) % 64 == 0, "spinners line");
+_Static_assert(offsetof(wobj_t, multi_waiters) % 64 == 0, "multi_waiters line");
+_Static_assert(sizeof(wobj_t) % 64 == 0, "wobj size multiple of line");
 /* Strict lock hierarchy: g_multi_mu (only held by WaitForMultipleObjects or multi-wake)
  * -> o->mu (in ascending pointer order if locking >1). Wakers ALWAYS release o->mu BEFORE
  * signaling o->cv or acquiring g_multi_mu (wobj_t is never freed), eliminating lock inversion
@@ -1112,7 +1172,7 @@ static inline uint32_t event_wait_fast(wobj_t *x, uint32_t ms)
         if (spin == 0 || atomic_load_explicit(&x->signaled, memory_order_relaxed) != 0) {
             if (event_try_take(x)) {
                 if (spin > 0)
-                    atomic_fetch_add_explicit(&g_spin_ev_acq, 1, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&g_spin_ev_acq.v, 1, memory_order_relaxed);
                 return WAIT_OBJECT_0;
             }
         }
@@ -1123,7 +1183,7 @@ static inline uint32_t event_wait_fast(wobj_t *x, uint32_t ms)
         }
         break;
     }
-    atomic_fetch_add_explicit(&g_spin_ev_futex, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spin_ev_futex.v, 1, memory_order_relaxed);
     uint64_t deadline = (ms == INFINITE_) ? 0 : (w64_now_ns() + (uint64_t)ms * 1000000ull);
     atomic_fetch_add_explicit(&x->waiters, 1, memory_order_seq_cst);
     for (;;) {
@@ -1441,6 +1501,242 @@ static void fls_run_callbacks(CPU *c)
         }
 }
 
+/* ---- wave2 item 6: dynamic worker priority (HP_DYNPRIO) ----
+ * Guest job workers created by CreateThread run at nice 0 (NORMAL)
+ * unless the game calls SetThreadPriority, i.e. at the same CFS weight
+ * as game-main / present-submit on the two big cores. Under sustained
+ * slow frames (<20 fps for >=3 s, only after 1800 presents so menu/
+ * loading is never demoted) eligible workers are demoted by
+ * HP_DYNPRIO_DELTA nice levels (default 5, cap nice 12) so main/submit
+ * keep headroom; recovery (>=23 fps for >=2 s), pause, or a 12 s
+ * anti-starvation ceiling (then 4 s relief at base priority) restores
+ * every worker to its exact base nice. Workers the game put above
+ * normal (base nice < 0: audio/render) and the registered main/submit
+ * threads are never demoted. Decision logic is pure hp_wave2.h; this
+ * block owns the registry + setpriority. Fed by the existing ~2 s
+ * cache-save phase signal (w64_dynprio_note), no new polling thread.
+ * HP_DYNPRIO=0 restores the previous behaviour exactly (nice only
+ * from SetThreadPriority, inherited otherwise). DXVK-internal compiler
+ * threads, the JIT precompile workers (already nice 10) and the audio
+ * mixer (nice -16) are not guest threads and are never touched.
+ *
+ * Locking invariant (review fix): EVERY setpriority() on a guest
+ * worker -- spawn register, guest SetThreadPriority, protect-self
+ * restore, and demote/restore transitions -- runs while holding
+ * g_dynp_mu, and applied_nice is updated only on success, under the
+ * same lock. Applying outside the lock raced a concurrent transition:
+ * e.g. register-while-demoted computed applied=+5, a restore then set
+ * nice 0 and recorded applied_nice=0, and the spawner's late
+ * setpriority(+5) left the worker demoted forever with the registry
+ * believing it restored (later transitions skip want==applied).
+ * Serialising compute+apply+record under one lock makes that
+ * interleaving impossible; a failed apply leaves applied_nice stale/
+ * unknown so the next transition retries instead of skipping. */
+#define DYNP_MAX 256
+/* applied_nice sentinel: no successful apply recorded yet (fresh slot
+ * or last apply failed). Outside the valid nice range [-20,19], so a
+ * transition's want != applied check always retries the apply. */
+#define DYNP_APPLIED_UNKNOWN 1000
+typedef struct {
+    pid_t ktid;
+    int base_nice;      /* guest-requested nice (0 = NORMAL default) */
+    int applied_nice;   /* last nice we set on this thread           */
+    int active;
+} dynp_ent_t;
+static dynp_ent_t g_dynp[DYNP_MAX];
+static pid_t g_dynp_protected[8];
+static pthread_mutex_t g_dynp_mu = PTHREAD_MUTEX_INITIALIZER;
+static hp_dynp_t g_dynp_machine;
+static int g_dynp_cfg = -1;        /* -1 unknown, 0 off, 1 on */
+static int g_dynp_delta = HP_DYNP_DELTA_DEFAULT;
+static int g_dynp_logged;
+
+static void dynp_cfg_init(void)
+{
+    const char *e = getenv("HP_DYNPRIO");
+    g_dynp_cfg = (!e || !*e || atoi(e) != 0) ? 1 : 0;
+    const char *d = getenv("HP_DYNPRIO_DELTA");
+    if (d && *d) {
+        g_dynp_delta = atoi(d);
+        if (g_dynp_delta < 1) g_dynp_delta = 1;
+        if (g_dynp_delta > 8) g_dynp_delta = 8;
+    }
+    hp_dynp_init(&g_dynp_machine);
+}
+static int dynp_enabled(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, dynp_cfg_init);
+    return g_dynp_cfg;
+}
+static int dynp_is_protected_locked(pid_t ktid)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_dynp_protected[i] == ktid) return 1;
+    return 0;
+}
+/* Nice to apply to an entry right now, given machine state. */
+static int dynp_applied_for_locked(const dynp_ent_t *e)
+{
+    if (g_dynp_machine.state != HP_DYNP_DEMOTED) return e->base_nice;
+    if (dynp_is_protected_locked(e->ktid)) return e->base_nice;
+    int t = hp_dynp_target_nice(e->base_nice, g_dynp_delta);
+    return t == HP_DYNP_PROTECTED ? e->base_nice : t;
+}
+/* Apply `want` to a tracked entry. Caller holds g_dynp_mu (see the
+ * locking invariant above). applied_nice moves only on success; on
+ * ESRCH the thread is gone, so drop the entry before its tid can be
+ * reused by an unrelated thread. */
+static void dynp_apply_locked(dynp_ent_t *e, int want)
+{
+    if (setpriority(PRIO_PROCESS, (id_t)e->ktid, want) == 0)
+        e->applied_nice = want;
+    else if (errno == ESRCH)
+        e->active = 0;
+}
+/* Register a guest worker and apply its current nice (covers
+ * spawn-while-demoted and inherited demoted nice from a demoted
+ * creator: base is always the guest-requested value). Compute, apply
+ * and record all happen under g_dynp_mu so a concurrent demote/
+ * restore transition cannot interleave and strand this worker at a
+ * stale nice. Untracked overflow workers still get their base applied
+ * (undoing any inherited demoted nice) under the same lock. */
+static void dynp_register_and_apply(pid_t ktid, int base_nice)
+{
+    pthread_mutex_lock(&g_dynp_mu);
+    dynp_ent_t *slot = NULL;
+    int fresh = 1;
+    for (int i = 0; i < DYNP_MAX; i++) {
+        if (g_dynp[i].active && g_dynp[i].ktid == ktid) { slot = &g_dynp[i]; fresh = 0; break; }
+        if (!slot && !g_dynp[i].active) slot = &g_dynp[i];
+    }
+    if (slot) {
+        slot->ktid = ktid;
+        slot->base_nice = base_nice;
+        slot->active = 1;
+        if (fresh) slot->applied_nice = DYNP_APPLIED_UNKNOWN;
+        dynp_apply_locked(slot, dynp_applied_for_locked(slot));
+    } else {
+        setpriority(PRIO_PROCESS, (id_t)ktid, base_nice);
+    }
+    pthread_mutex_unlock(&g_dynp_mu);
+    if (!slot) {
+        static int warned;
+        if (!warned) { warned = 1; w64_log("[dynprio] registry full (%d), extra workers untracked", DYNP_MAX); }
+    }
+}
+static void dynp_unregister(pid_t ktid)
+{
+    if (!dynp_enabled()) return;
+    pthread_mutex_lock(&g_dynp_mu);
+    for (int i = 0; i < DYNP_MAX; i++)
+        if (g_dynp[i].active && g_dynp[i].ktid == ktid) g_dynp[i].active = 0;
+    pthread_mutex_unlock(&g_dynp_mu);
+}
+/* Guest SetThreadPriority: record the new base and apply the nice for
+ * the current machine state (demoted target while demoted, base
+ * otherwise; a new above-normal base takes effect immediately, never
+ * demoted). Record+apply under g_dynp_mu: applying after unlocking
+ * could overwrite a restore transition that ran in between and strand
+ * the worker demoted. Untracked threads (registry full, not yet
+ * registered, protected main) get the base applied under the same
+ * lock; a later register re-applies from the recorded base. With
+ * HP_DYNPRIO=0 this is exactly the old direct setpriority. */
+static void dynp_set_base_and_apply(pid_t ktid, int base_nice)
+{
+    if (!dynp_enabled()) { setpriority(PRIO_PROCESS, (id_t)ktid, base_nice); return; }
+    pthread_mutex_lock(&g_dynp_mu);
+    dynp_ent_t *ent = NULL;
+    for (int i = 0; i < DYNP_MAX; i++)
+        if (g_dynp[i].active && g_dynp[i].ktid == ktid) { ent = &g_dynp[i]; break; }
+    if (ent) {
+        ent->base_nice = base_nice;
+        dynp_apply_locked(ent, dynp_applied_for_locked(ent));
+    } else {
+        setpriority(PRIO_PROCESS, (id_t)ktid, base_nice);
+    }
+    pthread_mutex_unlock(&g_dynp_mu);
+}
+/* Mark the calling thread (game-main / present-submit) as never to be
+ * demoted, even if it is also a registered guest worker. */
+void w64_dynprio_protect_self(const char *role)
+{
+    if (!dynp_enabled()) return;
+    pid_t ktid = (pid_t)syscall(SYS_gettid);
+    pthread_mutex_lock(&g_dynp_mu);
+    if (!dynp_is_protected_locked(ktid)) {
+        for (int i = 0; i < 8; i++)
+            if (!g_dynp_protected[i]) { g_dynp_protected[i] = ktid; break; }
+    }
+    /* If it was already demoted as a worker, restore it now -- under
+     * the lock, so a concurrent SetThreadPriority/transition cannot
+     * be overwritten by a stale restore value. On apply failure
+     * applied_nice stays demoted and the next transition retries
+     * (protected entries want base). */
+    for (int i = 0; i < DYNP_MAX; i++)
+        if (g_dynp[i].active && g_dynp[i].ktid == ktid &&
+            g_dynp[i].applied_nice != g_dynp[i].base_nice)
+            dynp_apply_locked(&g_dynp[i], g_dynp[i].base_nice);
+    pthread_mutex_unlock(&g_dynp_mu);
+    w64_log("[dynprio] protected role=%s ktid=%d", role, (int)ktid);
+}
+/* Phase feed from cache_save_thread (~2 s) and lifecycle events.
+ * Applies at most one transition per call and logs only transitions
+ * (rate-limited by construction: >=2 s between state changes). */
+void w64_dynprio_note(unsigned long long presents, int paused)
+{
+    if (!dynp_enabled()) {
+        pthread_mutex_lock(&g_dynp_mu);
+        int log_off = !g_dynp_logged;
+        g_dynp_logged = 1;
+        pthread_mutex_unlock(&g_dynp_mu);
+        if (log_off) w64_log("[dynprio] off (HP_DYNPRIO=0)");
+        return;
+    }
+    int reason = HP_DYNP_R_NONE;
+    pthread_mutex_lock(&g_dynp_mu);
+    int log_on = !g_dynp_logged;
+    g_dynp_logged = 1;
+    int action = hp_dynp_note(&g_dynp_machine, w64_now_ns() / 1000000ull,
+                              presents, paused, &reason);
+    int workers = 0, changed = 0, demoted = 0, protected_n = 0, failed = 0;
+    uint32_t fps_x10 = g_dynp_machine.fps_x10;
+    uint64_t demotes = g_dynp_machine.demotes, reliefs = g_dynp_machine.reliefs;
+    uint64_t demoted_ms = g_dynp_machine.demoted_total_ms;
+    if (action != HP_DYNP_NONE) {
+        for (int i = 0; i < DYNP_MAX; i++) {
+            if (!g_dynp[i].active) continue;
+            workers++;
+            int want = dynp_applied_for_locked(&g_dynp[i]);
+            if (want != g_dynp[i].base_nice) demoted++;
+            else if (g_dynp[i].base_nice < 0 ||
+                     dynp_is_protected_locked(g_dynp[i].ktid)) protected_n++;
+            if (want == g_dynp[i].applied_nice) continue;
+            if (setpriority(PRIO_PROCESS, (id_t)g_dynp[i].ktid, want) == 0) {
+                g_dynp[i].applied_nice = want;
+                changed++;
+            } else if (errno == ESRCH) {
+                g_dynp[i].active = 0;   /* thread already gone */
+            } else {
+                failed++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_dynp_mu);
+    if (log_on)
+        w64_log("[dynprio] on delta=%d slow<%.1ffps fast>=%.1ffps min_presents=%llu cap_nice=%d (HP_DYNPRIO=0 off)",
+                g_dynp_delta, HP_DYNP_SLOW_FPS_X10 / 10.0,
+                HP_DYNP_FAST_FPS_X10 / 10.0,
+                (unsigned long long)HP_DYNP_MIN_PRESENTS, HP_DYNP_NICE_CAP);
+    if (action != HP_DYNP_NONE)
+        w64_log("[dynprio] state=%s reason=%s fps=%.1f presents=%llu workers=%d changed=%d demoted=%d protected=%d failed=%d demotes=%llu reliefs=%llu demoted_total_ms=%llu",
+                action == HP_DYNP_DEMOTE ? "demote" : "restore",
+                hp_dynp_reason_str(reason), fps_x10 / 10.0, presents,
+                workers, changed, demoted, protected_n, failed,
+                (unsigned long long)demotes, (unsigned long long)reliefs,
+                (unsigned long long)demoted_ms);
+}
+
 static void *thread_main(void *arg)
 {
     w64_thread_affinity_reset();   /* do not inherit game-main/present placement */
@@ -1461,7 +1757,14 @@ static void *thread_main(void *arg)
         nice_val = t->obj->want_nice;
     }
     pthread_mutex_unlock(&t->obj->mu);
-    if (apply_nice) setpriority(PRIO_PROCESS, 0, nice_val);
+    if (dynp_enabled()) {
+        /* Base = guest-requested nice (NORMAL 0 when never set, as on
+         * Windows); applied may be the demoted target if spawning
+         * mid-demotion, and always undoes a demoted nice inherited
+         * from the creating thread when not demoted. Register+apply
+         * are atomic under g_dynp_mu (no late setpriority here). */
+        dynp_register_and_apply(ktid, apply_nice ? nice_val : 0);
+    } else if (apply_nice) setpriority(PRIO_PROCESS, 0, nice_val);
     t_thr = t;
     w64_preset_tid = t->tid;
     CPU *c = w64_cpu();          /* guest stack, TEB, TLS, DLL_THREAD_ATTACH callbacks */
@@ -1471,6 +1774,7 @@ static void *thread_main(void *arg)
     }
     fls_run_callbacks(c);
     w64_thread_detach();
+    dynp_unregister(ktid);   /* before exit is published: no tid reuse race */
     pthread_mutex_lock(&t->obj->mu);
     t->obj->exited = 1;
     t->obj->code = t->exit_code;
@@ -1577,7 +1881,7 @@ static void CloseThreadpoolTimer_(CPU *c)
     pthread_mutex_lock(&t->m); t->closing = 1; t->armed = 0; pthread_cond_broadcast(&t->cv); pthread_mutex_unlock(&t->m);
     RETV();                                               /* the thread exits on its own; t is leaked */
 }
-static void GetTickCount64_(CPU *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); RET((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000); }
+static void GetTickCount64_(CPU *c) { RET(w64_tick_ms()); }   /* wave12 item 2: CNTVCT fast path */
 static void GetCurrentProcessorNumber_(CPU *c) { int n = sched_getcpu(); RET(n < 0 ? 0 : (uint32_t)n); }
 static void FlushProcessWriteBuffers_(CPU *c) { __atomic_thread_fence(__ATOMIC_SEQ_CST); RETV(); }
 static void GetCurrentPackageId_(CPU *c) { RET(15700); }            /* APPMODEL_ERROR_NO_PACKAGE */
@@ -1593,7 +1897,11 @@ static void CreateSymbolicLinkW_(CPU *c) { w64_set_last_error(1314); RET(0); }
 static pthread_mutex_t g_woa_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_woa_cv = PTHREAD_COND_INITIALIZER;
 static int g_woa_slow_waiters;
-static _Atomic uint32_t g_woa_fast_waiters[64];
+/* wave12 item 4: one bucket per cache line (4 KiB). Adjacent buckets
+ * are unrelated addresses; packed 4-byte buckets meant a waiter
+ * registering on one address invalidated 15 neighbouring buckets
+ * that wakers on other cores were reading. */
+static hp_w12_counter32_t g_woa_fast_waiters[64];
 static inline unsigned woa_bucket(const void *addr) {
     return (unsigned)(((uintptr_t)addr >> 2) * 2654435761u >> 26) & 63u;
 }
@@ -1613,13 +1921,13 @@ static void WaitOnAddress_(CPU *c)
         struct timespec ts, *tp = NULL;
         if (ms != 0xFFFFFFFFu) { ts.tv_sec = ms / 1000; ts.tv_nsec = (long)(ms % 1000) * 1000000; tp = &ts; }
         unsigned b = woa_bucket(addr);
-        atomic_fetch_add_explicit(&g_woa_fast_waiters[b], 1, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_seq_cst);
         if (memcmp(addr, cmp, n)) {
-            atomic_fetch_sub_explicit(&g_woa_fast_waiters[b], 1, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_relaxed);
             RET(1);
         }
         long r = futex_op((void *)addr, FUTEX_WAIT, expect, tp);
-        atomic_fetch_sub_explicit(&g_woa_fast_waiters[b], 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_relaxed);
         if (r < 0 && errno == ETIMEDOUT) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
         RET(1);                                   /* woken, value changed (EAGAIN) or signal */
     }
@@ -1640,7 +1948,7 @@ static void wake_by_address(const void *addr, int all)
 {
     if (!((uintptr_t)addr & 3)) {
         atomic_thread_fence(memory_order_seq_cst);
-        if (__builtin_expect(atomic_load_explicit(&g_woa_fast_waiters[woa_bucket(addr)], memory_order_relaxed) != 0, 0))
+        if (__builtin_expect(atomic_load_explicit(&g_woa_fast_waiters[woa_bucket(addr)].v, memory_order_relaxed) != 0, 0))
             futex_op((void *)addr, FUTEX_WAKE, all ? 0x7FFFFFFF : 1, NULL);
     }
     if (__atomic_load_n(&g_woa_slow_waiters, __ATOMIC_RELAXED)) {
@@ -1744,7 +2052,8 @@ static void SetThreadPriority_(CPU *c)
     uint64_t h = A(0);
     int nice_val = win_prio_to_nice(AI(1));
     if (h == (uint64_t)-2) {
-        setpriority(PRIO_PROCESS, 0, nice_val);
+        pid_t self = (pid_t)syscall(SYS_gettid);
+        dynp_set_base_and_apply(self, nice_val);
         RET(1);
     }
     wobj_t *o = wobj(h);
@@ -1754,13 +2063,79 @@ static void SetThreadPriority_(CPU *c)
     o->has_nice = 1;
     pid_t ktid = o->linux_tid;
     pthread_mutex_unlock(&o->mu);
-    if (ktid > 0) setpriority(PRIO_PROCESS, (id_t)ktid, nice_val);
+    /* dynp_set_base_and_apply records the guest base and applies
+     * under g_dynp_mu; while demoted the applied value is the demoted
+     * target (above-normal bases apply at once). Not-yet-started
+     * threads pick the base up in thread_main. */
+    if (ktid > 0) dynp_set_base_and_apply(ktid, nice_val);
     RET(1);
+}
+/* wave12 item 6: bounded pause backoff for Sleep(0)/SleepEx(0)/
+ * SwitchToThread (policy in hp_wave12.h). At most 3 consecutive
+ * calls pause (16/64/256 relax hints) instead of sched_yield; the
+ * next always yields, so a ready thread that must make progress on
+ * this core is delayed by a bounded pause, never held. Counts are
+ * TLS-batched (flush every 1024 events) into one line -- paused and
+ * yielded are written together by the same flush, true sharing --
+ * and logged rate-limited per ~1M paused calls. HP_YIELD_BACKOFF=0
+ * restores unconditional sched_yield. Sleep(>=1) below is unchanged:
+ * shortening a real sleep would break frame pacing and starve the
+ * producer the sleeper is waiting for. */
+static struct {
+    _Alignas(64) _Atomic uint64_t paused;   /* yielded shares this line */
+    _Atomic uint64_t yielded;
+} g_yield_stats;
+_Static_assert(sizeof(g_yield_stats) == 64, "yield stats one cache line");
+static _Atomic int g_yield_on = -1;   /* -1 unknown, 0 off, 1 on */
+void w64_yield_backoff(void)
+{
+    int on = atomic_load_explicit(&g_yield_on, memory_order_relaxed);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("HP_YIELD_BACKOFF");
+        int want = !(e && *e && atoi(e) == 0);
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_yield_on, &expected, want,
+                memory_order_relaxed, memory_order_relaxed)) {
+            on = want;
+            w64_log("[yield] backoff=%s max_pause_burst=%u",
+                    on ? "on" : "off(HP_YIELD_BACKOFF=0)",
+                    HP_W12_YIELD_MAX_PAUSE);
+        } else {
+            on = expected;
+        }
+    }
+    static __thread hp_w12_yield_t t_yield;
+    static __thread uint32_t t_paused, t_yielded;
+    /* Burst gate: only tight poll loops pause; an isolated yield
+     * (gap > 2 ms, e.g. once per frame) sched_yields as before.
+     * w64_tick_ms is the cntvct fast path, still far cheaper than
+     * the sched_yield syscall it can avoid. */
+    uint32_t pause = on ? hp_w12_yield_decide_at(&t_yield, w64_tick_ms()) : 0;
+    if (pause) {
+        while (pause--) w64_cpu_relax();
+        t_paused++;
+    } else {
+        sched_yield();
+        t_yielded++;
+    }
+    if (__builtin_expect(t_paused + t_yielded >= 1024, 0)) {
+        uint64_t prev = atomic_fetch_add_explicit(&g_yield_stats.paused,
+                                                  t_paused, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_yield_stats.yielded,
+                                  t_yielded, memory_order_relaxed);
+        if ((prev >> 20) != ((prev + t_paused) >> 20))
+            w64_log("[yield] paused=%llu yielded=%llu",
+                    (unsigned long long)(prev + t_paused),
+                    (unsigned long long)atomic_load_explicit(
+                        &g_yield_stats.yielded, memory_order_relaxed));
+        t_paused = t_yielded = 0;
+    }
 }
 static void Sleep_(CPU *c)
 {
     uint32_t ms = AU(0);
-    if (ms == 0) sched_yield(); else usleep((useconds_t)ms * 1000);
+    if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000);
     RETV();
 }
 
@@ -1832,8 +2207,11 @@ static void InterlockedFlushSList_(CPU *c)
 static void QueryDepthSList_(CPU *c) { RET(rd16(A(0) + 8)); }
 
 /* ------------------------------------------------------------------ more waiting */
-static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); usleep(ms ? ms * 1000u : 0); if (!ms) sched_yield(); RET(0); }
-static void SwitchToThread_(CPU *c) { sched_yield(); RET(1); }
+static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); if (ms) usleep(ms * 1000u); else w64_yield_backoff(); RET(0); }
+/* RET(1) kept on both paths: the old code always claimed a switch;
+ * returning 0 for a paused call would change caller-visible
+ * behaviour for no proven benefit. */
+static void SwitchToThread_(CPU *c) { w64_yield_backoff(); RET(1); }
 static void WaitForMultipleObjectsEx_(CPU *c)
 {
     uint32_t n = AU(0);
@@ -2121,59 +2499,114 @@ static uint64_t filetime_now(void)
  * counter step backwards at boot). Call volume is counted per-thread and
  * flushed to one atomic every 8192 calls (same TLS-batch pattern as the
  * JIT lookup counters), logging one [qpc] line per ~4M calls so the rate
- * is measurable from log timestamps without a hot-path atomic. */
-static uint64_t g_qpc_cnt0, g_qpc_mul, g_qpc_freq, g_qpc_t0_ns;
-static _Atomic int g_qpc_ready;
-static _Atomic uint64_t g_qpc_calls;
+ * is measurable from log timestamps without a hot-path atomic.
+ *
+ * wave12 item 2: GetTickCount/GetTickCount64/timeGetTime now share this
+ * path (w64_tick_ms below) instead of clock_gettime. anchor_ms is
+ * CLOCK_MONOTONIC ms bracket-sampled around cnt0 at init, preserving
+ * the old epoch; afterwards tick advances at exactly the QPC rate
+ * (hp_w12_tick_ms), so tick and QPC can never drift apart and tick is
+ * monotonic. HP_TICK_CNTVCT=0 restores the old clock_gettime tick.
+ * wave12 item 4: the read-mostly config (read on every QPC/tick call
+ * on every core) is one cache line; the call counters, RMW-flushed by
+ * many threads, each get their own line instead of invalidating the
+ * config line. */
+static struct {
+    _Alignas(64) uint64_t cnt0;   /* rest of the line: read-mostly */
+    uint64_t mul, freq, t0_ns, anchor_ms;
+    _Atomic int ready;
+    int tick_on;   /* HP_TICK_CNTVCT != 0, set once at init */
+} g_qpc_cfg;
+_Static_assert(sizeof(g_qpc_cfg) == 64, "qpc config must be one cache line");
+static hp_w12_counter64_t g_qpc_calls, g_tick_calls;
 static pthread_mutex_t g_qpc_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static void qpc_init_once(void)
 {
     pthread_mutex_lock(&g_qpc_init_mu);
-    if (!atomic_load_explicit(&g_qpc_ready, memory_order_relaxed)) {
-        g_qpc_t0_ns = w64_now_ns();
+    if (!atomic_load_explicit(&g_qpc_cfg.ready, memory_order_relaxed)) {
+        const char *e = getenv("HP_TICK_CNTVCT");
+        g_qpc_cfg.tick_on = !(e && *e && atoi(e) == 0);
+        uint64_t ns_before = w64_now_ns();
+        g_qpc_cfg.t0_ns = ns_before;
 #if defined(__aarch64__)
         uint64_t freq = 0, cnt = 0;
         __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
         __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
         if (freq > 0) {
-            g_qpc_freq = freq;
-            g_qpc_cnt0 = cnt;
-            g_qpc_mul = (uint64_t)((((unsigned __int128)10000000ull << 32) + (freq >> 1)) / freq);
+            g_qpc_cfg.freq = freq;
+            g_qpc_cfg.cnt0 = cnt;
+            g_qpc_cfg.mul = hp_w12_qpc_mul(freq);
         }
 #endif
-        w64_log("[qpc] source=%s cntfrq=%llu scale=10000000",
-                g_qpc_mul ? "cntvct_el0" : "clock_gettime",
-                (unsigned long long)g_qpc_freq);
-        atomic_store_explicit(&g_qpc_ready, 1, memory_order_release);
+        /* Bracket: anchor is the midpoint of the monotonic samples
+         * around cnt0, so tick starts within <1 ms (truncation) of
+         * the old clock_gettime value and never jumps at init. */
+        uint64_t ns_after = w64_now_ns();
+        g_qpc_cfg.anchor_ms = (ns_before + (ns_after - ns_before) / 2) / 1000000ull;
+        w64_log("[qpc] source=%s cntfrq=%llu scale=10000000 tick=%s",
+                g_qpc_cfg.mul ? "cntvct_el0" : "clock_gettime",
+                (unsigned long long)g_qpc_cfg.freq,
+                (g_qpc_cfg.tick_on && g_qpc_cfg.mul) ? "cntvct_el0"
+                    : "clock_gettime(HP_TICK_CNTVCT=0 or no cntfrq)");
+        atomic_store_explicit(&g_qpc_cfg.ready, 1, memory_order_release);
     }
     pthread_mutex_unlock(&g_qpc_init_mu);
 }
 uint64_t w64_qpc(void)
 {
-    if (__builtin_expect(!atomic_load_explicit(&g_qpc_ready, memory_order_acquire), 0))
+    if (__builtin_expect(!atomic_load_explicit(&g_qpc_cfg.ready, memory_order_acquire), 0))
         qpc_init_once();
     static __thread uint32_t t_pending;
     if (__builtin_expect(++t_pending >= 8192, 0)) {
         t_pending = 0;
-        uint64_t prev = atomic_fetch_add_explicit(&g_qpc_calls, 8192, memory_order_relaxed);
-        if ((prev >> 22) != ((prev + 8192) >> 22))
+        uint64_t prev = atomic_fetch_add_explicit(&g_qpc_calls.v, 8192, memory_order_relaxed);
+        /* wave4: skip telemetry fflush under frame pressure */
+        if ((prev >> 22) != ((prev + 8192) >> 22) && !hp_wave4_frame_pressure())
             w64_log("[qpc] calls=%llu cntfrq=%llu scale=10000000",
                     (unsigned long long)(prev + 8192),
-                    (unsigned long long)g_qpc_freq);
+                    (unsigned long long)g_qpc_cfg.freq);
     }
 #if defined(__aarch64__)
-    if (__builtin_expect(g_qpc_mul != 0, 1)) {
+    if (__builtin_expect(g_qpc_cfg.mul != 0, 1)) {
         uint64_t cnt;
         __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
-        return (uint64_t)(((unsigned __int128)(cnt - g_qpc_cnt0) * g_qpc_mul) >> 32)
+        return hp_w12_qpc_elapsed(cnt, g_qpc_cfg.cnt0, g_qpc_cfg.mul)
              + 36000000000ull;
     }
 #endif
-    return (w64_now_ns() - g_qpc_t0_ns) / 100 + 36000000000ull;
+    return (w64_now_ns() - g_qpc_cfg.t0_ns) / 100 + 36000000000ull;
+}
+/* wave12 item 2: milliseconds for GetTickCount (low 32 bits, wraps
+ * like Windows), GetTickCount64 and timeGetTime -- one value, one
+ * epoch, QPC rate. Hot path: ready-flag acquire load + cntvct read +
+ * fixed-point scale; no syscall, no lock. TLS-batched counting like
+ * w64_qpc, one [tick] log per ~4M calls. */
+uint64_t w64_tick_ms(void)
+{
+    if (__builtin_expect(!atomic_load_explicit(&g_qpc_cfg.ready, memory_order_acquire), 0))
+        qpc_init_once();
+    static __thread uint32_t t_pending;
+    if (__builtin_expect(++t_pending >= 8192, 0)) {
+        t_pending = 0;
+        uint64_t prev = atomic_fetch_add_explicit(&g_tick_calls.v, 8192, memory_order_relaxed);
+        if ((prev >> 22) != ((prev + 8192) >> 22))
+            w64_log("[tick] calls=%llu source=%s",
+                    (unsigned long long)(prev + 8192),
+                    (g_qpc_cfg.tick_on && g_qpc_cfg.mul) ? "cntvct_el0" : "clock_gettime");
+    }
+#if defined(__aarch64__)
+    if (__builtin_expect(g_qpc_cfg.tick_on && g_qpc_cfg.mul != 0, 1)) {
+        uint64_t cnt;
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+        return hp_w12_tick_ms(g_qpc_cfg.anchor_ms, cnt,
+                              g_qpc_cfg.cnt0, g_qpc_cfg.mul);
+    }
+#endif
+    return w64_now_ns() / 1000000ull;
 }
 static void QueryPerformanceCounter_(CPU *c) { wr64(A(0), w64_qpc()); RET(1); }
 static void QueryPerformanceFrequency_(CPU *c) { wr64(A(0), 10000000ull); RET(1); }
-static void GetTickCount_(CPU *c) { RET((uint32_t)(w64_now_ns() / 1000000ull)); }
+static void GetTickCount_(CPU *c) { RET((uint32_t)w64_tick_ms()); }
 static void GetSystemTimeAsFileTime_(CPU *c) { wr64(A(0), filetime_now()); RETV(); }
 
 static void ft_to_st(uint64_t ft, uint64_t st)

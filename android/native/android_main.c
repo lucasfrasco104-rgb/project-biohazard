@@ -4,7 +4,12 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_spike_prof.h"
+#include "hp_wave3.h"
+#include "hp_wave4.h"
+#include "hp_wave7.h"
 #include "prefetch.h"
+#include "aux_gate.h"
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -29,6 +34,9 @@ void hp_wsi_pause(int paused, int wait_ms);
 void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void w64_jit_cache_sync(void) __attribute__((weak));
 void w64_jit_precompile_note(unsigned long long presents, int paused) __attribute__((weak));
+void w64_dynprio_note(unsigned long long presents, int paused) __attribute__((weak));
+void w64_idle_poll_user32_stats(uint64_t out[3]) __attribute__((weak));
+void w64_idle_poll_sync_stats(uint64_t out[2]) __attribute__((weak));
 void hp_set_fps_cap(int cap) __attribute__((weak));
 void re2LoadCustomVulkanDriver(const char *tempDir);
 void *re2GetVulkanInstanceProcAddr(void);
@@ -157,6 +165,72 @@ void w64_shutdown(int code)
     _exit(code);
 }
 
+/* ---- wave3 items 6/7: containment + gradual cache shedding ----
+ * Driven from cache_save_thread's existing 2 s tick: no new thread,
+ * no new polling. Kill-switches HP_CONTAIN=0 / HP_MEMSHED=0 restore
+ * the old behaviour exactly (saves never deferred, nothing shed).
+ * Shed targets are weak: absent in a build without those modules
+ * simply sheds nothing at that step. */
+int hp_mf_video_active(void) __attribute__((weak));
+unsigned long hp_audio_pool_shed(void) __attribute__((weak));
+unsigned long hp_mf_pool_shed(void) __attribute__((weak));
+unsigned long hp_wasapi_stage_shed(void) __attribute__((weak));
+static volatile int g_hp_contain_on;
+int hp_contain_active(void) { return g_hp_contain_on; }
+
+static int wave3_env_on(const char *name)
+{
+    const char *e = getenv(name);
+    return !(e && atoi(e) == 0);
+}
+static uint64_t wave3_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+/* MemAvailable as % of MemTotal from /proc/meminfo; 101 = unknown
+ * (hp_memshed_feed never sheds on unknown input). */
+static unsigned wave3_mem_avail_pct(long *avail_mb_out)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 101;
+    long total_kb = 0, avail_kb = -1;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemTotal: %ld kB", &total_kb) == 1) continue;
+        if (sscanf(line, "MemAvailable: %ld kB", &avail_kb) == 1) break;
+    }
+    fclose(f);
+    if (total_kb <= 0 || avail_kb < 0) return 101;
+    if (avail_mb_out) *avail_mb_out = avail_kb >> 10;
+    return (unsigned)((avail_kb * 100) / total_kb);
+}
+static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb)
+{
+    unsigned long freed = 0;
+    const char *what = "?";
+    switch (step) {
+    case 1:
+        what = "audio-obj-pool";
+        if (hp_audio_pool_shed) freed = hp_audio_pool_shed();
+        break;
+    case 2:
+        what = "mf-fbuf-pool+wasapi-stage";
+        if (hp_mf_pool_shed) freed += hp_mf_pool_shed();
+        if (hp_wasapi_stage_shed) freed += hp_wasapi_stage_shed();
+        break;
+    case 3:
+        what = "heap-purge";
+#ifdef M_PURGE
+        mallopt(M_PURGE, 0);
+#endif
+        break;
+    }
+    w64_log("[wave3] memshed step %u (%s): freed %lu bytes, MemAvailable %u%% (%ld MB)",
+            step, what, freed, avail_pct, avail_mb);
+}
+
 static void *cache_save_thread(void *arg)
 {
     (void)arg;
@@ -171,23 +245,108 @@ static void *cache_save_thread(void *arg)
      * its background/foreground duty depends on a fresh paused flag.
      * Freezing the signal left duty decisions to lifecycle events alone
      * (a missed foreground event parked the sweep for the session). */
+    int boot_marker_cleared = 0;
+    hp_contain_t contain;
+    hp_contain_init(&contain);
+    hp_memshed_t memshed;
+    hp_memshed_init(&memshed);
+    const int contain_on = wave3_env_on("HP_CONTAIN");
+    const int memshed_on = wave3_env_on("HP_MEMSHED");
+    unsigned low_pct = HP_MEMSHED_LOW_PCT_DEFAULT;
+    unsigned high_pct = HP_MEMSHED_HIGH_PCT_DEFAULT;
+    { const char *e = getenv("HP_MEMSHED_LOW_PCT");
+      if (e && atoi(e) > 0 && atoi(e) < 90) low_pct = (unsigned)atoi(e); }
+    { const char *e = getenv("HP_MEMSHED_HIGH_PCT");
+      if (e && atoi(e) > 0 && atoi(e) < 95) high_pct = (unsigned)atoi(e); }
+    int save_pending = 0;   /* a periodic save deferred by containment */
+    w64_log("[wave3] contain %s memshed %s (low %u%% high %u%%)",
+            contain_on ? "on" : "off(HP_CONTAIN=0)",
+            memshed_on ? "on" : "off(HP_MEMSHED=0)", low_pct, high_pct);
     for (int elapsed = 0;; elapsed += 2) {
         /* System+Mali pipeline-cache guard: reaching a present proves the
          * native driver validated/used the cache, so clear the incomplete-
-         * boot marker; a crash before this leaves it for the next boot. */
-        if (hp_present_count() > 0) {
+         * boot marker; a crash before this leaves it for the next boot.
+         * wave4 item 6: the marker is only created at boot (before the
+         * first present), so unlinking it every 2 s forever was pure
+         * syscall churn; clear it once. HP_FRAME_RELIEF=0 keeps the old
+         * every-tick unlink. The precompile note feed below is NOT
+         * relieved: its freshness drives the JIT duty-cycle. */
+        unsigned long presents = hp_present_count();
+        if (presents > 0 && (!boot_marker_cleared || !hp_wave4_relief_on())) {
             char mp[1200];
             snprintf(mp, sizeof mp, "%s/.system_boot_incomplete", w64_userdir);
             unlink(mp);
+            boot_marker_cleared = 1;
         }
+        /* wave4 items 6/7: frame-pressure + transition state machines on
+         * the presents counter this tick already samples. */
+        hp_wave4_note_presents((unsigned long long)presents, g_w64_paused);
         if (w64_jit_precompile_note)
-            w64_jit_precompile_note((unsigned long long)hp_present_count(), g_w64_paused);
+            w64_jit_precompile_note((unsigned long long)presents, g_w64_paused);
+        /* Wave2 item 6: same phase feed drives dynamic worker priority;
+         * piggybacking here means no new polling thread/timer. */
+        if (w64_dynprio_note)
+            w64_dynprio_note((unsigned long long)hp_present_count(), g_w64_paused);
+        /* Wave3 item 6/7 sample (same 2 s tick, no extra wakeups). */
+        uint64_t now_ms = wave3_now_ms();
+        if (contain_on) {
+            enum hp_contain_state prev = contain.state;
+            int mf = hp_mf_video_active ? hp_mf_video_active() : 0;
+            hp_contain_feed(&contain, now_ms,
+                            (unsigned long long)hp_present_count(),
+                            g_w64_paused, mf);
+            g_hp_contain_on = (contain.state == HP_CONTAIN_CUTSCENE);
+            if (contain.state != prev)
+                w64_log("[wave3] contain %s (mf %d paused %d presents %lu entries %lu deferrals %lu)",
+                        contain.state == HP_CONTAIN_CUTSCENE ? "CUTSCENE" :
+                        contain.state == HP_CONTAIN_PAUSED ? "PAUSED" : "OFF",
+                        mf, g_w64_paused, hp_present_count(),
+                        contain.entries, contain.deferrals);
+        }
+        if (memshed_on && !g_w64_paused) {
+            long avail_mb = -1;
+            unsigned pct = wave3_mem_avail_pct(&avail_mb);
+            unsigned step = hp_memshed_feed(&memshed, now_ms, pct, low_pct, high_pct);
+            if (step) wave3_shed_step(step, pct, avail_mb);
+        }
         sleep(2);
         int t = elapsed + 2;
-        if (t == 60 || t == 360 || (t >= 660 && (t - 660) % 300 == 0)) {
-            if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
-            if (w64_jit_cache_sync) w64_jit_cache_sync();
-            if (t == 60) w64_log("[boot] phase=cache_save_60s");
+        if (t == 60 || t == 360 || (t >= 660 && (t - 660) % 300 == 0))
+            save_pending = 1;
+        if (save_pending) {
+            /* Wave3 item 6: defer the periodic save I/O burst while a
+             * cutscene plays, bounded by HP_CONTAIN_MAX_DEFER_MS.
+             * Background/exit saves are separate paths and are
+             * never deferred. With HP_CONTAIN=0 this is the old
+             * unconditional save at the same tick. */
+            if (contain_on && hp_contain_defer_save(&contain, wave3_now_ms())) {
+                if (contain.deferrals == 1 || contain.deferrals % 30 == 0)
+                    w64_log("[wave3] cache save deferred (cutscene, deferral %lu)",
+                            contain.deferrals);
+            } else {
+                save_pending = 0;
+                /* Wave5 items 3+6: under spike/thermal pressure defer
+                 * this background IO up to 10 s; exit/background sync
+                 * (nativeSyncCaches) is never gated. */
+                hp_aux_gate_wait("cache-save", 10000);
+                /* Wave7 item 6: serialise vs other aux workers in spikes
+                 * (max 50 ms wait, fail-open). */
+                hp_aux_conc_acquire("cache-save", 50);
+                if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+                if (w64_jit_cache_sync) w64_jit_cache_sync();
+                hp_aux_conc_release("cache-save");
+                if (t == 60) w64_log("[boot] phase=cache_save_60s");
+                /* Wave2 item 8 telemetry, rate-limited to the save cadence. */
+                if (w64_idle_poll_user32_stats && w64_idle_poll_sync_stats) {
+                    uint64_t u[3] = {0}, s[2] = {0};
+                    w64_idle_poll_user32_stats(u);
+                    w64_idle_poll_sync_stats(s);
+                    w64_log("[idle-poll] msgwait_cond_waits=%llu getmsg_waits=%llu msgwait_slices=%llu initonce_waits=%llu initonce_backed_off=%llu",
+                            (unsigned long long)u[0], (unsigned long long)u[1],
+                            (unsigned long long)u[2], (unsigned long long)s[0],
+                            (unsigned long long)s[1]);
+                }
+            }
         }
     }
     return NULL;
@@ -213,6 +372,7 @@ static void *game_thread(void *arg)
 {
     (void)arg;
     w64_thread_affinity_pref(1, "game-main");
+    w64_dynprio_protect_self("game-main");
     boot_stage_set(2);
     w64_log("[boot] phase=load_start");
     if (w64_load(w64_gamedir)) { w64_log("[android] cannot load the game from %s", w64_gamedir); g_rc = 2; return NULL; }
@@ -251,6 +411,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
         g_w64_paused = 1;
         if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 1);
+        if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 1);   /* restore workers at once */
         if (g_astream) {
             SDL_PauseAudioStreamDevice(g_astream);
             SDL_ClearAudioStream(g_astream);
@@ -267,6 +428,7 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         g_w64_paused = 0;
         if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 0);
+        if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 0);
         attach_surface();
         hp_wsi_pause(0, 0);
         if (g_astream) SDL_ResumeAudioStreamDevice(g_astream);
@@ -581,8 +743,16 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSetFpsCap(JNIEnv
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeThermalEvent(JNIEnv *env, jclass cls, jint status, jint headroom_milli, jint user_cap, jint effective_cap, jboolean adaptive)
 {
     (void)env; (void)cls;
+    /* Wave5 item 6: same headroom sample also feeds the aux gate
+     * (>=0.85 suspends our background chores; cap policy unchanged). */
+    hp_aux_note_thermal_headroom((int)headroom_milli);
     static const char *const names[] = { "none", "light", "moderate", "severe", "critical", "emergency", "shutdown" };
     const char *name = (status >= 0 && status < 7) ? names[status] : "unknown";
+    hp_spike_set_thermal((int)status, (int)headroom_milli, (int)effective_cap);
+    /* Wave9 item 6: feed the telemetry-spacing state. The [thermal] line
+     * below is always logged (sparse, correlation evidence); only the
+     * periodic profiler/memreport collectors space out under heat. */
+    hp_w9_thermal_note((int)status);
     if (headroom_milli >= 0)
         w64_log("[thermal] status=%d(%s) headroom=%.2f adaptive=%s user_cap=%d effective_cap=%d",
                 (int)status, name, headroom_milli / 1000.0,
@@ -593,9 +763,20 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeThermalEvent(JNI
                 (int)user_cap, (int)effective_cap);
 }
 
+/* Wave5 item 6: periodic headroom-only feed (Java polls
+ * getThermalHeadroom every 15 s; thermal status events alone are too
+ * sparse to catch a headroom crossing). No [thermal] line here - the
+ * aux gate logs its own rate-limited transitions. */
+JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeThermalHeadroom(JNIEnv *env, jclass cls, jint headroom_milli)
+{
+    (void)env; (void)cls;
+    hp_aux_note_thermal_headroom((int)headroom_milli);
+}
+
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeMemoryEvent(JNIEnv *env, jclass cls, jint trim_level, jlong avail_mb, jlong threshold_mb, jboolean low_memory)
 {
     (void)env; (void)cls;
+    hp_spike_set_memory((int)trim_level, low_memory ? 1 : 0);
     w64_log("[memory] trim_level=%d avail=%lld MiB threshold=%lld MiB low_memory=%s",
             (int)trim_level, (long long)avail_mb, (long long)threshold_mb,
             low_memory ? "yes" : "no");
@@ -1205,11 +1386,32 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * so it would be a dead key here. Same for the
                  * non-existent dxvk.enableSampleShading. */
                 if (mali_269_no_gpl) {
+                    /* Verified DXVK keys (dxvk.conf reference):
+                     * d3d11.samplerAnisotropy caps AF for every sampler
+                     * (0 disables, -1 = game choice); 2 matches the RE7
+                     * low preset's Anisotropic2 and stops a preserved
+                     * config with Anisotropic8/16 from costing Mali
+                     * texture bandwidth. d3d11.samplerLodBias adds to the
+                     * game's mip LOD bias (range -2.0..1.0; positive =
+                     * coarser mips, less bandwidth, slight blur): +0.5 is
+                     * the conservative Mali value at 960x432 Interlaced,
+                     * HP_DXVK_SAMPLER_LOD_BIAS overrides (0 = off).
+                     * No FPS gain is claimed; on-phone test decides. */
+                    const char *lb_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                    double lod_bias = 0.5;
+                    if (lb_env && *lb_env) {
+                        lod_bias = strtod(lb_env, NULL);
+                        if (lod_bias < -2.0) lod_bias = -2.0;
+                        if (lod_bias > 1.0) lod_bias = 1.0;
+                    }
                     fprintf(cf,
                         "dxvk.useEarlyDiscard = True\n"
                         "d3d11.zeroWorkgroupMemory = False\n"
-                        "d3d11.forceSampleRateShading = False\n");
-                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=True zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0");
+                        "d3d11.forceSampleRateShading = False\n"
+                        "d3d11.samplerAnisotropy = 2\n"
+                        "d3d11.samplerLodBias = %.2f\n",
+                        lod_bias);
+                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=True zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0 samplerAnisotropy=2 samplerLodBias=%.2f", lod_bias);
                 }
                 /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
                  * cap reported device/shared memory so texture streaming
@@ -1217,10 +1419,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * launcher VRAM choice wins and emits no cap. Not a hard
                  * allocation cap; the d3dkmt budget cap is the other half. */
                 if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    /* Device memory stays 1800 (owner rule). Shared
+                     * memory 1024 -> 768 on Mali only: the reported
+                     * shared budget is what the game's streaming pool
+                     * sizes against on unified-memory PanVK; a smaller
+                     * report keeps that pool from competing with the
+                     * 1800 device budget. Verified key (dxvk.conf
+                     * reference, since 1.9.2); non-Mali keeps 1024.
+                     * Authorized guess, unproven until the phone test. */
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
                         "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = 1024\n");
-                    w64_log("[dxvk] 2.6.9 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=1024");
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 2.6.9 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
                 }
             } else if (is_dxvk_1103) {
                 /* 1.10.3+async (dxvk-async fork): only keys that branch

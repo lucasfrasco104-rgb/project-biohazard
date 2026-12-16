@@ -7,6 +7,7 @@
 #ifdef W64_LAZY_JIT
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave13.h"   /* wave13 item 6: NEON medium copy/fill */
 #include "eh64.h"
 #include <math.h>
 #include <sched.h>
@@ -175,6 +176,18 @@ static int32_t se_xgetbv_cb(void *ctx, uint32_t xcr, uint64_t *out)
     return 1;
 }
 
+/* wave13 item 6 telemetry: medium NEON copies/fills, one log line
+ * per 8192 ops. Relaxed atomics; only the medium path pays. */
+static _Atomic uint64_t hp_w13_neon_ops, hp_w13_neon_bytes;
+static inline void hp_w13_neon_note(uint64_t len)
+{
+    uint64_t ops = atomic_fetch_add_explicit(&hp_w13_neon_ops, 1, memory_order_relaxed) + 1;
+    uint64_t bytes = atomic_fetch_add_explicit(&hp_w13_neon_bytes, len, memory_order_relaxed) + len;
+    if ((ops & 8191) == 0)
+        w64_log("[wave13 neon-copy] ops %llu bytes %llu (17..4096 B, HP_NEON_COPY=0 disables)",
+                (unsigned long long)ops, (unsigned long long)bytes);
+}
+
 /* Zero-copy HLE fast path directly on SeCpu (skips ~800-byte SeCpu<->CPU sync for hot
  * CRT, libm, and lock-free sync calls that together represent ~40% of active CPU time). */
 static inline int se_hle_fast(SeCpu *sc, uint64_t target)
@@ -186,8 +199,10 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     if (__builtin_expect(!fk, 0)) return 0;
     switch (fk) {
     case W64_HLE_FAST_MEMSET:
-        if (sc->r[1] && sc->r[8])
-            memset((void *)(uintptr_t)sc->r[1], (int)(sc->r[2] & 0xFFu), (size_t)sc->r[8]);
+        if (sc->r[1] && sc->r[8]) {
+            if (hp_w13_memset_ex((void *)(uintptr_t)sc->r[1], (int)(sc->r[2] & 0xFFu), (size_t)sc->r[8]))
+                hp_w13_neon_note(sc->r[8]);
+        }
         sc->r[0] = sc->r[1];
         break;
     case W64_HLE_FAST_MEMCPY: {
@@ -201,7 +216,7 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
                 else if (len == 4) { uint32_t a; memcpy(&a, s, 4); memcpy(d, &a, 4); }
                 else memcpy(d, s, (size_t)len);
             } else {
-                memcpy(d, s, (size_t)len);
+                if (hp_w13_memcpy_ex(d, s, (size_t)len)) hp_w13_neon_note(len);
             }
         }
         sc->r[0] = dst;
@@ -218,7 +233,7 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
                 else if (len == 4) { uint32_t a; memcpy(&a, s, 4); memcpy(d, &a, 4); }
                 else memcpy(d, s, (size_t)len);
             } else {
-                memmove(d, s, (size_t)len);
+                if (hp_w13_memmove_ex(d, s, (size_t)len)) hp_w13_neon_note(len);
             }
         }
         sc->r[0] = dst;
@@ -439,15 +454,15 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         sc->r[0] = 0;
         break;
     }
-    case W64_HLE_FAST_YIELD:
-        sched_yield();
+    case W64_HLE_FAST_YIELD:   /* SwitchToThread: wave12 item 6 */
+        w64_yield_backoff();
         sc->r[0] = 1;
         break;
-    case W64_HLE_FAST_GET_TICK:
-        sc->r[0] = (uint32_t)(w64_now_ns() / 1000000ull);
+    case W64_HLE_FAST_GET_TICK:   /* GetTickCount/timeGetTime: wave12 item 2 */
+        sc->r[0] = (uint32_t)w64_tick_ms();
         break;
     case W64_HLE_FAST_GET_TICK64:
-        sc->r[0] = w64_now_ns() / 1000000ull;
+        sc->r[0] = w64_tick_ms();
         break;
     case W64_HLE_FAST_QPF:
         if (sc->r[1]) wr64(sc->r[1], 10000000ull);

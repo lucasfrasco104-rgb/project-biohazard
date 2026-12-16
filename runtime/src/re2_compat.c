@@ -7,6 +7,11 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_spike_prof.h"
+#include "hp_wave3.h"
+#include "hp_wave8.h" /* wave8 item 7: MF buffer release decision */
+#include <malloc.h> /* malloc_trim (bionic + glibc) */
+#include <time.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <math.h>
@@ -528,6 +533,7 @@ typedef struct {
 typedef struct {
     int32_t refs;
     uint32_t len;
+    uint32_t cap;             /* wave3: allocated data capacity (pool) */
     uint8_t data[];
 } mf_frame_buf_t;
 
@@ -566,6 +572,7 @@ typedef struct {
     uint64_t guest_istream;
     mf_vid_t *vid;
     mf_frame_buf_t *fbuf;
+    int black_ref; /* wave8: counted in g_mf_black_users (may Lock the shared black frame) */
     uint64_t sample_time_100ns;
     uint64_t sample_dur_100ns;
 } mf_obj_t;
@@ -573,10 +580,103 @@ typedef struct {
 static const mf_guid_t IID_IMF2DBuffer_   = { 0x7dc9d5f9, 0x9ed9, 0x44ec, { 0x9b,0xbf,0x06,0x00,0xbb,0x58,0x9f,0xbb } };
 static const mf_guid_t IID_IMFDXGIBuffer_ = { 0xe7174cfa, 0x1c9e, 0x48b1, { 0x88,0x66,0x62,0x62,0x26,0xbf,0xc2,0x58 } };
 
+/* ---- wave3 items 6/7: MF activity signal + frame-buffer pool ----
+ * Activity: timestamp of the last reader open / decoded frame.
+ * hp_mf_video_active() is the real cutscene signal item 6 uses;
+ * it expires 3 s after the last frame, so a destroyed reader can
+ * never leave containment stuck on.
+ * Pool: repack used to malloc(sizeof+nv12_len) per decoded frame
+ * (up to ~3 MiB at 1080p, 30x/s) and free it on release. Released
+ * buffers are now retained under the hp_wave3.h caps and reused
+ * when capacity fits; pool empty/oversized = malloc/free, the old
+ * path. Kill-switch HP_MF_FBUF_POOL=0. Item 7 sheds the pool whole
+ * under memory pressure (hp_mf_pool_shed). Thread-safe: one mutex,
+ * held only for list surgery, never during decode/copy. */
+static volatile uint64_t g_mf_last_active_ms;
+static uint64_t mf_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+static void mf_note_active(void)
+{
+    __atomic_store_n(&g_mf_last_active_ms, mf_now_ms(), __ATOMIC_RELAXED);
+}
+int hp_mf_video_active(void)
+{
+    uint64_t last = __atomic_load_n(&g_mf_last_active_ms, __ATOMIC_RELAXED);
+    return last != 0 && mf_now_ms() - last < 3000ull;
+}
+
+static pthread_mutex_t g_mf_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static mf_frame_buf_t *g_mf_pool[HP_MF_POOL_MAX_BUFS];
+static uint32_t g_mf_pool_n, g_mf_pool_bytes;
+static unsigned long g_mf_pool_hits, g_mf_pool_miss, g_mf_pool_recycled, g_mf_pool_dropped;
+static int mf_pool_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("HP_MF_FBUF_POOL"); en = !(e && atoi(e) == 0); }
+    return en;
+}
+static mf_frame_buf_t *mf_fbuf_alloc(uint32_t len)
+{
+    if (mf_pool_enabled()) {
+        pthread_mutex_lock(&g_mf_pool_mu);
+        for (uint32_t i = 0; i < g_mf_pool_n; i++) {
+            if (g_mf_pool[i]->cap >= len) {
+                mf_frame_buf_t *fb = g_mf_pool[i];
+                g_mf_pool[i] = g_mf_pool[--g_mf_pool_n];
+                g_mf_pool_bytes -= fb->cap;
+                g_mf_pool_hits++;
+                pthread_mutex_unlock(&g_mf_pool_mu);
+                fb->refs = 1;
+                fb->len = len;
+                return fb;
+            }
+        }
+        g_mf_pool_miss++;
+        pthread_mutex_unlock(&g_mf_pool_mu);
+    }
+    mf_frame_buf_t *fb = (mf_frame_buf_t *)malloc(sizeof(*fb) + len);
+    if (fb) { fb->refs = 1; fb->len = len; fb->cap = len; }
+    return fb;
+}
 static void mf_fbuf_release(mf_frame_buf_t *fb)
 {
-    if (fb && __atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) <= 0)
-        free(fb);
+    if (!fb || __atomic_sub_fetch(&fb->refs, 1, __ATOMIC_ACQ_REL) > 0)
+        return;
+    if (mf_pool_enabled()) {
+        pthread_mutex_lock(&g_mf_pool_mu);
+        if (hp_mf_pool_decide(g_mf_pool_n, g_mf_pool_bytes, fb->cap) == HP_POOL_RETAIN) {
+            g_mf_pool[g_mf_pool_n++] = fb;
+            g_mf_pool_bytes += fb->cap;
+            g_mf_pool_recycled++;
+            fb = NULL;
+        } else {
+            g_mf_pool_dropped++;
+        }
+        pthread_mutex_unlock(&g_mf_pool_mu);
+    }
+    free(fb);   /* NULL when retained */
+}
+/* Wave3 item 7 step 2: free every retained frame buffer. */
+unsigned long hp_mf_pool_shed(void)
+{
+    unsigned long freed = 0;
+    pthread_mutex_lock(&g_mf_pool_mu);
+    for (uint32_t i = 0; i < g_mf_pool_n; i++) {
+        freed += g_mf_pool[i]->cap;
+        free(g_mf_pool[i]);
+        g_mf_pool[i] = NULL;
+    }
+    g_mf_pool_n = 0;
+    g_mf_pool_bytes = 0;
+    pthread_mutex_unlock(&g_mf_pool_mu);
+    if (freed)
+        w64_log("[wave3] mf fbuf pool shed: %lu bytes (hits %lu miss %lu recycled %lu dropped %lu)",
+                freed, g_mf_pool_hits, g_mf_pool_miss, g_mf_pool_recycled, g_mf_pool_dropped);
+    return freed;
 }
 
 static void mf_vid_destroy(mf_vid_t *v)
@@ -733,6 +833,7 @@ static mf_vid_t *mf_vid_open_fd(int fd, uint64_t total_bytes, void *reader_ptr)
     pthread_mutex_init(&v->mu, NULL);
     AMediaFormat *ofmt = AMediaCodec_getOutputFormat(codec);
     if (ofmt) { mf_vid_update_format(v, ofmt); AMediaFormat_delete(ofmt); }
+    mf_note_active();
     w64_log("[mf-codec] reader %p opened %s %ux%u @ %u/%u fps dur=%.2fs (%.2f MiB)",
             reader_ptr, vmime, v->w, v->h, v->fps_num, v->fps_den,
             (double)dur_us / 1e6, (double)total_bytes / (1024.0 * 1024.0));
@@ -744,10 +845,8 @@ static mf_frame_buf_t *mf_vid_repack_nv12(const mf_vid_t *v, const uint8_t *src,
 {
     uint32_t w = v->w, h = v->h;
     uint32_t nv12_len = w * h * 3u / 2u;
-    mf_frame_buf_t *fb = (mf_frame_buf_t *)malloc(sizeof(*fb) + nv12_len);
+    mf_frame_buf_t *fb = mf_fbuf_alloc(nv12_len);
     if (!fb) return NULL;
-    fb->refs = 1;
-    fb->len = nv12_len;
     uint8_t *dst_y = fb->data;
     uint8_t *dst_uv = fb->data + (size_t)w * h;
 
@@ -860,6 +959,7 @@ static int mf_vid_decode_next(mf_vid_t *v, mf_frame_buf_t **out_fb, uint64_t *ou
             AMediaCodec_releaseOutputBuffer(v->codec, (size_t)out_idx, false);
             if (is_eos) v->output_eos = 1;
             v->frames_decoded++;
+            mf_note_active();
             if (out_fb) *out_fb = fb;
             if (out_ts_100ns) *out_ts_100ns = info.presentationTimeUs > 0 ? (uint64_t)info.presentationTimeUs * 10ull : 0ull;
             pthread_mutex_unlock(&v->mu);
@@ -891,6 +991,83 @@ static pthread_once_t g_mf_once = PTHREAD_ONCE_INIT;
 #define MF_PCM_BYTES (1600u * 4u)
 static uint8_t *g_mf_nv12_frame;
 static uint8_t g_mf_pcm_silence[MF_PCM_BYTES];
+
+/* Wave8 item 7: release the shared black NV12 frame (345600 B) once the
+ * non-interactive MF state ends instead of retaining it all session.
+ * Safety: a live sample/buffer that could Lock() the frame is counted
+ * in g_mf_black_users from creation (or first Lock) until its Release,
+ * and a live source reader is counted in g_mf_active_readers; the frame
+ * is freed only when both reach zero (hp_w8_mf_release_ok), in one
+ * bounded step (free + one malloc_trim). The next Lock() re-creates it
+ * on demand, so no guest pointer can dangle. With HP_W8_MF_RELEASE=0
+ * the old behaviour is kept exactly (allocated at vtable init, never
+ * freed). The flag is read once, at first MF use. */
+static pthread_mutex_t g_mf_black_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_mf_active_readers;
+static int g_mf_black_users;
+static int g_mf_release_enabled = -1;
+
+static int mf_release_enabled(void)
+{
+    int v = __atomic_load_n(&g_mf_release_enabled, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = hp_w8_flag_on(getenv("HP_W8_MF_RELEASE"), 1);
+        __atomic_store_n(&g_mf_release_enabled, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Allocate (once) and return the black frame; NULL only on OOM (Lock
+ * surfaces that as E_OUTOFMEMORY, never as an S_OK NULL frame). */
+static uint8_t *mf_ensure_black_frame(void)
+{
+    pthread_mutex_lock(&g_mf_black_mu);
+    if (!g_mf_nv12_frame) {
+        g_mf_nv12_frame = (uint8_t *)malloc(MF_NV12_BYTES);
+        if (g_mf_nv12_frame) {
+            memset(g_mf_nv12_frame, 0x10, MF_NV12_W * MF_NV12_H); /* Y: black */
+            memset(g_mf_nv12_frame + MF_NV12_W * MF_NV12_H, 0x80,
+                   MF_NV12_W * MF_NV12_H / 2u); /* UV: neutral */
+        }
+    }
+    uint8_t *ptr = g_mf_nv12_frame;
+    pthread_mutex_unlock(&g_mf_black_mu);
+    return ptr;
+}
+
+static void mf_black_user_add(mf_obj_t *o)
+{
+    if (o && !__atomic_exchange_n(&o->black_ref, 1, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&g_mf_black_users, 1, __ATOMIC_RELAXED);
+}
+
+/* One bounded release step, called on MF ativo->inativo transitions
+ * (reader destroyed, last black-frame user released). Telemetry is
+ * rate-limited to one line per 10 s. */
+static void mf_maybe_release_black(const char *why)
+{
+    pthread_mutex_lock(&g_mf_black_mu);
+    int ok = hp_w8_mf_release_ok(mf_release_enabled(), g_mf_nv12_frame != NULL,
+                                 __atomic_load_n(&g_mf_active_readers, __ATOMIC_RELAXED),
+                                 __atomic_load_n(&g_mf_black_users, __ATOMIC_RELAXED));
+    if (ok) {
+        free(g_mf_nv12_frame);
+        g_mf_nv12_frame = NULL;
+    }
+    pthread_mutex_unlock(&g_mf_black_mu);
+    if (!ok) return;
+    int trimmed = malloc_trim(0);
+    static uint64_t last_log_ms;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    uint64_t prev = __atomic_load_n(&last_log_ms, __ATOMIC_RELAXED);
+    if (now_ms - prev >= 10000 &&
+        __atomic_compare_exchange_n(&last_log_ms, &prev, now_ms, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        w64_log("[mf] wave8 released black NV12 frame %u B (%s, malloc_trim=%d); "
+                "recreated on next Lock", MF_NV12_BYTES, why, trimmed);
+}
 
 static mf_attr_kv_t *mf_find_kv(mf_obj_t *o, const mf_guid_t *k, int create)
 {
@@ -989,6 +1166,8 @@ static void mf_Release_(CPU *c)
     if (!o) RET(0);
     int32_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     if (r <= 0) {
+        int was_reader = (o->kind == 2);
+        int was_black_user = o->black_ref;
         if (o->kind == 2) {
             w64_log("[mf] IMFSourceReader::Release %p destroyed (delivered %u samples, decoded=%u)",
                     (void *)o, o->total_delivered, o->vid ? o->vid->frames_decoded : 0u);
@@ -1005,6 +1184,14 @@ static void mf_Release_(CPU *c)
             o->fbuf = NULL;
         }
         free(o);
+        /* Wave8 item 7: MF ativo->inativo transition. */
+        if (was_black_user)
+            __atomic_sub_fetch(&g_mf_black_users, 1, __ATOMIC_RELAXED);
+        if (was_reader)
+            __atomic_sub_fetch(&g_mf_active_readers, 1, __ATOMIC_RELAXED);
+        if (was_black_user || was_reader)
+            mf_maybe_release_black(was_reader ? "reader released"
+                                              : "last black-frame user released");
         RET(0);
     }
     RET((uint32_t)r);
@@ -1111,14 +1298,37 @@ static void mf_buf_Lock_(CPU *c)
 {
     /* Lock(this, BYTE **ppbBuffer, DWORD *pcbMaxLength, DWORD *pcbCurrentLength) */
     mf_obj_t *o = (mf_obj_t *)AP(0);
+    if (!o) {
+        /* No object to count in g_mf_black_users: never hand out the
+         * shared black frame uncounted (the wave8 release could free
+         * it under the guest). E_POINTER, as elsewhere in this shim
+         * for a NULL pointer argument; outs zeroed. */
+        if (A(1)) wr64(A(1), 0);
+        if (A(2)) wr32(A(2), 0);
+        if (A(3)) wr32(A(3), 0);
+        RET(0x80004003u); /* E_POINTER */
+    }
     uint8_t *ptr;
     uint32_t len;
-    if (o && o->fbuf) {
+    if (o->fbuf) {
         ptr = o->fbuf->data;
         len = o->fbuf->len;
     } else {
-        int is_aud = o && o->is_audio;
-        ptr = is_aud ? g_mf_pcm_silence : g_mf_nv12_frame;
+        int is_aud = o->is_audio;
+        if (!is_aud) {
+            /* Count this object before handing out the pointer so the
+             * wave8 release can never free it under the guest. */
+            mf_black_user_add(o);
+            ptr = mf_ensure_black_frame();
+            if (!ptr) { /* OOM: do not claim S_OK with a NULL frame */
+                if (A(1)) wr64(A(1), 0);
+                if (A(2)) wr32(A(2), 0);
+                if (A(3)) wr32(A(3), 0);
+                RET(0x8007000Eu); /* E_OUTOFMEMORY */
+            }
+        } else {
+            ptr = g_mf_pcm_silence;
+        }
         len = is_aud ? MF_PCM_BYTES : MF_NV12_BYTES;
     }
     if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)ptr);
@@ -1154,6 +1364,8 @@ static void mf_sample_ConvertToContiguousBuffer_(CPU *c)
     if (s && s->fbuf) {
         __atomic_add_fetch(&s->fbuf->refs, 1, __ATOMIC_RELAXED);
         b->fbuf = s->fbuf;
+    } else if (!b->is_audio) {
+        mf_black_user_add(b); /* wave8: may Lock the black frame */
     }
     wr64(A(1), (uint64_t)(uintptr_t)b);
     RET(0);
@@ -1167,6 +1379,8 @@ static void mf_sample_GetBufferByIndex_(CPU *c)
     if (s && s->fbuf) {
         __atomic_add_fetch(&s->fbuf->refs, 1, __ATOMIC_RELAXED);
         b->fbuf = s->fbuf;
+    } else if (!b->is_audio) {
+        mf_black_user_add(b); /* wave8: may Lock the black frame */
     }
     wr64(A(2), (uint64_t)(uintptr_t)b);
     RET(0);
@@ -1216,7 +1430,7 @@ static void mf_sr_Flush_(CPU *c)
 #endif
     RET(0);
 }
-static void mf_sr_ReadSample_(CPU *c)
+static void mf_sr_ReadSample_inner_(CPU *c)
 {
     /* ReadSample(this, dwStreamIndex, dwControlFlags, pdwActualStreamIndex, pdwStreamFlags, pllTimestamp, ppSample) */
     mf_obj_t *sr = (mf_obj_t *)AP(0);
@@ -1303,6 +1517,7 @@ static void mf_sr_ReadSample_(CPU *c)
         if (sr) { sr->frame_idx++; sr->total_delivered++; }
         mf_obj_t *samp = mf_new_obj(4, g_mf_vt_sample);
         samp->is_audio = 0;
+        mf_black_user_add(samp); /* wave8: may Lock the black frame */
         if (pActual) wr32(pActual, 0u);
         if (pFlags) wr32(pFlags, 0u);
         if (pTs) wr64(pTs, (uint64_t)vframe * 333333ull);
@@ -1318,6 +1533,15 @@ static void mf_sr_ReadSample_(CPU *c)
     if (pTs) wr64(pTs, (uint64_t)idx * 333333ull);
     if (pSample) wr64(pSample, 0);
     RET(0);
+}
+/* Spike profiler wrapper: ReadSample has many RET exits, so time it
+ * from outside. RET already advanced rsp in the inner call. */
+static void mf_sr_ReadSample_(CPU *c)
+{
+    if (!hp_spike_prof_on()) { mf_sr_ReadSample_inner_(c); return; }
+    uint64_t t0 = w64_now_ns();
+    mf_sr_ReadSample_inner_(c);
+    hp_spike_add(HP_SPIKE_MF, (w64_now_ns() - t0) / 1000ull, 0);
 }
 static void mf_sr_GetPresAttr_(CPU *c)
 {
@@ -1336,13 +1560,12 @@ static void mf_dxgi_OpenHandle_(CPU *c) { if (A(1)) wr64(A(1), 1); RET(0); }
 
 static void mf_init_vtables(void)
 {
-    if (!g_mf_nv12_frame) {
-        g_mf_nv12_frame = (uint8_t *)malloc(MF_NV12_BYTES);
-        if (g_mf_nv12_frame) {
-            memset(g_mf_nv12_frame, 0x10, MF_NV12_W * MF_NV12_H); /* NV12 Y plane: black */
-            memset(g_mf_nv12_frame + MF_NV12_W * MF_NV12_H, 0x80, MF_NV12_W * MF_NV12_H / 2u); /* NV12 UV plane: neutral */
-        }
-    }
+    /* Wave8 item 7: with release enabled the black frame is allocated
+     * lazily on first Lock (real-codec cutscenes may never need it)
+     * and freed when MF goes inactive; HP_W8_MF_RELEASE=0 keeps the
+     * old allocate-here-and-retain behaviour. */
+    if (!mf_release_enabled())
+        (void)mf_ensure_black_frame();
     for (int i = 0; i < 40; i++) g_mf_vt_attr[i] = w64_hostfn("IMFAttributes::stub", mf_ok_);
     g_mf_vt_attr[0] = w64_hostfn("IMFAttributes::QueryInterface", mf_QI_);
     g_mf_vt_attr[1] = w64_hostfn("IMFAttributes::AddRef", mf_AddRef_);
@@ -1495,6 +1718,7 @@ static void mf_CreateSourceReader_(CPU *c)
     uint64_t out_pp = A(2);
     if (!out_pp) RET(0x80004003u);
     mf_obj_t *sr = mf_new_obj(2, g_mf_vt_sr);
+    __atomic_add_fetch(&g_mf_active_readers, 1, __ATOMIC_RELAXED); /* wave8 */
 
 #ifdef __ANDROID__
     if (bs_arg) {

@@ -93,21 +93,28 @@ int w64_vformat(char *out, size_t cap, const char *fmt, w64_va *v)
             spec[sl++] = 's'; spec[sl] = 0;
             if (!a) { k = snprintf(buf, sizeof buf, spec, "(null)"); break; }
             if (wide || conv == 'S') {
-                char *u = w16_to_utf8((const uint16_t *)(uintptr_t)a, -1);
+                /* wave4: borrow scratch for the conversion; the formatted
+                 * result reuses the stack buf when it fits (the narrow
+                 * branch already did), malloc only for oversized output. */
+                hp_scratch_t tok;
+                char *u = hp_scratch_w16((const uint16_t *)(uintptr_t)a, -1, &tok);
+                if (!u) u = (char *)"";
                 int need = snprintf(NULL, 0, spec, u);
+                if (need < (int)sizeof buf) {
+                    k = snprintf(buf, sizeof buf, spec, u);
+                    hp_scratch_release(&tok);
+                    break;
+                }
                 char *t = malloc((size_t)need + 1);
-                snprintf(t, (size_t)need + 1, spec, u);
-                put(out, cap, &n, t, (size_t)need);
-                free(t); free(u);
+                if (t) { snprintf(t, (size_t)need + 1, spec, u); put(out, cap, &n, t, (size_t)need); free(t); }
+                hp_scratch_release(&tok);
                 continue;
             } else {
                 const char *s = (const char *)(uintptr_t)a;
                 int need = snprintf(NULL, 0, spec, s);
                 if (need < (int)sizeof buf) { k = snprintf(buf, sizeof buf, spec, s); break; }
                 char *t = malloc((size_t)need + 1);
-                snprintf(t, (size_t)need + 1, spec, s);
-                put(out, cap, &n, t, (size_t)need);
-                free(t);
+                if (t) { snprintf(t, (size_t)need + 1, spec, s); put(out, cap, &n, t, (size_t)need); free(t); }
                 continue;
             }
         }

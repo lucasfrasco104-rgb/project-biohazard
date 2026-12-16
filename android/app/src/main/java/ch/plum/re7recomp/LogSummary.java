@@ -16,6 +16,7 @@ import java.util.Locale;
  *   [+MM:SS.mmm] prefix            runtime/src/core.c w64_log
  *   [stutter] 150f ... p99=%.1f max=%.1f ms   gfx/hp_d3d11.cpp
  *   [spike] f%lu dt=%.1fms                    gfx/hp_d3d11.cpp
+ *   [spike-prof] 150f ... share% cpu=.. pres=.. io=.. dom45 ..  gfx/hp_d3d11.cpp
  *   [dxgi] %lu presents / [dxgi] %.1f fps      gfx/hp_d3d11.cpp
  *   [thermal] status=%d(%s) ... effective_cap=%d  android_main.c (A2)
  *   [memory] trim_level=%d ... low_memory=%s      android_main.c (A2)
@@ -33,7 +34,11 @@ final class LogSummary {
     int stutterWindows = 0;       // [stutter] 150f windows
     double worstP50Ms = -1, worstP99Ms = -1, worstMaxMs = -1;
     double lastP99Ms = -1;
-    int spikes = 0;               // [spike] lines (dt >= 250 ms)
+    int spikes = 0;               // [spike] lines (dt >= HP_SPIKE_MS, default 100 ms)
+    int spikeProfWindows = 0;     // [spike-prof] 150f windows
+    double lastCpuShare = -1, lastPresShare = -1, lastIoShare = -1;
+    double lastRemoteShare = -1, lastMfShare = -1, lastPipeShare = -1;
+    String lastDom45 = "";        // dominant bucket among dt>=45ms frames, last window
     double worstSpikeMs = -1;
     int thermalEvents = 0;
     int thermalMaxStatus = -1;    // 0 NONE .. 6 SHUTDOWN
@@ -72,6 +77,21 @@ final class LogSummary {
             double p99 = numAfter(line, "p99=");
             if (p99 >= 0) { lastP99Ms = p99; worstP99Ms = Math.max(worstP99Ms, p99); }
             worstMaxMs = Math.max(worstMaxMs, numAfter(line, "max="));
+        } else if (line.contains("[spike-prof]")) {
+            spikeProfWindows++;
+            lastCpuShare = numAfter(line, "cpu=");
+            lastPresShare = numAfter(line, "pres=");
+            lastIoShare = numAfter(line, "io=");
+            lastRemoteShare = numAfter(line, "remote=");
+            lastMfShare = numAfter(line, "mf=");
+            lastPipeShare = numAfter(line, "pipe=");
+            String[] domKeys = { "cpu:", "pres:", "gate:", "io:", "remote:", "mf:", "pipe:", "susp:" };
+            long best = 0;
+            for (String k : domKeys) {
+                long v = (long) numAfter(line, k);
+                if (v > best) { best = v; lastDom45 = k.substring(0, k.length() - 1); }
+            }
+            if (best == 0) lastDom45 = "";
         } else if (line.contains("[spike]")) {
             spikes++;
             worstSpikeMs = Math.max(worstSpikeMs, numAfter(line, "dt="));
@@ -125,6 +145,12 @@ final class LogSummary {
                     stutterWindows, worstP99Ms, worstMaxMs));
         if (spikes > 0)
             sb.append(String.format(Locale.US, " spikes=%d worstSpike=%.0fms", spikes, worstSpikeMs));
+        if (spikeProfWindows > 0 && lastCpuShare >= 0)
+            sb.append(String.format(Locale.US,
+                    " share%% cpu=%.0f pres=%.0f io=%.0f remote=%.0f mf=%.0f pipe=%.0f",
+                    lastCpuShare, lastPresShare, lastIoShare,
+                    lastRemoteShare, lastMfShare, lastPipeShare));
+        if (!lastDom45.isEmpty()) sb.append(" dom45=").append(lastDom45);
         if (thermalMaxStatus >= 0)
             sb.append(" thermalMax=").append(thermalMaxStatus)
               .append('(').append(thermalMaxName).append(')');

@@ -4,8 +4,11 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave3.h"
+#include "hp_wave6.h"
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -57,6 +60,26 @@ static __thread int t_xa_in_cb = 0;
 static pthread_cond_t g_xacv;
 static int g_xacv_ready;
 static xavoice_t g_voices[XA_MAX_VOICES];
+/* Wave3 item 3: explicit voice recycling. Voices were already a
+ * static array (no malloc in the audio path; buffer descriptors are
+ * a fixed ring per voice), but alloc_voice linear-scanned all 128
+ * slots under g_xamu on every Create*Voice. A free-list stack makes
+ * create/destroy O(1) and bounds retained state to the same static
+ * array (zero extra memory). All accesses hold g_xamu.
+ * Kill-switch HP_AUDIO_POOL=0 restores the linear scan exactly. */
+static int g_voice_free[XA_MAX_VOICES];
+static int g_voice_nfree;
+static int g_voice_next_fresh;
+static unsigned long g_voice_allocs, g_voice_reuses, g_voice_exhausted;
+static int xa_pool_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("HP_AUDIO_POOL"); en = !(e && atoi(e) == 0); }
+    return en;
+}
+/* Wave3 item 6: containment state owned by android_main.c (weak:
+ * absent on host builds, where the mixer keeps its old cadence). */
+extern int hp_contain_active(void) __attribute__((weak));
 static xa2_t g_xa2;
 static int g_mixer_started;
 #define XA_MAX_ENG_CBS 8
@@ -165,14 +188,40 @@ static void *xa_mixer_thread(void *arg)
     int q_mult = 4;
     { const char *e = getenv("HP_AUDIO_Q_MULT");
       if (e && *e) { q_mult = atoi(e); if (q_mult < 2) q_mult = 2; if (q_mult > 6) q_mult = 6; } }
+    /* Lock-contention reduction (HP_LOCK_XA_SLICE=0 restores the old
+     * single hold; other values = slice frames, clamped 16..256,
+     * default 64): the mixer used to hold g_xamu for the whole
+     * 256-frame mix across up to 128 voices, so guest
+     * SubmitSourceBuffer/Start/Stop/GetState blocked behind the full
+     * mix. Mixing now drops and reacquires g_xamu every slice
+     * (sched_yield between slices so a waiting guest thread on the
+     * same core runs); voice state is consistent at slice boundaries
+     * (cur_pos/qn advance frame by frame) and is re-validated per
+     * slice, so a voice destroyed/flushed/submitted between slices is
+     * handled exactly as between quanta. mix_hold_max_us in the 10 s
+     * log line measures the worst single hold for A/B. */
+    int slice_frames = 64;
+    { const char *e = getenv("HP_LOCK_XA_SLICE");
+      if (e && *e) { slice_frames = atoi(e);
+                     if (slice_frames != 0 && slice_frames < 16) slice_frames = 16;
+                     if (slice_frames > 256) slice_frames = 256; } }
+    if (slice_frames == 0) slice_frames = N;
     int target_q = dev_frames * q_mult;
     if (target_q < 1280 * q_mult) target_q = 1280 * q_mult;
     const int LOW_Q = dev_frames * 2;
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d)",
-            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult);
+    /* Wave6 item 5 (hp_wave6.h): during a frame spike, lower the effective
+     * top-up target to max(LOW_Q, target_q/2) so burst mixing + guest
+     * processing-pass callbacks (which wake Wwise to decode/submit ahead)
+     * are deferred while the sink still holds >= LOW_Q of finished audio.
+     * HP_AUDIO_LOOKAHEAD_BP=0 restores target_q exactly. */
+    hp_w6_bp_t bp;
+    hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d)",
+            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, bp.enabled);
     float mix[256 * 2];
     float peak = 0.0f;
     unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0, stat_qlow = 0;
+    unsigned long stat_mix_hold_max_us = 0, stat_mix_slices = 0;
     int stat_q_min = 999999, stat_q_max = 0;
     struct timespec last_log;
     clock_gettime(CLOCK_MONOTONIC, &last_log);
@@ -187,7 +236,11 @@ static void *xa_mixer_thread(void *arg)
         if (queued < stat_q_min) stat_q_min = queued;
         if (queued > stat_q_max) stat_q_max = queued;
         if (was_active && queued < dev_frames) stat_qlow++;
-        if (sink_ok && queued >= target_q) {
+        int eff_target = target_q;
+        if (sink_ok)
+            hp_w6_bp_decide(&bp, hp_w6_now_ms(), hp_w6_presents(),
+                            queued, target_q, LOW_Q, &eff_target);
+        if (sink_ok && queued >= eff_target) {
             usleep(2000);
             goto maybe_log;
         }
@@ -270,7 +323,16 @@ static void *xa_mixer_thread(void *arg)
             /* Never inject artificial silence blocks into SDL3 when no voice has queued data. */
             if (was_active && active_voices > 0 && sink_ok && queued == 0)
                 stat_underruns++;
-            xa_cv_wait_ms_locked(active_voices > 0 ? 5 : 10);
+            /* Wave3 item 6: with zero active voices during cutscene
+             * containment, wake 20x/s instead of 100x/s. Safe because
+             * Start/SubmitSourceBuffer/StartEngine signal g_xacv, so
+             * real work still wakes the mixer immediately; the
+             * timeout only bounds a missed signal. Active voices
+             * keep the exact old 5 ms cadence. */
+            int idle_ms = 10;
+            if (active_voices == 0 && hp_contain_active && hp_contain_active())
+                idle_ms = 50;
+            xa_cv_wait_ms_locked(active_voices > 0 ? 5 : idle_ms);
             pthread_mutex_unlock(&g_xamu);
             goto maybe_log;
         }
@@ -292,6 +354,11 @@ static void *xa_mixer_thread(void *arg)
         was_active = 1;
         memset(mix, 0, (size_t)nframes * 2 * sizeof(float));
 
+        for (int s0 = 0; s0 < nframes; ) {
+        int s1 = s0 + slice_frames;
+        if (s1 > nframes) s1 = nframes;
+        struct timespec hold_t0;
+        clock_gettime(CLOCK_MONOTONIC, &hold_t0);
         for (int vi = 0; vi < XA_MAX_VOICES; vi++) {
             xavoice_t *v = &g_voices[vi];
             if (!v->used || v->kind != 1 || !v->playing || v->qn == 0) continue;
@@ -301,8 +368,8 @@ static void *xa_mixer_thread(void *arg)
             if (step < 0.01) step = 0.01;
             if (step > 16.0) step = 16.0;
             float gl = v->volume * v->gain_l, gr = v->volume * v->gain_r;
-            int i = 0, guard = 0;
-            while (i < nframes && v->qn > 0 && guard++ < nframes + XA_MAX_BUFS * 2) {
+            int i = s0, guard = 0;
+            while (i < s1 && v->qn > 0 && guard++ < (s1 - s0) + XA_MAX_BUFS * 2) {
                 xabuf_t *b = &v->q[v->qh];
                 uint32_t total = b->bytes / (uint32_t)bps;
                 uint32_t end = (b->play_len && b->play_begin + b->play_len <= total)
@@ -360,6 +427,21 @@ static void *xa_mixer_thread(void *arg)
                 v->cur_pos = v->qn > 0 ? (double)v->q[v->qh].play_begin : 0.0;
                 v->loops_left = v->qn > 0 ? v->q[v->qh].loop_count : 0;
             }
+        }
+        {
+            struct timespec hold_t1;
+            clock_gettime(CLOCK_MONOTONIC, &hold_t1);
+            unsigned long hold_us = (unsigned long)((hold_t1.tv_sec - hold_t0.tv_sec) * 1000000L
+                                  + (hold_t1.tv_nsec - hold_t0.tv_nsec) / 1000L);
+            if (hold_us > stat_mix_hold_max_us) stat_mix_hold_max_us = hold_us;
+            stat_mix_slices++;
+        }
+        s0 = s1;
+        if (s0 < nframes) {
+            pthread_mutex_unlock(&g_xamu);
+            sched_yield();
+            pthread_mutex_lock(&g_xamu);
+        }
         }
         pthread_mutex_unlock(&g_xamu);
 
@@ -422,12 +504,21 @@ static void *xa_mixer_thread(void *arg)
         clock_gettime(CLOCK_MONOTONIC, &now);
         double dt = (double)(now.tv_sec - last_log.tv_sec) + (double)(now.tv_nsec - last_log.tv_nsec) * 1e-9;
         if (dt >= 10.0) {
-            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu",
+            pthread_mutex_lock(&g_xamu);
+            unsigned long v_allocs = g_voice_allocs, v_reuses = g_voice_reuses,
+                          v_exh = g_voice_exhausted;
+            int v_free = g_voice_nfree;
+            pthread_mutex_unlock(&g_xamu);
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu bp_ep %lu bp_supp %lu bp_cap %lu",
                     dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
-                    stat_cbs, stat_q_min, stat_q_max, target_q, stat_qlow, stat_waits, stat_underruns);
+                    stat_cbs, stat_q_min, stat_q_max, target_q, stat_qlow, stat_waits, stat_underruns,
+                    stat_mix_hold_max_us, stat_mix_slices,
+                    v_allocs, v_reuses, v_free, v_exh,
+                    bp.episodes, bp.suppressed, bp.cap_expiries);
             last_log = now;
             peak = 0.0f;
             stat_frames = stat_cbs = stat_waits = stat_underruns = stat_qlow = 0;
+            stat_mix_hold_max_us = stat_mix_slices = 0;
             stat_q_min = 999999; stat_q_max = 0;
         }
     }
@@ -509,7 +600,14 @@ static void xv_DestroyVoice_(CPU *c)
     int locked = !t_xa_in_cb;
     if (locked) pthread_mutex_lock(&g_cbmu);
     pthread_mutex_lock(&g_xamu);
-    if (v) { v->playing = 0; v->callback = 0; v->qn = 0; v->used = 0; }
+    if (v && v->used) {
+        v->playing = 0; v->callback = 0; v->qn = 0; v->used = 0;
+        /* Recycle exactly once: the used check above makes a double
+         * DestroyVoice a no-op instead of a duplicate free-list entry
+         * (which would hand the same voice to two creators). */
+        if (xa_pool_enabled() && g_voice_nfree < XA_MAX_VOICES)
+            g_voice_free[g_voice_nfree++] = (int)(v - g_voices);
+    }
     pthread_mutex_unlock(&g_xamu);
     if (locked) pthread_mutex_unlock(&g_cbmu);
     RETV();
@@ -652,20 +750,37 @@ static void xa2_Initialize_(CPU *c)
 static xavoice_t *alloc_voice(int kind, uint64_t *vt)
 {
     pthread_mutex_lock(&g_xamu);
-    for (int i = 0; i < XA_MAX_VOICES; i++) {
-        if (!g_voices[i].used) {
-            xavoice_t *v = &g_voices[i];
-            memset(v, 0, sizeof *v);
-            v->vptr = (uint64_t)(uintptr_t)vt;
-            v->used = 1; v->kind = kind;
-            v->channels = 2; v->sample_rate = XA_RATE; v->bits_per_sample = 16;
-            v->volume = 1.0f; v->freq_ratio = 1.0f; v->gain_l = 1.0f; v->gain_r = 1.0f;
-            pthread_mutex_unlock(&g_xamu);
-            return v;
-        }
+    int idx = -1;
+    if (xa_pool_enabled()) {
+        if (g_voice_nfree > 0) { idx = g_voice_free[--g_voice_nfree]; g_voice_reuses++; }
+        else if (g_voice_next_fresh < XA_MAX_VOICES) idx = g_voice_next_fresh++;
+        /* Fallback safety: if bookkeeping ever disagrees with the
+         * used flags (e.g. pool toggled mid-session is impossible -
+         * env is read once - but belt and braces), fall back to the
+         * old scan rather than failing a create that would have
+         * succeeded before. */
+        if (idx >= 0 && g_voices[idx].used) idx = -1;
+        if (idx < 0)
+            for (int i = 0; i < XA_MAX_VOICES; i++)
+                if (!g_voices[i].used) { idx = i; break; }
+    } else {
+        for (int i = 0; i < XA_MAX_VOICES; i++)
+            if (!g_voices[i].used) { idx = i; break; }
     }
+    if (idx < 0) {
+        g_voice_exhausted++;
+        pthread_mutex_unlock(&g_xamu);
+        return NULL;   /* callers already return E_OUTOFMEMORY */
+    }
+    xavoice_t *v = &g_voices[idx];
+    memset(v, 0, sizeof *v);
+    v->vptr = (uint64_t)(uintptr_t)vt;
+    v->used = 1; v->kind = kind;
+    v->channels = 2; v->sample_rate = XA_RATE; v->bits_per_sample = 16;
+    v->volume = 1.0f; v->freq_ratio = 1.0f; v->gain_l = 1.0f; v->gain_r = 1.0f;
+    g_voice_allocs++;
     pthread_mutex_unlock(&g_xamu);
-    return NULL;
+    return v;
 }
 static void xa2_CreateSourceVoice_(CPU *c)
 {

@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave13.h"   /* wave13 item 6: NEON medium copy/fill */
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -73,9 +74,9 @@ static void set_purecall_handler_(CPU *c) { RET(0); }
 static void Xbad_alloc_(CPU *c) { w64_fatal(c, "std::_Xbad_alloc"); }
 static void Xlength_error_(CPU *c) { w64_fatal(c, "std::_Xlength_error(%s)", A(0) ? AS(0) : "?"); }
 
-static void memcpy_(CPU *c) { if (A(0) && A(1) && A(2)) memcpy(AP(0), AP(1), (size_t)A(2)); RET(A(0)); }
-static void memmove_(CPU *c) { if (A(0) && A(1) && A(2)) memmove(AP(0), AP(1), (size_t)A(2)); RET(A(0)); }
-static void memset_(CPU *c) { if (A(0) && A(2)) memset(AP(0), AI(1) & 0xFF, (size_t)A(2)); RET(A(0)); }
+static void memcpy_(CPU *c) { if (A(0) && A(1) && A(2)) hp_w13_memcpy(AP(0), AP(1), (size_t)A(2)); RET(A(0)); }
+static void memmove_(CPU *c) { if (A(0) && A(1) && A(2)) hp_w13_memmove(AP(0), AP(1), (size_t)A(2)); RET(A(0)); }
+static void memset_(CPU *c) { if (A(0) && A(2)) hp_w13_memset(AP(0), AI(1) & 0xFF, (size_t)A(2)); RET(A(0)); }
 static void memcmp_(CPU *c) { RET((uint32_t)(A(2) ? memcmp(AP(0), AP(1), (size_t)A(2)) : 0)); }
 
 static void wcschr_(CPU *c)
@@ -256,32 +257,35 @@ static void k32_lstrcmpiA_(CPU *c)
     RET((uint32_t)(a && b ? strcasecmp(a, b) : (a ? 1 : (b ? -1 : 0))));
 }
 
-static void ucrt_wtoi_(CPU *c) { char *u = w16_to_utf8(AW(0), -1); int r = atoi(u); free(u); RET((uint32_t)r); }
-static void ucrt_wtoi64_(CPU *c) { char *u = w16_to_utf8(AW(0), -1); long long r = atoll(u); free(u); RET((uint64_t)r); }
-static void ucrt_wtof_(CPU *c) { char *u = w16_to_utf8(AW(0), -1); double r = atof(u); free(u); RETD(r); }
+static void ucrt_wtoi_(CPU *c) { hp_scratch_t t; char *u = hp_scratch_w16(AW(0), -1, &t); int r = u ? atoi(u) : 0; hp_scratch_release(&t); RET((uint32_t)r); }
+static void ucrt_wtoi64_(CPU *c) { hp_scratch_t t; char *u = hp_scratch_w16(AW(0), -1, &t); long long r = u ? atoll(u) : 0; hp_scratch_release(&t); RET((uint64_t)r); }
+static void ucrt_wtof_(CPU *c) { hp_scratch_t t; char *u = hp_scratch_w16(AW(0), -1, &t); double r = u ? atof(u) : 0; hp_scratch_release(&t); RETD(r); }
 static void ucrt_wcstod_(CPU *c)
 {
     const uint16_t *ws = AW(0);
-    char *u = w16_to_utf8(ws, -1), *end = NULL;
-    double r = strtod(u, &end);
-    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (end - u)));
-    free(u); RETD(r);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(ws, -1, &tok), *end = NULL;
+    double r = u ? strtod(u, &end) : 0;
+    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (u ? end - u : 0)));
+    hp_scratch_release(&tok); RETD(r);
 }
 static void ucrt_wcstoul_(CPU *c)
 {
     const uint16_t *ws = AW(0);
-    char *u = w16_to_utf8(ws, -1), *end = NULL;
-    uint32_t r = (uint32_t)strtoul(u, &end, AI(2));
-    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (end - u)));
-    free(u); RET(r);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(ws, -1, &tok), *end = NULL;
+    uint32_t r = u ? (uint32_t)strtoul(u, &end, AI(2)) : 0;
+    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (u ? end - u : 0)));
+    hp_scratch_release(&tok); RET(r);
 }
 static void ucrt_wcstoui64_(CPU *c)
 {
     const uint16_t *ws = AW(0);
-    char *u = w16_to_utf8(ws, -1), *end = NULL;
-    uint64_t r = (uint64_t)strtoull(u, &end, AI(2));
-    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (end - u)));
-    free(u); RET(r);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(ws, -1, &tok), *end = NULL;
+    uint64_t r = u ? (uint64_t)strtoull(u, &end, AI(2)) : 0;
+    if (A(1)) wr64(A(1), (uint64_t)(uintptr_t)(ws + (u ? end - u : 0)));
+    hp_scratch_release(&tok); RET(r);
 }
 
 /* ---- UCRT utility (qsort with Win64 guest comparator!) ---- */
@@ -334,15 +338,17 @@ static void m_setusermatherr_(CPU *c) { RETV(); }
 /* ---- UCRT filesystem ---- */
 static void ucrt_wmkdir_(CPU *c)
 {
-    char *u = w16_to_utf8(AW(0), -1), p[1024];
-    w64_host_path(u, p, sizeof p); free(u);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(AW(0), -1, &tok), p[1024];
+    w64_host_path(u ? u : "", p, sizeof p); hp_scratch_release(&tok);
     int r = mkdir(p, 0777);
     RET((uint32_t)(r == 0 || errno == EEXIST ? 0 : -1));
 }
 static void ucrt_wstat64i32_(CPU *c)
 {
-    char *u = w16_to_utf8(AW(0), -1), p[1024];
-    w64_host_path(u, p, sizeof p); free(u);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(AW(0), -1, &tok), p[1024];
+    w64_host_path(u ? u : "", p, sizeof p); hp_scratch_release(&tok);
     struct stat st;
     if (stat(p, &st) != 0) RET((uint32_t)-1);
     uint8_t *b = AP(1);
@@ -385,8 +391,9 @@ static void ucrt_wstrtime_s_(CPU *c)
 }
 static void ucrt_wutime64_(CPU *c)
 {
-    char *u = w16_to_utf8(AW(0), -1), p[1024];
-    w64_host_path(u, p, sizeof p); free(u);
+    hp_scratch_t tok;
+    char *u = hp_scratch_w16(AW(0), -1, &tok), p[1024];
+    w64_host_path(u ? u : "", p, sizeof p); hp_scratch_release(&tok);
     if (!A(1)) { RET((uint32_t)utime(p, NULL)); }
     struct utimbuf ub;
     ub.actime = (time_t)(int64_t)rd64(A(1));

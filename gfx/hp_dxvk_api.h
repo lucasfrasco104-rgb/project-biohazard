@@ -36,6 +36,19 @@ typedef struct hp_dxvk_backend {
                                    uint32_t sdk, void **device, void *level, void **context);
     int32_t (*dxgi_create_factory)(uint32_t flags, const void *riid, void **out);
     void *code_anchor;
+    /* Frame-spike profiler (runtime/src/hp_spike_prof.h). Appended at
+     * the end so existing field offsets never move. Main-library
+     * producers reach these through native_call.c wrappers; a weak
+     * symbol reference would bind NULL before the plugin is dlopened. */
+    void (*spike_add)(int cat, uint64_t us, uint64_t bytes);
+    void (*spike_set_thermal)(int status, int headroom_milli, int effective_cap);
+    void (*spike_set_memory)(int trim_level, int low_memory);
+    void (*spike_set_prefetch)(int active);
+    /* Pre-existing [stutter] suspend counter: core.c referenced it
+     * weak from the main library, which binds NULL on Android (plugin
+     * is dlopen RTLD_LOCAL), so susp= always read 0 there. Routed
+     * through the vtable like the spike producers above. */
+    void (*stutter_add_susp)(uint64_t us);
 } hp_dxvk_backend_t;
 
 typedef const hp_dxvk_backend_t *(*hp_dxvk_get_backend_fn)(void);

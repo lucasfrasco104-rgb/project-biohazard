@@ -170,12 +170,38 @@ int w64_vformat(char *out, size_t cap, const char *fmt, w64_va *v);   /* returns
 /* ---- logging ---- */
 extern int w64_trace;                /* W64_TRACE: 1 = imports, 2 = + SDL/GL */
 void w64_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Wave7 item 5: guarded logging whose arguments are NOT evaluated when
+ * the guard/rate says no (plain w64_log args always are). W64_LOG_IF is
+ * for level/flag-gated sites (e.g. w64_trace); W64_LOG_EVERY(n, ...) fires
+ * on calls 0, n, 2n, ... of that call site, for rate-limited telemetry. */
+#define W64_LOG_IF(cond, ...) do { if (cond) w64_log(__VA_ARGS__); } while (0)
+#define W64_LOG_EVERY(n, ...) do { \
+    static uint64_t hp_w7_ctr_; \
+    uint64_t hp_w7_i_ = __atomic_fetch_add(&hp_w7_ctr_, 1, __ATOMIC_RELAXED); \
+    if ((n) <= 1 || (hp_w7_i_ % (uint64_t)(n)) == 0) w64_log(__VA_ARGS__); \
+} while (0)
 void w64_fatal(CPU *c, const char *fmt, ...) __attribute__((format(printf, 2, 3), noreturn));
 void w64_backtrace(CPU *c);
 
 /* ---- strings ---- */
 size_t w16len(const uint16_t *s);
 char  *w16_to_utf8(const uint16_t *s, int len);               /* malloc'd; len<0 = NUL-terminated */
+/* wave4 item 4: borrowed per-thread scratch conversion (hp_wave4.c).
+ * The result is valid until hp_scratch_release(); nested borrows take
+ * different slots, oversized/exhausted/kill-switch fall back to malloc
+ * (release frees it). Never store the pointer or hand it to the guest. */
+typedef struct { char *ptr; int slot; } hp_scratch_t;
+char *hp_scratch_w16(const uint16_t *s, int len, hp_scratch_t *tok);
+char *hp_scratch_dup(const char *s, hp_scratch_t *tok);
+void  hp_scratch_release(hp_scratch_t *tok);
+/* wave4 items 6/7 (hp_wave4.c): fed from the 2 s cache-save tick. */
+void hp_wave4_note_presents(uint64_t presents, int paused);
+int  hp_wave4_frame_pressure(void);     /* item 6: relieve our telemetry only */
+void hp_wave4_note_deferred(void);
+int  hp_wave4_cleanup_on(void);         /* item 7 kill-switch, for k32_file.c pool */
+int  hp_wave4_relief_on(void);          /* item 6 kill-switch */
+int  hp_wave4_scratch_on(void);         /* item 4 kill-switch */
+int  w64_fileobj_pool_step(int budget); /* k32_file.c: staged pool shrink */
 int    utf8_to_w16(const char *s, uint16_t *out, int cap);    /* returns units written incl. NUL */
 uint16_t *utf8_to_w16_dup(const char *s);
 
@@ -201,6 +227,14 @@ uint32_t w64_get_last_error(void);
 
 /* time */
 uint64_t w64_now_ns(void);
+/* wave12: GetTickCount/GetTickCount64/timeGetTime milliseconds from
+ * CNTVCT_EL0 at the QPC rate, CLOCK_MONOTONIC epoch (k32_sync.c;
+ * HP_TICK_CNTVCT=0 = old clock_gettime path). */
+uint64_t w64_tick_ms(void);
+/* wave12: Sleep(0)/SleepEx(0)/SwitchToThread bounded pause backoff
+ * with a guaranteed periodic sched_yield (HP_YIELD_BACKOFF=0 = old
+ * unconditional sched_yield). */
+void w64_yield_backoff(void);
 
 /* Preferential CPU placement for host-owned threads (core.c): big_pref=1
  * prefers the highest-capacity cores (A76 on Helio G99), big_pref=0 the
@@ -216,6 +250,21 @@ void w64_thread_affinity_pref(int big_pref, const char *role);
  * this first: placing game-main/present must not trap the game's job
  * workers (children of those threads) on the preferred mask. */
 void w64_thread_affinity_reset(void);
+
+/* Wave2 item 6 (k32_sync.c): dynamic guest-worker priority. The phase
+ * feed is the existing ~2 s presents/paused signal; protect_self marks
+ * game-main / present-submit as never demoted. HP_DYNPRIO=0 disables
+ * (previous SetThreadPriority-only behaviour). */
+void w64_dynprio_note(unsigned long long presents, int paused);
+void w64_dynprio_protect_self(const char *role);
+/* Wave9 item 6 (hp_wave9.c): adaptive spacing of secondary telemetry
+ * collectors under thermal pressure. android_main feeds the Android
+ * thermal status; profiler/memreport read the multiplier (1 = normal,
+ * up to 8 = spaced, hysteresis in hp_wave9.h). Kill-switch
+ * HP_TELEM_ADAPT=0. Crash logging never consults this. */
+void hp_w9_thermal_note(int status);
+int  hp_w9_telem_mult(void);
+int  hp_w9_telem_adapt_on(void);
 
 /* the TEB of the calling thread */
 extern __thread uint8_t *w64_teb;

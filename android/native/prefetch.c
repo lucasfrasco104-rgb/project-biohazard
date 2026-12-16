@@ -13,13 +13,18 @@
  *
  * Safety bounds (this is a hint, never a requirement):
  *  - Detached thread, nice +10, caller never waits; one-shot.
- *  - Byte budgets per category (see prefetch.h): caches share
- *    HP_PREFETCH_MAX_MB (default 640 MiB, largest file first so the
- *    active cache wins the budget), pak files get head-only hints
- *    (HP_PREFETCH_PAK_MB total, default 96 MiB, half of that per file)
- *    because a multi-GiB whole-pak WILLNEED would thrash the page cache
- *    and evict the caches above, saves get 32 MiB newest-first.
- *  - Hints are issued in 16 MiB chunks. If the filesystem rejects
+ *  - Byte budgets per category (see prefetch.h), conservative since
+ *    0.5.14-exp: caches share HP_PREFETCH_MAX_MB (default 448 MiB --
+ *    the ~382 MiB JIT cache plus DXVK/Mesa headroom, largest file first
+ *    so the active cache wins), pak files get head-only hints
+ *    (HP_PREFETCH_PAK_MB total, default 32 MiB, half per file) because
+ *    the 96 MiB pak readahead competed with the JIT cache load on FUSE
+ *    storage, saves get 32 MiB newest-first. Per-category file caps
+ *    keep the hint thread from opening hundreds of tiny cache files
+ *    (0.5.13-exp log: dxvk_cache files=512, the collect cap).
+ *  - Hints in adaptive chunks (wave10 item 6, HP_BATCH_ADAPT=0
+ *    restores fixed 16 MiB; 1-32 MiB by latency/frame pressure).
+ *  - If the filesystem rejects
  *    fadvise (EINVAL/ENOSYS, possible on FUSE), that category stops and
  *    the errno is logged instead of hammering every file.
  *  - Read-only opens (O_RDONLY); .tmp files and non-regular files are
@@ -34,11 +39,15 @@
  */
 #define _GNU_SOURCE
 #include "prefetch.h"
+#include "aux_gate.h"
+#include "hp_wave8.h" /* wave8 item 6: burst pacing decision */
+#include "hp_wave10.h" /* wave10 item 6: adaptive chunk sizing */
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +65,12 @@ extern char w64_gamedir[1024];
 extern char w64_userdir[1024];
 void w64_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void w64_thread_affinity_pref(int big_pref, const char *role);
+void hp_spike_set_prefetch(int active); /* runtime/src/native_call.c */
+/* Wave7 item 6 (runtime/src/hp_wave7.h, gate in core.c): adaptive cap on
+ * concurrent auxiliary workers during frame spikes. Declared here, like
+ * the two above, to keep this file self-contained. HP_AUX_CONC=0 = no-op. */
+void hp_aux_conc_acquire(const char *what, int max_wait_ms);
+void hp_aux_conc_release(const char *what);
 
 #define PF_PATH_MAX 1400
 #define PF_MAX_FILES 512
@@ -77,11 +92,14 @@ typedef struct {
     const char *name;
     uint64_t budget;      /* bytes this category may advise */
     uint64_t per_file;    /* per-file cap, 0 = whole file */
+    size_t max_files;     /* files to advise at most, 0 = no cap */
     size_t files_seen;
     size_t files_advised;
     uint64_t bytes_advised;
     uint64_t bytes_skipped; /* over budget / over per-file cap */
     size_t failures;
+    uint64_t gate_held_ms;   /* wave5: time deferred by hp_aux_gate_wait */
+    uint64_t *gate_budget_ms; /* shared deferral budget, NULL = ungated */
     int first_errno;
     int unsupported;      /* fadvise rejected by the filesystem */
 } pf_cat_t;
@@ -102,6 +120,21 @@ typedef struct {
     const char *mesa_src; /* static label for the log line */
     uint64_t cache_budget;
     uint64_t pak_budget;
+    uint64_t gate_budget_ms; /* wave5: total aux-gate deferral budget */
+    /* Wave8 item 6: burst pacing state (env snapshotted in
+     * hp_prefetch_start, like the budgets). Bounds how many advised
+     * bytes are queued back-to-back before a brief yield+sleep, so the
+     * readahead queue depth we create stays shallow while the boot /
+     * load path is competing for storage. No hint is ever dropped;
+     * past the total-delay cap pacing fails open (see hp_wave8.h).
+     * Kill-switch HP_W8_PF_PACE=0. */
+    hp_w8_pace_t pace;
+    /* Wave10 item 6: adaptive fadvise chunk size, shared across
+     * categories so what one category learns carries to the next.
+     * batch_adapt is snapshotted in hp_prefetch_start() (env must not
+     * be read from the worker thread). */
+    int batch_adapt;
+    hp_w10_batch_t batch;
 } pf_job_t;
 
 static uint64_t pf_now_ms(void)
@@ -109,6 +142,13 @@ static uint64_t pf_now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static uint64_t pf_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
 static uint64_t pf_env_mb(const char *name, uint64_t dflt, uint64_t lo, uint64_t hi)
@@ -208,7 +248,7 @@ static int pf_cmp_mtime_desc(const void *a, const void *b)
 
 /* Advise one file; returns 0 normally, 1 if the filesystem rejected the
  * hint outright (caller stops the category). */
-static int pf_advise_file(pf_cat_t *cat, const pf_file_t *f, uint64_t want)
+static int pf_advise_file(pf_job_t *job, pf_cat_t *cat, const pf_file_t *f, uint64_t want)
 {
     int fd = open(f->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -219,8 +259,23 @@ static int pf_advise_file(pf_cat_t *cat, const pf_file_t *f, uint64_t want)
     int unsupported = 0;
     uint64_t done = 0;
     while (done < want) {
+        /* Wave5 items 3+6: WILLNEED hints are non-immediate prep work.
+         * Under a present-rate spike or high thermal headroom, defer the
+         * next chunk (bounded per call and by the shared job budget);
+         * the hint is best-effort, so proceeding late or not at all is
+         * always safe. Boot (no presents yet) never holds. */
+        if (cat->gate_budget_ms && *cat->gate_budget_ms > 0) {
+            uint64_t cap = *cat->gate_budget_ms;
+            if (cap > 2000) cap = 2000;
+            uint64_t held = hp_aux_gate_wait("prefetch", cap);
+            cat->gate_held_ms += held;
+            *cat->gate_budget_ms -= held < *cat->gate_budget_ms
+                                         ? held : *cat->gate_budget_ms;
+        }
         uint64_t len = want - done;
-        if (len > PF_CHUNK) len = PF_CHUNK;
+        uint64_t chunk = job->batch_adapt ? job->batch.cur : PF_CHUNK;
+        if (len > chunk) len = chunk;
+        uint64_t t0 = job->batch_adapt ? pf_now_us() : 0;
         int rc = posix_fadvise(fd, (off_t)done, (off_t)len, POSIX_FADV_WILLNEED);
         if (rc != 0) {
             cat->failures++;
@@ -229,6 +284,22 @@ static int pf_advise_file(pf_cat_t *cat, const pf_file_t *f, uint64_t want)
             break;
         }
         done += len;
+        /* Wave8 item 6: space bursts of hints (see pf_job_t.pace).
+         * Runs on this detached low-priority thread only; the caller
+         * never waits and every chunk is still advised. */
+        uint32_t nap_ms = hp_w8_pace_note(&job->pace, len);
+        if (nap_ms) {
+            sched_yield();
+            struct timespec ts = { .tv_sec = nap_ms / 1000,
+                                   .tv_nsec = (long)(nap_ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        /* Wave10 item 6: adapt the next slice from this slice's latency
+         * and current frame pressure/slack. Only the slice size moves;
+         * the loop still advises every byte of `want`. */
+        if (job->batch_adapt)
+            hp_w10_batch_observe(&job->batch, len, pf_now_us() - t0,
+                                 hp_w10_frame_pressure());
     }
     close(fd);
     if (done > 0) {
@@ -239,7 +310,7 @@ static int pf_advise_file(pf_cat_t *cat, const pf_file_t *f, uint64_t want)
     return unsupported;
 }
 
-static void pf_run_category(pf_cat_t *cat, pf_list_t *l, int newest_first)
+static void pf_run_category(pf_job_t *job, pf_cat_t *cat, pf_list_t *l, int newest_first)
 {
     uint64_t t0 = pf_now_ms();
     cat->files_seen = l->n;
@@ -248,6 +319,10 @@ static void pf_run_category(pf_cat_t *cat, pf_list_t *l, int newest_first)
               newest_first ? pf_cmp_mtime_desc : pf_cmp_size_desc);
     uint64_t remaining = cat->budget;
     for (size_t i = 0; i < l->n; i++) {
+        if (cat->max_files && cat->files_advised >= cat->max_files) {
+            cat->bytes_skipped += l->v[i].size;
+            continue;
+        }
         const pf_file_t *f = &l->v[i];
         uint64_t want = f->size;
         if (cat->per_file && want > cat->per_file) want = cat->per_file;
@@ -255,19 +330,29 @@ static void pf_run_category(pf_cat_t *cat, pf_list_t *l, int newest_first)
         cat->bytes_skipped += f->size - want;
         if (want == 0) continue;
         remaining -= want;
-        if (pf_advise_file(cat, f, want)) {
+        hp_aux_conc_acquire("prefetch", 20);   /* wave7 item 6: per-file slot, fail-open */
+        int advise_rc = pf_advise_file(job, cat, f, want); /* wave8 pace + wave10 batch */
+        hp_aux_conc_release("prefetch");
+        if (advise_rc) {
             cat->unsupported = 1;
             break;
         }
     }
+    /* Rate-limited by construction: one line per category per boot.
+     * batch/sh/gr are the wave10 item 6 telemetry (16/0/0 when
+     * HP_BATCH_ADAPT=0, i.e. the pre-wave10 fixed chunk). */
     w64_log("[prefetch] %s: files=%zu advised=%zu bytes=%llu MiB skipped=%llu MiB "
-            "fail=%zu errno=%d%s elapsed=%llu ms",
+            "fail=%zu errno=%d%s gate_held=%llu ms elapsed=%llu ms batch=%llu MiB sh=%llu gr=%llu",
             cat->name, cat->files_seen, cat->files_advised,
             (unsigned long long)(cat->bytes_advised >> 20),
             (unsigned long long)(cat->bytes_skipped >> 20),
             cat->failures, cat->first_errno,
             cat->unsupported ? " (fadvise unsupported, category stopped)" : "",
-            (unsigned long long)(pf_now_ms() - t0));
+            (unsigned long long)cat->gate_held_ms,
+            (unsigned long long)(pf_now_ms() - t0),
+            (unsigned long long)(job->batch.cur >> 20),
+            (unsigned long long)job->batch.shrinks,
+            (unsigned long long)job->batch.grows);
     free(l->v);
     l->v = NULL;
     l->n = l->cap = 0;
@@ -280,6 +365,7 @@ static void *pf_thread(void *arg)
     setpriority(PRIO_PROCESS, 0, 10);
     w64_thread_affinity_pref(0, "prefetch");
     uint64_t t0 = pf_now_ms();
+    hp_spike_set_prefetch(1);
     w64_log("[prefetch] start cache_budget=%llu MiB pak_budget=%llu MiB",
             (unsigned long long)(job->cache_budget >> 20),
             (unsigned long long)(job->pak_budget >> 20));
@@ -290,26 +376,26 @@ static void *pf_thread(void *arg)
 
     /* 1. JIT cache: read first, in full, by w64_load. Largest first so
      * the active cache file wins if stale variants share the dir. */
-    pf_cat_t jit = { .name = "jit_cache", .budget = cache_left };
+    pf_cat_t jit = { .name = "jit_cache", .budget = cache_left, .max_files = 8, .gate_budget_ms = &job->gate_budget_ms };
     snprintf(dir, sizeof dir, "%s/jit_cache", job->userdir);
     pf_collect(&list, dir, 0, PF_ANY);
-    pf_run_category(&jit, &list, 0);
+    pf_run_category(job, &jit, &list, 0);
     cache_left -= jit.bytes_advised < cache_left ? jit.bytes_advised : cache_left;
 
     /* 2. Pak heads: TOC + first assets, capped (see header comment). */
     if (job->pak_budget > 0) {
         pf_cat_t pak = { .name = "pak_head", .budget = job->pak_budget,
-                         .per_file = job->pak_budget / 2 };
+                         .per_file = job->pak_budget / 2, .max_files = 8, .gate_budget_ms = &job->gate_budget_ms };
         if (pak.per_file < (16ull << 20)) pak.per_file = 16ull << 20;
         pf_collect(&list, job->gamedir, 0, PF_PAK_ONLY);
-        pf_run_category(&pak, &list, 0);
+        pf_run_category(job, &pak, &list, 0);
     } else {
         w64_log("[prefetch] pak_head: skipped (HP_PREFETCH_PAK_MB=0)");
     }
 
     /* 3. DXVK state/pipeline caches (all backend variants; only the
      * loaded backend's dir is read, the rest are small) + Mesa cache. */
-    pf_cat_t dxvk = { .name = "dxvk_cache", .budget = cache_left };
+    pf_cat_t dxvk = { .name = "dxvk_cache", .budget = cache_left, .max_files = 96, .gate_budget_ms = &job->gate_budget_ms };
     static const char *const dxvk_dirs[] = {
         "dxvk269_cache", "dxvk1103_cache", "dxvk_cache",
     };
@@ -324,15 +410,19 @@ static void *pf_thread(void *arg)
      * advising it would burn cache budget on stale files. */
     w64_log("[prefetch] mesa_cache dir=%s (src=%s)", job->mesadir, job->mesa_src);
     pf_collect(&list, job->mesadir, 3, PF_ANY);
-    pf_run_category(&dxvk, &list, 0);
+    pf_run_category(job, &dxvk, &list, 0);
 
     /* 4. Saves: small, newest first (the Continue slot). */
-    pf_cat_t save = { .name = "save", .budget = PF_SAVE_BUDGET };
+    pf_cat_t save = { .name = "save", .budget = PF_SAVE_BUDGET, .max_files = 8, .gate_budget_ms = &job->gate_budget_ms };
     pf_collect(&list, job->savedir, 1, PF_ANY);
-    pf_run_category(&save, &list, 1);
+    pf_run_category(job, &save, &list, 1);
 
-    w64_log("[prefetch] done elapsed=%llu ms",
-            (unsigned long long)(pf_now_ms() - t0));
+    w64_log("[prefetch] done elapsed=%llu ms pace_yields=%llu pace_delayed=%llu ms%s",
+            (unsigned long long)(pf_now_ms() - t0),
+            (unsigned long long)job->pace.yields,
+            (unsigned long long)job->pace.delayed_ms,
+            job->pace.capped ? " pace_capped=1 (fail-open)" : "");
+    hp_spike_set_prefetch(0);
     free(job);
     return NULL;
 }
@@ -384,9 +474,28 @@ void hp_prefetch_start(void)
                     mesa_src, strlen(mesa_env), job->mesadir);
         }
     }
-    job->cache_budget = pf_env_mb("HP_PREFETCH_MAX_MB", 640, 64, 2048);
-    job->pak_budget = pf_env_mb("HP_PREFETCH_PAK_MB", 96, 0, 512);
-
+    /* Wave5: total time prefetch may be deferred by the aux gate across
+     * all categories (default 30 s, 0 = never defer). After the budget
+     * is spent, hints proceed ungated so warm-up cannot starve. */
+    {
+        const char *gb = getenv("HP_PREFETCH_GATE_MAX_MS");
+        long v = (gb && *gb) ? strtol(gb, NULL, 10) : 30000;
+        if (v < 0) v = 0;
+        if (v > 120000) v = 120000;
+        job->gate_budget_ms = (uint64_t)v;
+    }
+    job->cache_budget = pf_env_mb("HP_PREFETCH_MAX_MB", 448, 64, 2048);
+    /* Wave8 item 6 pacing knobs, snapshotted here (env must not be
+     * read from the worker thread). Defaults: yield+2 ms every 32 MiB
+     * advised, at most 1500 ms of added spacing in total. */
+    job->pace.enabled = hp_w8_flag_on(getenv("HP_W8_PF_PACE"), 1);
+    job->pace.burst_bytes = hp_w8_env_u64(getenv("HP_W8_PF_BURST_MB"), 32, 16, 512) << 20;
+    job->pace.sleep_ms = (uint32_t)hp_w8_env_u64(getenv("HP_W8_PF_SLEEP_MS"), 2, 0, 20);
+    job->pace.max_delay_ms = hp_w8_env_u64(getenv("HP_W8_PF_MAX_DELAY_MS"), 1500, 0, 10000);
+    job->pak_budget = pf_env_mb("HP_PREFETCH_PAK_MB", 32, 0, 512);
+    job->batch_adapt = hp_w10_env_on("HP_BATCH_ADAPT");
+    hp_w10_batch_init(&job->batch, HP_W10_BATCH_MIN_BYTES,
+                      HP_W10_BATCH_MAX_BYTES, PF_CHUNK);
     pthread_t th;
     if (pthread_create(&th, NULL, pf_thread, job) != 0) {
         w64_log("[prefetch] thread create failed, skipped");

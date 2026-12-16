@@ -13,6 +13,8 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave3.h"
+#include "hp_wave6.h"
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,6 +37,22 @@ __attribute__((weak)) int w64_audio_sink_dev_frames(void) { return 512; }
 #define AUDCLNT_E_UNSUPPORTED_FORMAT 0x88890008u
 #define RATE 48000
 #define CH 2
+
+/* Lock-contention reduction (HP_LOCK_WASAPI_FAST=0 restores the
+ * per-frame loops under cl->mu exactly): ReleaseBuffer copied staged
+ * frames one by one (modulo per frame) and the pump converted a whole
+ * period, both holding cl->mu against FMOD's refill thread
+ * (GetCurrentPadding/GetBuffer/ReleaseBuffer) and vice versa. Fast
+ * path: ReleaseBuffer copies in at most two ring spans; the pump
+ * snapshots the period's raw frames with at most two span memcpys
+ * under the lock and converts outside it. Ring indices, fill/played
+ * accounting, event cadence and the sink write are unchanged. */
+static int lock_wasapi_fast(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("HP_LOCK_WASAPI_FAST"); on = (!e || atoi(e) != 0) ? 1 : 0; }
+    return on;
+}
 
 typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } guid_t;
 static const guid_t CLSID_MMDeviceEnumerator = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
@@ -91,17 +109,141 @@ static uint64_t mkvtbl(const char **names, w64_fn *fns, int n)
     return (uint64_t)(uintptr_t)v;
 }
 
+/* ---- wave3 item 3: recyclable pool for small COM objects ----
+ * Before: every EnumAudioEndpoints/OpenPropertyStore/GetService/QI
+ * endpoint calloc'd a fresh object and Release_ never freed it, so
+ * repeated activation leaked objects for the whole session. Now an
+ * object whose refcount reaches zero is retained (hard cap in
+ * hp_wave3.h) and handed out again for the same size class; when
+ * the pool is full it is free()d. Pool empty on alloc = calloc,
+ * exactly the old path. K_DEVICE (singleton) and K_CLIENT (owns the
+ * pump thread, ring and stage) are never pooled.
+ * Kill-switch HP_AUDIO_POOL=0 restores calloc-and-never-free.
+ * Thread-safe: one mutex, held only for list surgery. */
+static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static obj_t *g_pool_small;   /* sizeof(obj_t)  */
+static obj_t *g_pool_sub;     /* sizeof(sub_t)  */
+static uint32_t g_pool_objects, g_pool_bytes;
+static unsigned long g_pool_hits, g_pool_miss, g_pool_recycled, g_pool_dropped;
+static int wa_pool_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("HP_AUDIO_POOL"); en = !(e && atoi(e) == 0); }
+    return en;
+}
+static int wa_poolable(int kind)
+{
+    switch (kind & 0xFF) {
+    case K_ENUM: case K_COLL: case K_PROPS: case K_ENDPOINT:
+    case K_RENDER: case K_CLOCK: case K_VOLUME:
+        return 1;
+    default:
+        return 0;
+    }
+}
+/* Caller holds no locks. Returns a zeroed object or NULL. */
+static obj_t *wa_pool_get(size_t size)
+{
+    if (!wa_pool_enabled()) return NULL;
+    pthread_mutex_lock(&g_pool_mu);
+    obj_t **head = (size == sizeof(sub_t)) ? &g_pool_sub
+                 : (size == sizeof(obj_t)) ? &g_pool_small : NULL;
+    obj_t *o = head ? *head : NULL;
+    if (o) {
+        *head = *(obj_t **)o;   /* next pointer lives in vtbl slot */
+        g_pool_objects--;
+        g_pool_bytes -= (uint32_t)size;
+        g_pool_hits++;
+    } else {
+        g_pool_miss++;
+    }
+    pthread_mutex_unlock(&g_pool_mu);
+    if (o) memset(o, 0, size);
+    return o;
+}
+static void wa_pool_put(obj_t *o, size_t size)
+{
+    pthread_mutex_lock(&g_pool_mu);
+    if (hp_pool_decide(g_pool_objects, g_pool_bytes, (uint32_t)size) == HP_POOL_RETAIN) {
+        obj_t **head = (size == sizeof(sub_t)) ? &g_pool_sub : &g_pool_small;
+        *(obj_t **)o = *head;
+        *head = o;
+        g_pool_objects++;
+        g_pool_bytes += (uint32_t)size;
+        g_pool_recycled++;
+        o = NULL;
+    } else {
+        g_pool_dropped++;
+    }
+    pthread_mutex_unlock(&g_pool_mu);
+    free(o);   /* NULL when retained */
+}
+/* Wave3 item 7 step 1: shed every retained object. Returns bytes freed. */
+unsigned long hp_audio_pool_shed(void)
+{
+    unsigned long freed = 0;
+    pthread_mutex_lock(&g_pool_mu);
+    for (int i = 0; i < 2; i++) {
+        obj_t **head = i ? &g_pool_sub : &g_pool_small;
+        size_t size = i ? sizeof(sub_t) : sizeof(obj_t);
+        while (*head) {
+            obj_t *o = *head;
+            *head = *(obj_t **)o;
+            free(o);
+            freed += (unsigned long)size;
+        }
+    }
+    g_pool_objects = 0;
+    g_pool_bytes = 0;
+    pthread_mutex_unlock(&g_pool_mu);
+    if (freed)
+        w64_log("[wave3] audio pool shed: %lu bytes (hits %lu miss %lu recycled %lu dropped %lu)",
+                freed, g_pool_hits, g_pool_miss, g_pool_recycled, g_pool_dropped);
+    return freed;
+}
+/* Wave3 item 7 step 2 (with MF pool): release an oversized retained
+ * WASAPI staging buffer. Only when no GetBuffer is staged on it;
+ * cl->mu serializes against GetBuffer/ReleaseBuffer. The next
+ * wrapping GetBuffer reallocates, exactly as the first one did. */
+unsigned long hp_wasapi_stage_shed(void)
+{
+    client_t *cl = g_client;
+    if (!cl) return 0;
+    unsigned long freed = 0;
+    pthread_mutex_lock(&cl->mu);
+    if (!cl->staged && cl->stage && cl->stage_n > 64u * 1024u) {
+        freed = (unsigned long)cl->stage_n;
+        free(cl->stage);
+        cl->stage = NULL;
+        cl->stage_n = 0;
+    }
+    pthread_mutex_unlock(&cl->mu);
+    if (freed) w64_log("[wave3] wasapi stage shed: %lu bytes", freed);
+    return freed;
+}
+
 /* IUnknown for all of them (QueryInterface per kind below) */
 static void qi_for(CPU *c, obj_t *o, uint64_t riid, uint64_t ppv);
 static void QI_(CPU *c) { qi_for(c, AP(0), A(1), A(2)); }
 static void AddRef_(CPU *c) { obj_t *o = AP(0); RET((uint32_t)__atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED)); }
-static void Release_(CPU *c) { obj_t *o = AP(0); int r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_RELAXED); RET((uint32_t)(r < 0 ? 0 : r)); }
+static void Release_(CPU *c)
+{
+    obj_t *o = AP(0);
+    int r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    if (r == 0 && wa_pool_enabled() && wa_poolable(o->kind)) {
+        size_t size = ((o->kind & 0xFF) == K_RENDER || (o->kind & 0xFF) == K_CLOCK ||
+                       (o->kind & 0xFF) == K_VOLUME) ? sizeof(sub_t) : sizeof(obj_t);
+        wa_pool_put(o, size);
+    }
+    RET((uint32_t)(r < 0 ? 0 : r));
+}
 
 static uint64_t g_vt[9];
 static obj_t *new_obj(int kind, size_t size)
 {
-    obj_t *o = calloc(1, size);
-    o->vtbl = g_vt[kind]; o->refs = 1; o->kind = kind;
+    obj_t *o = wa_poolable(kind) ? wa_pool_get(size) : NULL;
+    if (!o) o = calloc(1, size);   /* pool empty/disabled: old path */
+    o->vtbl = g_vt[kind & 0xFF]; o->refs = 1; o->kind = kind;
     return o;
 }
 
@@ -320,10 +462,25 @@ static void ReleaseBuffer_(CPU *c)            /* (this, frames, flags) */
     uint32_t n = AU(1), fl = AU(2);
     pthread_mutex_lock(&cl->mu);
     if (n > cl->buf_frames - cl->fill) n = cl->buf_frames - cl->fill;
-    for (uint32_t i = 0; i < n; i++) {
-        uint8_t *dst = cl->ring + (size_t)((cl->wr + i) % cl->buf_frames) * cl->frame_bytes;
-        if (fl & 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) memset(dst, 0, cl->frame_bytes);
-        else if (cl->staged) memcpy(dst, cl->stage + (size_t)i * cl->frame_bytes, cl->frame_bytes);
+    if (lock_wasapi_fast() && ((fl & 2) || cl->staged)) {
+        uint32_t first = cl->buf_frames - cl->wr;
+        if (first > n) first = n;
+        uint8_t *dst = cl->ring + (size_t)cl->wr * cl->frame_bytes;
+        if (fl & 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) {
+            memset(dst, 0, (size_t)first * cl->frame_bytes);
+            if (n > first) memset(cl->ring, 0, (size_t)(n - first) * cl->frame_bytes);
+        } else {
+            memcpy(dst, cl->stage, (size_t)first * cl->frame_bytes);
+            if (n > first)
+                memcpy(cl->ring, cl->stage + (size_t)first * cl->frame_bytes,
+                       (size_t)(n - first) * cl->frame_bytes);
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *dst = cl->ring + (size_t)((cl->wr + i) % cl->buf_frames) * cl->frame_bytes;
+            if (fl & 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) memset(dst, 0, cl->frame_bytes);
+            else if (cl->staged) memcpy(dst, cl->stage + (size_t)i * cl->frame_bytes, cl->frame_bytes);
+        }
     }
     cl->staged = 0;
     cl->wr = (cl->wr + n) % cl->buf_frames;
@@ -358,9 +515,21 @@ static void *pump_thread(void *arg)
     int q_mult = 4;
     { const char *e = getenv("HP_AUDIO_Q_MULT");
       if (e && *e) { q_mult = atoi(e); if (q_mult < 2) q_mult = 2; if (q_mult > 6) q_mult = 6; } }
-    w64_log("[wasapi] output %s q_mult %d period %u frames",
-            have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames);
+    /* Wave6 item 5 (hp_wave6.h): during a frame spike, lower the effective
+     * queue cap to max(2 periods, dev_frames, q_cap/2) so period moves +
+     * client-event signals (which make the guest refill/decode ahead) are
+     * deferred while the sink still holds that much finished audio. The
+     * 10 ms period and event semantics are unchanged; a held period is the
+     * same skip the q_cap check below already did. HP_AUDIO_LOOKAHEAD_BP=0
+     * restores q_cap exactly. */
+    hp_w6_bp_t bp;
+    hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
+    w64_log("[wasapi] output %s q_mult %d period %u frames bp %d",
+            have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames, bp.enabled);
     float *out = malloc(sizeof(float) * CH * cl->period_frames);
+    /* Raw-frame snapshot for the fast path: one period in client format
+     * (fmt is fixed at Initialize, before the pump starts). */
+    uint8_t *snap = malloc((size_t)cl->period_frames * (cl->frame_bytes ? cl->frame_bytes : 8));
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         next.tv_nsec += 10000000;
@@ -372,27 +541,60 @@ static void *pump_thread(void *arg)
         int q_cap = (int)(cl->period_frames * (uint32_t)q_mult);
         if (dev_f * (q_mult - 1) > q_cap) q_cap = dev_f * (q_mult - 1);
         int queued_now = have_sink ? w64_audio_sink_queued() : 0;
-        if (have_sink && queued_now > q_cap) {
+        int eff_cap = q_cap;
+        if (have_sink) {
+            int bp_low = (int)cl->period_frames * 2;
+            if (dev_f > bp_low) bp_low = dev_f;
+            hp_w6_bp_decide(&bp, hp_w6_now_ms(), hp_w6_presents(),
+                            queued_now, q_cap, bp_low, &eff_cap);
+        }
+        if (have_sink && queued_now > eff_cap) {
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
             continue;
         }
         uint32_t n = cl->period_frames;
+        int fast = lock_wasapi_fast() && snap != NULL;
+        float volume;
+        uint32_t take;
+        uint64_t ev;
         pthread_mutex_lock(&cl->mu);
-        uint32_t take = cl->started ? (cl->fill < n ? cl->fill : n) : 0;
-        for (uint32_t i = 0; i < n; i++) {
-            float l = 0, r = 0;
-            if (i < take) {
-                const uint8_t *f = cl->ring + (size_t)((cl->rd + i) % cl->buf_frames) * cl->frame_bytes;
-                if (cl->fmt_float) { memcpy(&l, f, 4); if (cl->fmt_ch > 1) memcpy(&r, f + 4, 4); else r = l; }
-                else { int16_t a, b; memcpy(&a, f, 2); if (cl->fmt_ch > 1) memcpy(&b, f + 2, 2); else b = a; l = a / 32768.0f; r = b / 32768.0f; }
+        take = cl->started ? (cl->fill < n ? cl->fill : n) : 0;
+        volume = cl->volume;
+        if (fast) {
+            uint32_t first = cl->buf_frames - cl->rd;
+            if (first > take) first = take;
+            memcpy(snap, cl->ring + (size_t)cl->rd * cl->frame_bytes,
+                   (size_t)first * cl->frame_bytes);
+            if (take > first)
+                memcpy(snap + (size_t)first * cl->frame_bytes, cl->ring,
+                       (size_t)(take - first) * cl->frame_bytes);
+        } else {
+            for (uint32_t i = 0; i < n; i++) {
+                float l = 0, r = 0;
+                if (i < take) {
+                    const uint8_t *f = cl->ring + (size_t)((cl->rd + i) % cl->buf_frames) * cl->frame_bytes;
+                    if (cl->fmt_float) { memcpy(&l, f, 4); if (cl->fmt_ch > 1) memcpy(&r, f + 4, 4); else r = l; }
+                    else { int16_t a, b; memcpy(&a, f, 2); if (cl->fmt_ch > 1) memcpy(&b, f + 2, 2); else b = a; l = a / 32768.0f; r = b / 32768.0f; }
+                }
+                out[2 * i] = l * volume; out[2 * i + 1] = r * volume;
             }
-            out[2 * i] = l * cl->volume; out[2 * i + 1] = r * cl->volume;
         }
         cl->rd = (cl->rd + take) % cl->buf_frames;
         cl->fill -= take;
         if (cl->started) cl->played += n;
-        uint64_t ev = cl->event;
+        ev = cl->event;
         pthread_mutex_unlock(&cl->mu);
+        if (fast) {
+            for (uint32_t i = 0; i < n; i++) {
+                float l = 0, r = 0;
+                if (i < take) {
+                    const uint8_t *f = snap + (size_t)i * cl->frame_bytes;
+                    if (cl->fmt_float) { memcpy(&l, f, 4); if (cl->fmt_ch > 1) memcpy(&r, f + 4, 4); else r = l; }
+                    else { int16_t a, b; memcpy(&a, f, 2); if (cl->fmt_ch > 1) memcpy(&b, f + 2, 2); else b = a; l = a / 32768.0f; r = b / 32768.0f; }
+                }
+                out[2 * i] = l * volume; out[2 * i + 1] = r * volume;
+            }
+        }
         if (have_sink && cl->started) w64_audio_sink_write(out, (int)n);
         if (ev && cl->started) w64_sem_release(ev);
         /* level meter for the log: peak and underruns over ~10 s (is FMOD producing sound?) */
@@ -407,9 +609,11 @@ static void *pump_thread(void *arg)
                 if (queued_now > q_max) q_max = queued_now;
             }
             if (++blocks >= 1000) {
-                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short (%lu frames), q %d..%d cap %d, volume %.2f",
+                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short (%lu frames), q %d..%d cap %d, volume %.2f | objpool hits %lu miss %lu recycled %lu dropped %lu retained %u bp_ep %lu bp_supp %lu bp_cap %lu",
                         peak, starved, blocks, short_frames,
-                        q_min == (1 << 30) ? 0 : q_min, q_max, q_cap, cl->volume);
+                        q_min == (1 << 30) ? 0 : q_min, q_max, q_cap, cl->volume,
+                        g_pool_hits, g_pool_miss, g_pool_recycled, g_pool_dropped, g_pool_objects,
+                        bp.episodes, bp.suppressed, bp.cap_expiries);
                 peak = 0; blocks = starved = 0; short_frames = 0; q_min = 1 << 30; q_max = 0;
             }
         }

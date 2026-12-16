@@ -14,6 +14,8 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_spike_prof.h"
+#include "hp_wave10.h" /* wave10 item 6: frame-pressure signal for worker batch sizing */
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -25,6 +27,11 @@
 
 #ifdef __ANDROID__
 static const hp_dxvk_backend_t *g_dxvk = NULL;
+/* Spike-profiler state cached main-side: thermal/memory/prefetch events
+ * can fire before the DXVK backend is dlopened (prefetch starts at
+ * SDL_main entry); replayed into the plugin right after bind_host. */
+static int g_spk_th_status = -1, g_spk_th_headroom = -1, g_spk_th_cap = -1;
+static int g_spk_mem_trim = -1, g_spk_mem_low = 0, g_spk_prefetch = 0;
 static void *g_dxvk_dl = NULL;
 static uint64_t g_dxvk_code_lo, g_dxvk_code_hi, g_dxvk_img_lo, g_dxvk_img_hi;
 
@@ -57,6 +64,11 @@ static int64_t g_adpf_target_ns = 0;
 static void host_adpf_report_frame(int64_t actual_ns, int64_t target_ns)
 {
     if (actual_ns <= 0 || target_ns <= 0) return;
+    /* Wave10 item 6: record frame slack/pressure for adaptive sizing of
+     * our auxiliary worker batches (prefetch fadvise chunks). Taken
+     * before the ADPF session logic so it also works with RE2_ADPF=0;
+     * ADPF reporting below is byte-for-byte unchanged. */
+    hp_w10_frame_note(actual_ns, target_ns);
     if (__builtin_expect(!g_adpf_init, 0)) {
         g_adpf_init = 1;
         const char *en = getenv("RE2_ADPF");
@@ -190,6 +202,12 @@ int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
     host.adpf_report_frame = host_adpf_report_frame;
     host.vk_gipa = vk_gipa;
     g_dxvk->bind_host(&host);
+    if (g_dxvk->spike_set_thermal && g_spk_th_status >= 0)
+        g_dxvk->spike_set_thermal(g_spk_th_status, g_spk_th_headroom, g_spk_th_cap);
+    if (g_dxvk->spike_set_memory && g_spk_mem_trim >= 0)
+        g_dxvk->spike_set_memory(g_spk_mem_trim, g_spk_mem_low);
+    if (g_dxvk->spike_set_prefetch && g_spk_prefetch)
+        g_dxvk->spike_set_prefetch(1);
     if (g_dxvk->code_anchor) dl_iterate_phdr(phdr_dxvk_cb, g_dxvk->code_anchor);
     w64_log("[dxvk-loader] loaded DXVK backend: %s from %s (requested '%s', code=%#llx..%#llx)",
             g_dxvk->name ? g_dxvk->name : "?", loaded_file ? loaded_file : "?",
@@ -206,6 +224,27 @@ void hp_wsi_set_hz(uint32_t hz) { if (g_dxvk) g_dxvk->wsi_set_hz(hz); }
 void hp_wsi_pause(int paused, int wait_ms) { if (g_dxvk) g_dxvk->wsi_pause(paused, wait_ms); }
 void hp_dxvk_save_pipeline_cache(void) { if (g_dxvk && g_dxvk->save_pipeline_cache) g_dxvk->save_pipeline_cache(); }
 unsigned long hp_present_count(void) { return g_dxvk ? g_dxvk->present_count() : 0; }
+void hp_spike_add(int cat, uint64_t us, uint64_t bytes)
+{ if (g_dxvk && g_dxvk->spike_add) g_dxvk->spike_add(cat, us, bytes); }
+void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap)
+{
+    g_spk_th_status = status; g_spk_th_headroom = headroom_milli; g_spk_th_cap = effective_cap;
+    if (g_dxvk && g_dxvk->spike_set_thermal) g_dxvk->spike_set_thermal(status, headroom_milli, effective_cap);
+}
+void hp_spike_set_memory(int trim_level, int low_memory)
+{
+    g_spk_mem_trim = trim_level; g_spk_mem_low = low_memory;
+    if (g_dxvk && g_dxvk->spike_set_memory) g_dxvk->spike_set_memory(trim_level, low_memory);
+}
+void hp_spike_set_prefetch(int active)
+{
+    g_spk_prefetch = active;
+    if (g_dxvk && g_dxvk->spike_set_prefetch) g_dxvk->spike_set_prefetch(active);
+}
+/* Strong main-library definition: satisfies core.c's weak reference
+ * and forwards into the plugin (see hp_dxvk_api.h). */
+void hp_stutter_add_susp(uint64_t us)
+{ if (g_dxvk && g_dxvk->stutter_add_susp) g_dxvk->stutter_add_susp(us); }
 
 static int hp_native_classify(void *self, uint64_t fn) { return g_dxvk ? g_dxvk->native_classify(self, fn) : 1; }
 static int32_t hp_native_desc_call(int kind, void *self, uint64_t fn, void *out) { return g_dxvk ? g_dxvk->native_desc_call(kind, self, fn, out) : -1; }
@@ -226,6 +265,11 @@ int32_t hp_native_present(int kind, void *self, uint64_t fn, uint32_t sync, uint
 int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, const void *levels, uint32_t nlevels,
                                uint32_t sdk, void **device, void *level, void **context);
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
+/* Host build: hp_spike_* are defined in gfx/hp_d3d11.cpp, same binary. */
+void hp_spike_add(int cat, uint64_t us, uint64_t bytes);
+void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap);
+void hp_spike_set_memory(int trim_level, int low_memory);
+void hp_spike_set_prefetch(int active);
 #endif
 
 enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16 };
@@ -445,7 +489,11 @@ void w64_native_call(CPU *c, uint64_t fn)
          * for it, once per thread. DXVK's internal compiler/submit
          * threads live inside the plugin and are not placed from here. */
         static __thread int aff_done;
-        if (!aff_done) { aff_done = 1; w64_thread_affinity_pref(1, "present-submit"); }
+        if (!aff_done) {
+            aff_done = 1;
+            w64_thread_affinity_pref(1, "present-submit");
+            w64_dynprio_protect_self("present-submit");
+        }
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
         break;
     }

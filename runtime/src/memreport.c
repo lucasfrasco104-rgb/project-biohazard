@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave7.h"
 #include <pthread.h>
 #include <unistd.h>
 
@@ -93,11 +94,39 @@ static void *memreport_thread(void *arg)
 {
     int secs = (int)(intptr_t)arg;
     w64_thread_affinity_pref(0, "memreport");
+    /* Wave2: env cached, quit every 5 s. Wave4: defer report/peek
+     * under frame pressure (max 3 cycles). Wave7: aux slot around
+     * report. Wave9: same deferral under thermal spacing mult>=2,
+     * peek skipped at mult>=4. HP_FRAME_RELIEF=0/HP_TELEM_ADAPT=0
+     * restore old cadences. Quit never deferred. */
+    int peek_on = getenv("W64_PEEK") != NULL;
+    int reslog_on = getenv("HP_RESLOG") != NULL;
+    int deferred = 0, skipped_peeks = 0;
     for (int t = 0;; t++) {
         sleep(1);
-        quit_trigger();
-        if (getenv("W64_PEEK") && t % 2 == 1) peek();
-        if (t % secs == secs - 1) { report(); if (getenv("HP_RESLOG")) hp_reslog_report(); }
+        if (t % 5 == 4) quit_trigger();
+        int pressure = hp_wave4_frame_pressure();
+        int mult = hp_w9_telem_mult();
+        if (peek_on && t % 2 == 1) {
+            if (!pressure && mult < 4) peek();
+            else skipped_peeks++;
+        }
+        if (t % secs == secs - 1) {
+            if ((pressure || mult >= 2) && deferred < 3) {
+                deferred++;
+                if (pressure) hp_wave4_note_deferred();
+            } else {
+                if (deferred || skipped_peeks)
+                    w64_log("[mem] deferred_reports=%d skipped_peeks=%d (frame/thermal telemetry spacing)",
+                            deferred, skipped_peeks);
+                deferred = 0;
+                skipped_peeks = 0;
+                hp_aux_conc_acquire("memreport", 50); /* wave7 item 6 */
+                report();
+                if (reslog_on) hp_reslog_report();
+                hp_aux_conc_release("memreport");
+            }
+        }
     }
     return NULL;
 }

@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_wave7.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -23,43 +24,175 @@ int w64_trace;
 extern uint64_t es3_eh_image_base;
 
 /* ------------------------------------------------------------------ logging */
+/* Lock-contention reduction (HP_LOCK_LOG_FAST=0 restores the mutex +
+ * stdio path below exactly): w64_log is called from the main/Present
+ * thread ([stutter]/[spike]), audio, JIT-adjacent and worker threads.
+ * The old path held g_log_mu across __android_log_write, three stderr
+ * fputs and an fflush of the log file on FUSE storage, so one slow
+ * flush stalled every other thread that tried to log. The fast path
+ * composes the whole line (timestamp + message + newline) in a stack
+ * buffer and emits it with one write() per sink, holding no lock:
+ * the log fd is O_APPEND, so a single write() appends the line
+ * atomically and lines cannot interleave; stderr gets the same single
+ * write; logcat is per-call atomic already. Durability is unchanged
+ * (every line still reaches the file before w64_log returns, as with
+ * the old fflush). The mutex remains only for one-time fd setup and
+ * for the kill-switch path. */
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_logf;
 static uint64_t g_log_t0_ns;
+static int g_log_fd = -1;
+static uint64_t g_lock_log_lines, g_lock_log_bytes;
+
+static int lock_log_fast(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("HP_LOCK_LOG_FAST"); on = (!e || atoi(e) != 0) ? 1 : 0; }
+    return on;
+}
+static void log_write_all(int fd, const char *buf, size_t len)
+{
+    while (len) {
+        ssize_t w = write(fd, buf, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        buf += w;
+        len -= (size_t)w;
+    }
+}
+static int log_fd(void)
+{
+    int fd = __atomic_load_n(&g_log_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) return fd;
+    const char *path = getenv("W64_LOGFILE");
+    if (!path || !*path) return -1;
+    pthread_mutex_lock(&g_log_mu);
+    fd = g_log_fd;
+    if (fd < 0) {
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd >= 0) __atomic_store_n(&g_log_fd, fd, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_log_mu);
+    return fd;
+}
+
+/* Wave7 item 5: format buffer is __thread (stack fallback if w64_log is
+ * ever re-entered on one thread); the W64_LOGFILE path is cached once
+ * seen non-empty. A negative lookup is NEVER cached: a call before
+ * android_main setenv()s W64_LOGFILE (or a failed fopen) retries on the
+ * next call exactly like the previous body, so runtime.log can never be
+ * permanently lost. There is NO switch that disables/skips this
+ * function: every call always formats and always writes all sinks
+ * (logcat, stderr -> mali_crash_log.txt, W64_LOGFILE -> runtime.log).
+ * HP_LOG_EARLYOUT=0 only restores the previous stack-buffer/getenv body;
+ * it never skips a sink either. */
+static int g_log_earlyout = -1;
+static const char *g_logfile_path;   /* cached positive W64_LOGFILE */
+static __thread char g_log_buf_tls[2048];
+static __thread int g_log_depth;
 
 void w64_log(const char *fmt, ...)
 {
-    char buf[2048];
+    if (g_log_earlyout < 0) g_log_earlyout = hp_w7_env_on("HP_LOG_EARLYOUT");
+    char stack_buf[2048];
+    char *buf = (g_log_earlyout && g_log_depth == 0) ? g_log_buf_tls : stack_buf;
+    g_log_depth++;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    vsnprintf(buf, 2048, fmt, ap);
     va_end(ap);
+    size_t len = strlen(buf);
     uint64_t now = w64_now_ns();
-    pthread_mutex_lock(&g_log_mu);
-    if (!g_log_t0_ns) g_log_t0_ns = now;
-    uint64_t ms = (now - g_log_t0_ns) / 1000000ull;
+    uint64_t t0 = __atomic_load_n(&g_log_t0_ns, __ATOMIC_RELAXED);
+    if (!t0) {
+        uint64_t expect = 0;
+        if (__atomic_compare_exchange_n(&g_log_t0_ns, &expect, now, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            t0 = now;
+        else
+            t0 = expect;
+    }
+    uint64_t ms = (now - t0) / 1000000ull;
     unsigned mins = (unsigned)(ms / 60000ull);
     unsigned secs = (unsigned)((ms / 1000ull) % 60ull);
     unsigned rem  = (unsigned)(ms % 1000ull);
-    char ts[24];
-    snprintf(ts, sizeof ts, "[+%02u:%02u.%03u] ", mins, secs, rem);
+    if (!lock_log_fast()) {
+        char ts[24];
+        snprintf(ts, sizeof ts, "[+%02u:%02u.%03u] ", mins, secs, rem);
+        pthread_mutex_lock(&g_log_mu);
+#ifdef __ANDROID__
+        __android_log_write(ANDROID_LOG_INFO, "RE2Recomp", buf);
+#endif
+        fputs(ts, stderr);
+        fputs(buf, stderr);
+        if (buf[0] && buf[strlen(buf) - 1] != '\n') fputc('\n', stderr);
+        if (!g_logf) {
+            /* Wave7: cache positive W64_LOGFILE; negative never cached. */
+            if (!g_log_earlyout || !g_logfile_path) {
+                const char *p = getenv("W64_LOGFILE");
+                if (p && *p && g_log_earlyout && !g_logfile_path)
+                    g_logfile_path = strdup(p);
+                if (!g_logfile_path && p && *p) g_logf = fopen(p, "a");
+            }
+            if (!g_logf && g_logfile_path) g_logf = fopen(g_logfile_path, "a");
+        }
+        if (g_logf) {
+            fputs(ts, g_logf);
+            fputs(buf, g_logf);
+            if (buf[0] && buf[strlen(buf) - 1] != '\n') fputc('\n', g_logf);
+            fflush(g_logf);
+        }
+        pthread_mutex_unlock(&g_log_mu);
+        __atomic_fetch_add(&g_lock_log_lines, 1, __ATOMIC_RELAXED);
+        g_log_depth--;
+        return;
+    }
+    char line[2048 + 32];
+    int ts_len = snprintf(line, sizeof line, "[+%02u:%02u.%03u] ", mins, secs, rem);
+    size_t line_len = (size_t)ts_len + len;
+    memcpy(line + ts_len, buf, len);
+    if (!len || buf[len - 1] != '\n') line[line_len++] = '\n';
 #ifdef __ANDROID__
     __android_log_write(ANDROID_LOG_INFO, "RE2Recomp", buf);
 #endif
-    fputs(ts, stderr);
-    fputs(buf, stderr);
-    if (buf[0] && buf[strlen(buf) - 1] != '\n') fputc('\n', stderr);
-    if (!g_logf) {
-        const char *p = getenv("W64_LOGFILE");
-        if (p && *p) g_logf = fopen(p, "a");
-    }
-    if (g_logf) {
-        fputs(ts, g_logf);
-        fputs(buf, g_logf);
-        if (buf[0] && buf[strlen(buf) - 1] != '\n') fputc('\n', g_logf);
-        fflush(g_logf);
-    }
-    pthread_mutex_unlock(&g_log_mu);
+    log_write_all(STDERR_FILENO, line, line_len);
+    int fd = log_fd();
+    if (fd >= 0) log_write_all(fd, line, line_len);
+    __atomic_fetch_add(&g_lock_log_lines, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_lock_log_bytes, line_len, __ATOMIC_RELAXED);
+    g_log_depth--;
+}
+
+/* Wave7 item 6: the one shared aux-concurrency gate (logic in hp_wave7.h).
+ * Only our auxiliary workers acquire it (prefetch/cache-save/memreport);
+ * guest threads and audio are never gated. HP_AUX_CONC=0 = no-op. */
+static hp_w7_conc_t g_aux_conc;
+static pthread_once_t g_aux_conc_once = PTHREAD_ONCE_INIT;
+static int g_aux_conc_enabled = -1;
+static void aux_conc_init(void) { hp_w7_conc_init(&g_aux_conc); }
+
+void hp_aux_conc_acquire(const char *what, int max_wait_ms)
+{
+    if (g_aux_conc_enabled < 0) g_aux_conc_enabled = hp_w7_env_on("HP_AUX_CONC");
+    if (!g_aux_conc_enabled) return;
+    pthread_once(&g_aux_conc_once, aux_conc_init);
+    int cap_before = g_aux_conc.cap;
+    int waited = hp_w7_conc_acquire(&g_aux_conc, hp_w7_presents(), hp_w7_now_ms(), max_wait_ms);
+    if (g_aux_conc.cap != cap_before || waited)
+        W64_LOG_EVERY(64, "[wave7] aux-conc %s cap=%d active=%d acquires=%llu waits=%llu bypass=%llu",
+                      what, g_aux_conc.cap, g_aux_conc.active,
+                      (unsigned long long)g_aux_conc.acquires,
+                      (unsigned long long)g_aux_conc.waits,
+                      (unsigned long long)g_aux_conc.bypasses);
+}
+void hp_aux_conc_release(const char *what)
+{
+    (void)what;
+    if (g_aux_conc_enabled <= 0) return;
+    pthread_once(&g_aux_conc_once, aux_conc_init);
+    hp_w7_conc_release(&g_aux_conc);
 }
 
 /* Return addresses on the guest stack, filtered to the image: an approximate
@@ -623,7 +756,7 @@ void dispatch(CPU *c, uint64_t target)
             if (g_slot_stat < 0) { g_slot_stat = getenv("W64_GLSTAT") != NULL; if (g_slot_stat) g_slot_calls = calloc(W64_SENT_SLOTS, sizeof *g_slot_calls); }
             if (g_slot_calls) __atomic_fetch_add(&g_slot_calls[i], 1, __ATOMIC_RELAXED);
         }
-        if (w64_trace) w64_log("[imp] %s", s->name);
+        W64_LOG_IF(w64_trace, "[imp] %s", s->name);   /* wave7 item 5: args unevaluated when off */
         t_cur_slot = i;
         if (!s->fn) { unimpl_import(c); return; }
         if (t_reg) {
@@ -679,17 +812,61 @@ int  es3_cs_depth_get(void) { return 0; }
 void es3_cs_depth_set(int d) { (void)d; }
 
 /* ------------------------------------------------------------------ handles */
+/* Lock-contention reduction (HP_LOCK_HANDLE_FAST=0 restores the linear
+ * scan exactly): w64_handle_new used to scan g_handles from slot 16
+ * under g_h_mu on every allocation (files, events, threads, ... from
+ * main and worker threads alike), so hold time grew with the number
+ * of live handles. A free-list stack makes allocation O(1) under the
+ * same mutex; close pushes the slot back only if it was actually
+ * allocated, so a double close cannot hand the same slot out twice.
+ * Slot reuse semantics are unchanged in kind (the old scan also reused
+ * freed slots immediately, lowest first; the stack reuses most
+ * recently freed first). g_h_scan_max records the worst scan length
+ * seen (1 in fast mode) for the [sys] lock telemetry, so an A/B with
+ * the kill-switch shows the old hold-time proxy directly. */
 typedef struct { int type; void *obj; } hent_t;
 #define HMAX 65536
 static hent_t g_handles[HMAX];
 static pthread_mutex_t g_h_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_h_free[HMAX];
+static int g_h_nfree, g_h_free_init;
+static uint64_t g_h_ops, g_h_scan_max;
+
+static int lock_handle_fast(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("HP_LOCK_HANDLE_FAST"); on = (!e || atoi(e) != 0) ? 1 : 0; }
+    return on;
+}
 
 uint64_t w64_handle_new(int type, void *obj)
 {
+    __atomic_fetch_add(&g_h_ops, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_h_mu);
+    if (lock_handle_fast()) {
+        if (!g_h_free_init) {
+            for (int i = HMAX - 1; i >= 16; i--) g_h_free[g_h_nfree++] = i;
+            g_h_free_init = 1;
+        }
+        if (g_h_nfree > 0) {
+            int i = g_h_free[--g_h_nfree];
+            g_handles[i].type = type; g_handles[i].obj = obj;
+            pthread_mutex_unlock(&g_h_mu);
+            if (__atomic_load_n(&g_h_scan_max, __ATOMIC_RELAXED) < 1)
+                __atomic_store_n(&g_h_scan_max, 1, __ATOMIC_RELAXED);
+            return (uint64_t)i * 4;
+        }
+        pthread_mutex_unlock(&g_h_mu);
+        return 0;
+    }
     for (int i = 16; i < HMAX; i++)
         if (g_handles[i].type == H_FREE) {
             g_handles[i].type = type; g_handles[i].obj = obj;
+            uint64_t scan = (uint64_t)(i - 15);
+            uint64_t cur = __atomic_load_n(&g_h_scan_max, __ATOMIC_RELAXED);
+            while (scan > cur &&
+                   !__atomic_compare_exchange_n(&g_h_scan_max, &cur, scan, 0,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
             pthread_mutex_unlock(&g_h_mu);
             return (uint64_t)i * 4;
         }
@@ -714,8 +891,22 @@ void w64_handle_close(uint64_t h)
     int i = h_index(h);
     if (i < 0) return;
     pthread_mutex_lock(&g_h_mu);
-    g_handles[i].type = H_FREE; g_handles[i].obj = NULL;
+    if (g_handles[i].type != H_FREE) {
+        g_handles[i].type = H_FREE; g_handles[i].obj = NULL;
+        if (lock_handle_fast() && g_h_free_init && i >= 16 && g_h_nfree < HMAX)
+            g_h_free[g_h_nfree++] = i;
+    }
     pthread_mutex_unlock(&g_h_mu);
+}
+
+/* [lock] telemetry for the [sys] line: log lines/bytes, handle
+ * allocations, worst handle scan under g_h_mu. */
+void w64_lock_stats(uint64_t out[4])
+{
+    out[0] = __atomic_load_n(&g_lock_log_lines, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&g_lock_log_bytes, __ATOMIC_RELAXED);
+    out[2] = __atomic_load_n(&g_h_ops, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&g_h_scan_max, __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------------------ TEB / TLS */
@@ -998,9 +1189,14 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     w64_jit_stats(&jit_comp, &jit_cached);
 #endif
     uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
+    uint64_t deep[9] = { 0 };
 #ifdef W64_LAZY_JIT
     extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
     w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
+    /* jit-deep: [0]link_hits [1]link_miss [2]link_pub [3]tail_hops
+     * [4]flag_writes [5]flag_dead [6]compiles [7]compile_us [8]direct_calls */
+    extern void w64_jit_deep_stats(uint64_t out[9]);
+    w64_jit_deep_stats(deep);
 #endif
     if (jit_out) *jit_out = jit_comp;
     if (com_out) *com_out = com_n;
@@ -1015,13 +1211,31 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_spin_stats(uint64_t out[6]);
     uint64_t spin_st[6] = { 0 };
     w64_spin_stats(spin_st);
-    char extra[320] = "";
+    char extra[640] = "";
     size_t pos = 0;
+    pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                            " | jitdeep link=%llu/%llu pub=%llu tail=%llu direct=%llu flags_dead=%llu/%llu (%.1f%%) compile_avg_us=%llu",
+                            (unsigned long long)deep[0], (unsigned long long)deep[1],
+                            (unsigned long long)deep[2], (unsigned long long)deep[3],
+                            (unsigned long long)deep[8],
+                            (unsigned long long)deep[5], (unsigned long long)deep[4],
+                            deep[4] ? 100.0 * (double)deep[5] / (double)deep[4] : 0.0,
+                            (unsigned long long)(deep[6] ? deep[7] / deep[6] : 0));
     pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
                             " | spin cs=%llu/%llu srw=%llu/%llu ev=%llu/%llu",
                             (unsigned long long)spin_st[0], (unsigned long long)spin_st[1],
                             (unsigned long long)spin_st[2], (unsigned long long)spin_st[3],
                             (unsigned long long)spin_st[4], (unsigned long long)spin_st[5]);
+    {
+        uint64_t lock_st[4] = { 0 };
+        w64_lock_stats(lock_st);
+        pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                                " | lock log=%llu/%lluKB hnew=%llu hscan_max=%llu",
+                                (unsigned long long)lock_st[0],
+                                (unsigned long long)(lock_st[1] >> 10),
+                                (unsigned long long)lock_st[2],
+                                (unsigned long long)lock_st[3]);
+    }
     if (c0 > 0 || c2 > 0 || c7 > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | cpu_mhz=%ld/%ld/%ld",
                                 c0 > 0 ? c0 / 1000 : -1, c2 > 0 ? c2 / 1000 : -1, c7 > 0 ? c7 / 1000 : -1);
@@ -1047,7 +1261,12 @@ static void *profiler(void *arg)
     uint64_t prev_jit = 0;
     int flat_jit_windows = 0;
     for (;;) {
-        usleep(4000);
+        /* Wave9 item 6: under thermal pressure the 250 Hz sampling
+         * (g_slot_mu + func_of per thread) spaces out up to 8x
+         * (32 ms). Samples/counters keep accumulating; percentages stay
+         * valid over fewer samples. HP_TELEM_ADAPT=0 -> always 4 ms. */
+        int telem_mult = hp_w9_telem_mult();
+        usleep((useconds_t)(4000 * telem_mult));
         pthread_mutex_lock(&g_slot_mu);
         for (int i = 0; i < g_nthreads && i < 256; i++) {
             treg_t *t = &g_threads[i];
@@ -1071,7 +1290,9 @@ static void *profiler(void *arg)
             if (i == 0) { prof_add_tab(g_prof_main, f); main_act++; }
         }
         pthread_mutex_unlock(&g_slot_mu);
-        if (w64_now_ns() - last > 30000000000ull) {
+        /* Dump (incl. the [sys] /proc+sysfs snapshot) also spaces under
+         * heat, capped at 60 s so evidence is at most 2x late. */
+        if (w64_now_ns() - last > (telem_mult >= 4 ? 60000000000ull : 30000000000ull)) {
             last = w64_now_ns();
             uint64_t top[20] = { 0 }, topn[20] = { 0 };
             for (int h = 0; h < PROF_N; h++) {
@@ -1087,8 +1308,9 @@ static void *profiler(void *arg)
             if (cur_jit > 0 && cur_jit == prev_jit) flat_jit_windows++;
             else flat_jit_windows = 0;
             prev_jit = cur_jit;
-            w64_log("[prof] %llu active / %llu total samples (%d live threads)",
-                    (unsigned long long)active, (unsigned long long)total, g_live_threads);
+            w64_log("[prof] %llu active / %llu total samples (%d live threads)%s",
+                    (unsigned long long)active, (unsigned long long)total, g_live_threads,
+                    telem_mult > 1 ? " telem_spaced=1" : "");
             for (int i = 0; i < g_nthreads && i < 256; i++) {
                 if (thr_tot[i] && thr_act[i] * 10 >= thr_tot[i])
                     w64_log("[prof-thr] idx=%d tid=%#llx active=%llu/%llu (%.0f%%)",

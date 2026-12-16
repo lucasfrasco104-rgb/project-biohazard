@@ -219,6 +219,7 @@ public class Re7Activity extends SDLActivity {
     static native void nativeSyncCaches();
     static native void nativeSetFpsCap(int cap);
     static native void nativeThermalEvent(int status, int headroomMilli, int userCap, int effectiveCap, boolean adaptive);
+    static native void nativeThermalHeadroom(int headroomMilli);
     static native void nativeMemoryEvent(int trimLevel, long availMb, long thresholdMb, boolean lowMemory);
     static native int nativeGetBootStage();
 
@@ -308,7 +309,12 @@ public class Re7Activity extends SDLActivity {
         // files in jit_cache. Cache cap raised only for this opt-in mode.
         nativeSetenv("W64_JIT_PRECOMPILE_ALL", (jitPrecompileAll && !jitCompat) ? "1" : "0");
         nativeSetenv("W64_JIT_PRECOMPILE_WAIT", waitEffective ? "1" : "0");
-        nativeSetenv("W64_JIT_CACHE_MAX_MB", (jitPrecompileAll && !jitCompat) ? "1024" : "256");
+        // Floor 512 (not 256): the complete cache is ~382-400 MiB, so a
+        // 256 cap stranded it above its own limit once precompile-all was
+        // turned off ("cache full (256 MiB), append disabled", 0.5.13-exp
+        // log) and new functions were never persisted. The Rust side also
+        // raises the cap above an existing file (hard ceiling 1024 MiB).
+        nativeSetenv("W64_JIT_CACHE_MAX_MB", (jitPrecompileAll && !jitCompat) ? "1024" : "512");
         nativeSetenv("HP_RES_IDX_FIX", resIdxFix ? "1" : "0");
         nativeSetenv("HP_STUTTER", "1");
         nativeSetenv("HP_GPU_PROF", gpuProf ? "1" : "0");
@@ -1073,6 +1079,12 @@ public class Re7Activity extends SDLActivity {
             };
             pm.addThermalStatusListener(getMainExecutor(), thermalListener);
             scheduleThermalTick();
+            /* Wave5 item 6: headroom can cross 0.85 without a thermal
+             * status change, so poll it for the native aux gate (which
+             * only defers our own background chores; the adaptive cap
+             * policy above is unchanged). API 30+; device is API 36. */
+            if (Build.VERSION.SDK_INT >= 30)
+                thermalHandler.postDelayed(thermalHeadroomPoll, 15000L);
         } catch (Throwable t) {
             Log.w("RE7Recomp", "initThermal failed: " + t);
         }
@@ -1121,6 +1133,21 @@ public class Re7Activity extends SDLActivity {
         int e = thermalPolicy.onStatus(thermalPolicy.status(), SystemClock.uptimeMillis());
         if (applyThermalCap(e)) logThermal(thermalPolicy.status(), true);
         scheduleThermalTick();
+    };
+
+    private final Runnable thermalHeadroomPoll = new Runnable() {
+        @Override public void run() {
+            if (thermalPolicy == null || thermalHandler == null) return;
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    float h = pm.getThermalHeadroom(0);
+                    if (!Float.isNaN(h))
+                        nativeThermalHeadroom(Math.round(h * 1000f));
+                }
+            } catch (Throwable ignored) { }
+            thermalHandler.postDelayed(this, 15000L);
+        }
     };
 
     private void scheduleThermalTick() {
@@ -1188,7 +1215,10 @@ public class Re7Activity extends SDLActivity {
             catch (Throwable ignored) { }
             backCallback = null;
         }
-        if (thermalHandler != null) thermalHandler.removeCallbacks(thermalTick);
+        if (thermalHandler != null) {
+            thermalHandler.removeCallbacks(thermalTick);
+            thermalHandler.removeCallbacks(thermalHeadroomPoll);
+        }
         if (thermalListener != null) {
             try {
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);

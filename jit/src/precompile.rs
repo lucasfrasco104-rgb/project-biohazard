@@ -84,6 +84,22 @@
 //! - Kill-switches: `W64_JIT_PRECOMPILE=0` (or the launcher toggle, which
 //!   also forces off in JIT Compat), `W64_JIT_PRECOMPILE_CAP` for the
 //!   function cap. Cache format is unchanged.
+//! - Compile backpressure (`HP_COMPILE_BACKPRESSURE=0` disables, restoring
+//!   the duty cycle above exactly): the duty cycle alone keeps the full
+//!   .pdata sweep at half duty through heavy gameplay (8-13 fps in the
+//!   house area) and the manifest sweep at half duty whenever presents
+//!   crawl, loading or not. Backpressure defers this speculative work
+//!   only -- demand JIT compilation is never deferred, the game is
+//!   waiting on it. Signal is the existing phase fps estimate (presents
+//!   fed every ~2 s by the host, no new hot-path measurement): below
+//!   20 fps sustained 4 s, after 1800 presents (loading crawl before
+//!   that is exactly when precompilation pays), workers pause for at
+//!   most 12 s, then one worker drips at quarter duty for 4 s so
+//!   progress is guaranteed, repeating while frames stay slow. Release
+//!   needs >=23 fps sustained 2 s (hysteresis band 20-23), and pause /
+//!   wait-hold / pre-present states never engage. Transitions and
+//!   totals are logged as `[backpressure]` plus `bp_*` fields on the
+//!   `[jit-pre]` progress/end lines.
 
 use crate::cache;
 use crate::decoder::MappedPe;
@@ -206,6 +222,267 @@ fn current_duty() -> Duty {
 
 fn resumed_after_park() -> bool {
     phase().ever_parked.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Compile backpressure: defer speculative background compilation while
+// frames are slow (see module doc). Pure state machine, fed by worker 0
+// from the existing phase signal; other workers read the atomic mode.
+// Demand compilation never consults this.
+// ---------------------------------------------------------------------------
+
+/// Presents before backpressure may engage. Below this the game is
+/// still in menu/loading, where a crawling present rate is the loading
+/// window precompilation exists to overlap, not heavy gameplay.
+const BP_MIN_PRESENTS: u64 = 1800;
+const BP_ENGAGE_FPS_X10: u64 = 200; // engage below 20.0 fps ...
+const BP_RELEASE_FPS_X10: u64 = 230; // ... release at >= 23.0 fps (hysteresis)
+const BP_ENGAGE_SUSTAIN_MS: u64 = 4_000;
+const BP_RELEASE_SUSTAIN_MS: u64 = 2_000;
+/// Deferral ceiling: a pause never lasts longer than this before a
+/// drip window guarantees minimum progress, however slow frames stay.
+const BP_PAUSE_MAX_MS: u64 = 12_000;
+const BP_DRIP_MS: u64 = 4_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BpMode {
+    Off,
+    Pause, // all workers parked
+    Drip,  // worker 0 at quarter duty, others parked
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BpTransition {
+    None,
+    Engaged,  // Off/Drip -> Pause (slow frames)
+    Drip,     // Pause -> Drip (deferral ceiling reached)
+    Released, // Pause/Drip -> Off (fps recovered or blocked state)
+}
+
+struct BpMachine {
+    mode: BpMode,
+    mode_since_ms: u64,
+    low_since_ms: Option<u64>,
+    high_since_ms: Option<u64>,
+    last_ms: Option<u64>,
+    pauses: u64,
+    drips: u64,
+    releases: u64,
+    paused_ms: u64,
+}
+
+impl BpMachine {
+    fn new() -> Self {
+        BpMachine {
+            mode: BpMode::Off,
+            mode_since_ms: 0,
+            low_since_ms: None,
+            high_since_ms: None,
+            last_ms: None,
+            pauses: 0,
+            drips: 0,
+            releases: 0,
+            paused_ms: 0,
+        }
+    }
+
+    /// `fps_x10` is the phase estimate (None = unknown yet). `blocked`
+    /// covers paused / wait-hold / pre-`BP_MIN_PRESENTS`: backpressure
+    /// never engages there, and releases immediately if it was on.
+    fn update(
+        &mut self,
+        now_ms: u64,
+        fps_x10: Option<u64>,
+        blocked: bool,
+    ) -> (BpMode, BpTransition) {
+        // Clock is per-run elapsed; a re-init starts a new run at 0.
+        // Reset the timers (counters stay cumulative) instead of
+        // wedging in Pause until the new clock catches up.
+        if let Some(last) = self.last_ms {
+            if now_ms < last {
+                self.mode = BpMode::Off;
+                self.mode_since_ms = now_ms;
+                self.low_since_ms = None;
+                self.high_since_ms = None;
+            }
+        }
+        if self.mode == BpMode::Pause {
+            if let Some(last) = self.last_ms {
+                self.paused_ms += now_ms.saturating_sub(last);
+            }
+        }
+        self.last_ms = Some(now_ms);
+        if blocked {
+            self.low_since_ms = None;
+            self.high_since_ms = None;
+            if self.mode != BpMode::Off {
+                self.mode = BpMode::Off;
+                self.mode_since_ms = now_ms;
+                self.releases += 1;
+                return (self.mode, BpTransition::Released);
+            }
+            return (self.mode, BpTransition::None);
+        }
+        // Release check first in Pause/Drip so a recovered frame rate
+        // wins over the pause/drip cycle timers.
+        if self.mode != BpMode::Off {
+            match fps_x10 {
+                Some(f) if f >= BP_RELEASE_FPS_X10 => {
+                    let since = *self.high_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= BP_RELEASE_SUSTAIN_MS {
+                        self.mode = BpMode::Off;
+                        self.mode_since_ms = now_ms;
+                        self.low_since_ms = None;
+                        self.high_since_ms = None;
+                        self.releases += 1;
+                        return (self.mode, BpTransition::Released);
+                    }
+                }
+                _ => self.high_since_ms = None,
+            }
+        }
+        match self.mode {
+            BpMode::Off => match fps_x10 {
+                Some(f) if f < BP_ENGAGE_FPS_X10 => {
+                    let since = *self.low_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= BP_ENGAGE_SUSTAIN_MS {
+                        self.mode = BpMode::Pause;
+                        self.mode_since_ms = now_ms;
+                        self.low_since_ms = None;
+                        self.pauses += 1;
+                        return (self.mode, BpTransition::Engaged);
+                    }
+                }
+                _ => self.low_since_ms = None,
+            },
+            BpMode::Pause => {
+                if now_ms.saturating_sub(self.mode_since_ms) >= BP_PAUSE_MAX_MS {
+                    self.mode = BpMode::Drip;
+                    self.mode_since_ms = now_ms;
+                    self.drips += 1;
+                    return (self.mode, BpTransition::Drip);
+                }
+            }
+            BpMode::Drip => {
+                if now_ms.saturating_sub(self.mode_since_ms) >= BP_DRIP_MS {
+                    self.mode = BpMode::Pause;
+                    self.mode_since_ms = now_ms;
+                    self.pauses += 1;
+                    return (self.mode, BpTransition::Engaged);
+                }
+            }
+        }
+        (self.mode, BpTransition::None)
+    }
+}
+
+fn bp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("HP_COMPILE_BACKPRESSURE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+struct BpShared {
+    machine: Mutex<BpMachine>,
+    mode: AtomicU64, // 0=Off 1=Pause 2=Drip, for workers other than 0
+    deferred_slices: AtomicU64,
+}
+
+fn bp_shared() -> &'static BpShared {
+    static BP: OnceLock<BpShared> = OnceLock::new();
+    BP.get_or_init(|| BpShared {
+        machine: Mutex::new(BpMachine::new()),
+        mode: AtomicU64::new(0),
+        deferred_slices: AtomicU64::new(0),
+    })
+}
+
+fn bp_mode() -> BpMode {
+    match bp_shared().mode.load(Ordering::Relaxed) {
+        1 => BpMode::Pause,
+        2 => BpMode::Drip,
+        _ => BpMode::Off,
+    }
+}
+
+/// Worker 0 only, once per outer loop iteration (8-250 ms cadence, off
+/// the frame path): advance the state machine from the phase signal
+/// and publish the mode. Transition logs are rate-limited by
+/// construction (sustain + cycle timers keep them >=2 s apart).
+fn bp_poll(run: &Run, wait_hold: bool) -> BpMode {
+    if !bp_enabled() {
+        return BpMode::Off;
+    }
+    let ph = phase();
+    let presents = ph.presents.load(Ordering::Relaxed);
+    let fps_raw = ph.fps_x10.load(Ordering::Relaxed);
+    let fps_x10 = if fps_raw == u64::MAX { None } else { Some(fps_raw) };
+    let blocked = ph.paused.load(Ordering::Relaxed) || wait_hold || presents < BP_MIN_PRESENTS;
+    let now_ms = run.start.elapsed().as_millis() as u64;
+    let shared = bp_shared();
+    let (mode, transition, pauses, drips, releases, paused_ms) = {
+        let mut m = shared.machine.lock().unwrap();
+        let (mode, transition) = m.update(now_ms, fps_x10, blocked);
+        (mode, transition, m.pauses, m.drips, m.releases, m.paused_ms)
+    };
+    shared.mode.store(
+        match mode {
+            BpMode::Off => 0,
+            BpMode::Pause => 1,
+            BpMode::Drip => 2,
+        },
+        Ordering::Relaxed,
+    );
+    if transition != BpTransition::None {
+        let fps_txt = match fps_x10 {
+            Some(f) => format!("{:.1}", f as f64 / 10.0),
+            None => "n/a".to_string(),
+        };
+        eprintln!(
+            "[backpressure] state={} reason={} fps={} presents={} pauses={} drips={} releases={} paused_total_ms={} deferred_slices={}",
+            match mode {
+                BpMode::Off => "off",
+                BpMode::Pause => "pause",
+                BpMode::Drip => "drip",
+            },
+            match transition {
+                BpTransition::Engaged => "slow_frame",
+                BpTransition::Drip => "deferral_ceiling",
+                BpTransition::Released => {
+                    if blocked { "blocked_state" } else { "fps_recovered" }
+                }
+                BpTransition::None => "-",
+            },
+            fps_txt,
+            presents,
+            pauses,
+            drips,
+            releases,
+            paused_ms,
+            shared.deferred_slices.load(Ordering::Relaxed),
+        );
+    }
+    mode
+}
+
+/// (pauses, drips, releases, paused_ms, deferred_slices) for the
+/// `[jit-pre]` progress/end lines.
+fn bp_stats() -> (u64, u64, u64, u64, u64) {
+    if !bp_enabled() {
+        return (0, 0, 0, 0, 0);
+    }
+    let shared = bp_shared();
+    let m = shared.machine.lock().unwrap();
+    (
+        m.pauses,
+        m.drips,
+        m.releases,
+        m.paused_ms,
+        shared.deferred_slices.load(Ordering::Relaxed),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -684,8 +961,9 @@ impl Run {
             let mut last = self.last_progress_write.lock().unwrap();
             *last = Some(Instant::now());
         }
+        let (bp_pauses, bp_drips, bp_releases, bp_paused_ms, bp_deferred) = bp_stats();
         eprintln!(
-            "[jit-pre] {tag} mode={} processed={}/{} ({:.1}%) sweep_phase={} queue_done={}/{} t={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={} presents={} phase={}",
+            "[jit-pre] {tag} mode={} processed={}/{} ({:.1}%) sweep_phase={} queue_done={}/{} t={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={} presents={} phase={} bp_pauses={} bp_drips={} bp_releases={} bp_paused_ms={} bp_deferred={}",
             if self.mode_all { "all_pdata" } else { "manifest" },
             processed, self.entries, pct, sweep_phase,
             self.processed.load(Ordering::Relaxed).min(self.queue.total), self.queue.total,
@@ -713,6 +991,7 @@ impl Run {
                     Duty::Paused | Duty::Background => "background",
                 }
             },
+            bp_pauses, bp_drips, bp_releases, bp_paused_ms, bp_deferred,
         );
     }
 }
@@ -786,7 +1065,7 @@ fn worker(
     let placement = pin_little_and_nice();
     if thread_idx == 0 {
         eprintln!(
-            "[jit-pre] start mode={} source={} entries={} resume_next={} queue_total={} verify_only={} threads={} cap={} {} duty={}",
+            "[jit-pre] start mode={} source={} entries={} resume_next={} queue_total={} verify_only={} threads={} cap={} {} duty={} backpressure={}",
             if run.mode_all { "all_pdata" } else { "manifest" },
             run.manifest_name,
             run.entries,
@@ -797,6 +1076,7 @@ fn worker(
             run.cap_funcs,
             placement,
             if run.mode_all { "little_half_gameplay_quarter_background" } else { "phase" },
+            if bp_enabled() { "on(HP_COMPILE_BACKPRESSURE)" } else { "off" },
         );
     }
     let mut batch: Vec<StagedFn> = Vec::new();
@@ -809,6 +1089,8 @@ fn worker(
     let mut chunk_idx = 0usize;
     let mut chunk_end = 0usize;
     let mut claimed_chunk: Vec<u64> = Vec::new();
+    // Backpressure park unclaims the in-flight chunk (see below).
+    let mut bp_unclaimed = false;
     let mut exhausted = false;
 
     let flush = |batch: &mut Vec<StagedFn>, batch_bytes: &mut usize| -> bool {
@@ -873,6 +1155,7 @@ fn worker(
             run.request_stop("func_cap");
             break;
         }
+        let wait_hold = run.wait_hold_active();
         let duty = if run.mode_all {
             if phase().paused.load(Ordering::Relaxed) {
                 // Opted-in sweep keeps cooking in background on one
@@ -880,9 +1163,7 @@ fn worker(
                 // forever; if Android kills the process anyway, the
                 // checkpoint + verification pass make it resumable.
                 Duty::Background
-            } else if phase().presents.load(Ordering::Relaxed) == 0
-                || run.wait_hold_active()
-            {
+            } else if phase().presents.load(Ordering::Relaxed) == 0 || wait_hold {
                 Duty::Full
             } else {
                 Duty::Half
@@ -890,6 +1171,34 @@ fn worker(
         } else {
             current_duty()
         };
+        // Compile backpressure (speculative work only): worker 0
+        // advances the state machine, the rest read the published mode.
+        let bp = if thread_idx == 0 {
+            bp_poll(&run, wait_hold)
+        } else {
+            bp_mode()
+        };
+        if bp == BpMode::Pause || (bp == BpMode::Drip && thread_idx > 0) {
+            if !flush(&mut batch, &mut batch_bytes) {
+                break;
+            }
+            // A pause can last 12 s; do not sit on a claimed chunk for
+            // that long. If the process dies while parked, the claimed
+            // set would skip this chunk's uncompiled remainder next
+            // session. Unclaim + checkpoint now, re-claim on resume
+            // (the claim-ahead checkpoint is rewritten before any
+            // further compiling, so poison protection is unchanged).
+            if run.missing_mode && !claimed_chunk.is_empty() && !bp_unclaimed {
+                run.unclaim_vas(&claimed_chunk);
+                let _ = run.checkpoint(run.next.load(Ordering::Relaxed).min(run.queue.total));
+                bp_unclaimed = true;
+            }
+            bp_shared()
+                .deferred_slices
+                .fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         match duty {
             Duty::Paused | Duty::Parked => {
                 if !flush(&mut batch, &mut batch_bytes) {
@@ -933,6 +1242,17 @@ fn worker(
             _ => {}
         }
 
+        if bp_unclaimed {
+            // Resuming after a backpressure park: re-claim the chunk
+            // and persist the claim before compiling any of it.
+            run.claim_vas(&claimed_chunk);
+            bp_unclaimed = false;
+            if run.mode_all && !run.checkpoint(chunk_end) {
+                eprintln!("[jit-pre] checkpoint write failed; stopping full precompile");
+                run.request_stop("checkpoint_failed");
+                break;
+            }
+        }
         // One compile slice (<=8 ms of compilation), then duty sleep.
         let slice_start = Instant::now();
         loop {
@@ -1030,16 +1350,23 @@ fn worker(
         if duty != Duty::Background {
             was_background = false;
         }
-        match duty {
-            Duty::Half => {
-                std::thread::sleep(Duration::from_millis(SLICE_MS));
-                active += Duration::from_millis(SLICE_MS);
+        if bp == BpMode::Drip {
+            // Drip window: worker 0 only, quarter duty, so deferred
+            // work always makes minimum progress.
+            std::thread::sleep(Duration::from_millis(SLICE_MS * 3));
+            active += Duration::from_millis(SLICE_MS * 3);
+        } else {
+            match duty {
+                Duty::Half => {
+                    std::thread::sleep(Duration::from_millis(SLICE_MS));
+                    active += Duration::from_millis(SLICE_MS);
+                }
+                Duty::Background => {
+                    std::thread::sleep(Duration::from_millis(SLICE_MS * 3));
+                    active += Duration::from_millis(SLICE_MS * 3);
+                }
+                _ => {}
             }
-            Duty::Background => {
-                std::thread::sleep(Duration::from_millis(SLICE_MS * 3));
-                active += Duration::from_millis(SLICE_MS * 3);
-            }
-            _ => {}
         }
     }
     let _ = flush(&mut batch, &mut batch_bytes);
@@ -1074,7 +1401,7 @@ fn worker(
             .unwrap()
             .unwrap_or("queue_empty");
         eprintln!(
-            "[jit-pre] end reason={reason} mode={} processed={}/{} elapsed={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={}",
+            "[jit-pre] end reason={reason} mode={} processed={}/{} elapsed={}s published={} dup_dropped={} skip_cached={} decode_err={} compile_err={} cache_failed={} bytes={} cpu_ms={} publish_max_ms={:.2} demand_compiled={} demand_lock_wait_max_ms={:.2} demand_lock_wait_over5ms={} bp_pauses={} bp_drips={} bp_releases={} bp_paused_ms={} bp_deferred={}",
             if run.mode_all { "all_pdata" } else { "manifest" },
             run.display_progress().0,
             run.entries,
@@ -1091,6 +1418,7 @@ fn worker(
             eng.compiled_count.load(Ordering::Relaxed),
             eng.demand_lock_wait_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
             eng.demand_lock_wait_over5ms.load(Ordering::Relaxed),
+            bp_stats().0, bp_stats().1, bp_stats().2, bp_stats().3, bp_stats().4,
         );
     }
 }
@@ -1674,5 +2002,86 @@ mod tests {
             CompleteDecision::Sweep(_) => {}
             _ => panic!("claimed must not account for a real hole"),
         }
+    }
+
+    #[test]
+    fn backpressure_engages_only_after_sustained_slow_frames() {
+        let mut m = BpMachine::new();
+        // Unknown fps never engages.
+        assert_eq!(m.update(0, None, false), (BpMode::Off, BpTransition::None));
+        // 12 fps: sustain window must elapse first.
+        assert_eq!(m.update(1_000, Some(120), false).0, BpMode::Off);
+        assert_eq!(m.update(4_999, Some(120), false).0, BpMode::Off);
+        assert_eq!(
+            m.update(5_000, Some(120), false),
+            (BpMode::Pause, BpTransition::Engaged)
+        );
+        assert_eq!(m.pauses, 1);
+    }
+
+    #[test]
+    fn backpressure_hysteresis_band_neither_engages_nor_releases() {
+        let mut m = BpMachine::new();
+        // 21 fps is inside the 20-23 band: no engage however long.
+        m.update(0, Some(210), false);
+        assert_eq!(m.update(60_000, Some(210), false).0, BpMode::Off);
+        // Engage at 10 fps, then 21 fps must not release.
+        m.update(61_000, Some(100), false);
+        assert_eq!(m.update(65_000, Some(100), false).0, BpMode::Pause);
+        assert_eq!(m.update(70_000, Some(210), false).0, BpMode::Pause);
+        // 25 fps releases only after the release sustain.
+        assert_eq!(m.update(71_000, Some(250), false).0, BpMode::Pause);
+        assert_eq!(
+            m.update(73_000, Some(250), false),
+            (BpMode::Off, BpTransition::Released)
+        );
+        assert_eq!(m.releases, 1);
+    }
+
+    #[test]
+    fn backpressure_pause_is_bounded_by_drip_progress() {
+        let mut m = BpMachine::new();
+        m.update(0, Some(80), false);
+        assert_eq!(m.update(4_000, Some(80), false).0, BpMode::Pause);
+        // Still 8 fps at the deferral ceiling: drip, not forever-pause.
+        assert_eq!(m.update(15_999, Some(80), false).0, BpMode::Pause);
+        assert_eq!(
+            m.update(16_000, Some(80), false),
+            (BpMode::Drip, BpTransition::Drip)
+        );
+        assert_eq!(m.paused_ms, 12_000);
+        // Drip window ends back in Pause while frames stay slow.
+        assert_eq!(m.update(19_999, Some(80), false).0, BpMode::Drip);
+        assert_eq!(
+            m.update(20_000, Some(80), false),
+            (BpMode::Pause, BpTransition::Engaged)
+        );
+        assert_eq!((m.pauses, m.drips), (2, 1));
+    }
+
+    #[test]
+    fn backpressure_blocked_state_never_engages_and_releases() {
+        let mut m = BpMachine::new();
+        // Blocked (paused / wait-hold / loading presents): no engage.
+        m.update(0, Some(50), true);
+        assert_eq!(m.update(60_000, Some(50), true).0, BpMode::Off);
+        // Engage, then entering a blocked state releases immediately.
+        m.update(61_000, Some(50), false);
+        assert_eq!(m.update(65_000, Some(50), false).0, BpMode::Pause);
+        assert_eq!(
+            m.update(66_000, Some(50), true),
+            (BpMode::Off, BpTransition::Released)
+        );
+    }
+
+    #[test]
+    fn backpressure_clock_reset_on_reinit_does_not_wedge() {
+        let mut m = BpMachine::new();
+        m.update(100_000, Some(80), false);
+        assert_eq!(m.update(104_000, Some(80), false).0, BpMode::Pause);
+        // New run clock starts near 0: timers reset, counters kept.
+        assert_eq!(m.update(10, Some(80), false).0, BpMode::Off);
+        assert_eq!(m.pauses, 1);
+        assert_eq!(m.update(4_010, Some(80), false).0, BpMode::Pause);
     }
 }

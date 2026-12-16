@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 #include "hp_dxvk_api.h"
+#include "../runtime/src/hp_spike_prof.h"
+#include "../runtime/src/hp_wave10.h" /* wave10 item 7: gradual cold-entry expiry */
 
 #ifdef HP_DXVK_PLUGIN
 static hp_host_api_t g_host;
@@ -158,9 +160,75 @@ static bool trace_on() {
     return on > 0;
 }
 static bool tr_now() { return trace_on() && (long)g_frame >= g_tr_first && (long)g_frame <= g_tr_last; }
-struct Mem { const uint8_t* p = nullptr; size_t n = 0; std::vector<uint8_t> copy; };
+struct Mem { const uint8_t* p = nullptr; size_t n = 0; std::vector<uint8_t> copy;
+             uint64_t touch_frame = 0; }; /* wave10 item 7: last present that used it */
 static std::mutex g_tr_mu;
 static std::unordered_map<void*, Mem> g_mem;      // buffer -> CPU-side contents
+/* Wave10 item 7 (HP_COLD_EXPIRE=0 disables): g_mem is our own diagnostic
+ * trace cache (populated only once HP_D3DTRACE classification ran) and
+ * entries were never erased, so buffer copies accumulated all session.
+ * Cold entries now expire gradually: bounded scan/erase/byte budget per
+ * sweep, only when the map is large and only with frame slack (never in
+ * a dt peak), try-lock so the present thread never waits on trace work.
+ * Erasing loses only a trace hash ("?" until the next Map/Update
+ * repopulates); the game never reads this map. JIT/DXVK/guest/save
+ * state is not in here and is never touched. */
+static void hp_w10_cold_sweep(uint64_t now_frame, int slack) {
+    static int on = -1;
+    if (on < 0) on = hp_w10_env_on("HP_COLD_EXPIRE") ? 1 : 0;
+    if (!on || slack != 1) return;
+    std::unique_lock<std::mutex> l(g_tr_mu, std::try_to_lock);
+    if (!l.owns_lock() || g_mem.empty()) return;
+    /* First pass (bounded): total copy bytes of the scanned window and
+     * cold candidates. If the map has < HP_W10_COLD_MIN_ENTRIES the
+     * window covers it whole, so the byte total is exact. */
+    hp_w10_cold_budget_t bd = {0, 0, 0};
+    uint64_t scanned_bytes = 0;
+    void* cand[HP_W10_COLD_ERASE_CAP * 4];
+    uint64_t cand_bytes[HP_W10_COLD_ERASE_CAP * 4];
+    size_t ncand = 0;
+    for (auto& kv : g_mem) {
+        if (!hp_w10_cold_budget_scan(&bd)) break;
+        scanned_bytes += kv.second.copy.size();
+        if (ncand < sizeof cand / sizeof cand[0] &&
+            hp_w10_cold_entry_expired(now_frame, kv.second.touch_frame)) {
+            cand[ncand] = kv.first;
+            cand_bytes[ncand] = kv.second.copy.size();
+            ncand++;
+        }
+    }
+    if (!hp_w10_cold_sweep_allowed(slack, g_mem.size(), scanned_bytes))
+        return;
+    uint64_t erased_bytes = 0;
+    size_t erased = 0;
+    for (size_t i = 0; i < ncand; i++) {
+        if (!hp_w10_cold_budget_erase(&bd, cand_bytes[i])) continue;
+        auto it = g_mem.find(cand[i]);
+        if (it == g_mem.end()) continue;
+        /* Re-check under the lock: a Map/Update may have refreshed it
+         * between candidate collection and here (same lock, so this is
+         * belt-and-braces against future callers). */
+        if (!hp_w10_cold_entry_expired(now_frame, it->second.touch_frame))
+            continue;
+        erased_bytes += it->second.copy.size();
+        g_mem.erase(it);
+        erased++;
+    }
+    if (!erased) return;
+    static uint64_t tot_erased = 0, tot_bytes = 0, last_log_frame = 0;
+    tot_erased += erased;
+    tot_bytes += erased_bytes;
+    /* Rate-limited telemetry: first sweep, then at most every
+     * HP_W10_COLD_AGE_FRAMES presents. */
+    if (last_log_frame == 0 ||
+        now_frame - last_log_frame >= HP_W10_COLD_AGE_FRAMES) {
+        last_log_frame = now_frame;
+        w64_log("[wave10] cold-expire erased=%llu bytes=%llu KiB left=%zu "
+                "(HP_COLD_EXPIRE=0 off)",
+                (unsigned long long)tot_erased,
+                (unsigned long long)(tot_bytes >> 10), g_mem.size());
+    }
+}
 static uint64_t fnv(const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     uint64_t h = 1469598103934665603ull;
@@ -176,6 +244,7 @@ static size_t buf_size(ID3D11Resource* r) {
 static const uint8_t* mem_of(void* buf, size_t* n) {
     auto it = g_mem.find(buf);
     if (it == g_mem.end()) { *n = 0; return nullptr; }
+    it->second.touch_frame = g_frame; /* wave10 item 7: still hot */
     *n = it->second.n;
     return it->second.copy.empty() ? it->second.p : it->second.copy.data();
 }
@@ -416,7 +485,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
         if (uint32_t(r) == 0 && a[5]) {
             auto* res = reinterpret_cast<ID3D11Resource*>(a[1]);
             size_t n = buf_size(res);
-            if (n) { std::lock_guard<std::mutex> l(g_tr_mu); Mem& m = g_mem[res]; m.p = *reinterpret_cast<uint8_t**>(a[5]); m.n = n; m.copy.clear(); }
+            if (n) { std::lock_guard<std::mutex> l(g_tr_mu); Mem& m = g_mem[res]; m.p = *reinterpret_cast<uint8_t**>(a[5]); m.n = n; m.copy.clear(); m.touch_frame = g_frame; }
         }
         return r;
     }
@@ -427,7 +496,7 @@ extern "C" uint64_t hp_native_trace(int kind, uint64_t fn, const uint64_t* a) {
             std::lock_guard<std::mutex> l(g_tr_mu);
             Mem& m = g_mem[res];
             if (m.copy.size() != n) { m.copy.assign(n, 0); }
-            m.n = n; m.p = nullptr;
+            m.n = n; m.p = nullptr; m.touch_frame = g_frame;
             const D3D11_BOX* box = reinterpret_cast<const D3D11_BOX*>(a[3]);
             size_t lo = box ? box->left : 0, hi = box ? box->right : n;
             if (hi > n) hi = n;
@@ -710,6 +779,59 @@ static uint64_t mono_ns() {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 static uint64_t mono_us() { return mono_ns() / 1000ull; }
+
+/* ---- frame-spike profiler aggregator (HP_SPIKE_PROF=0 kills) ----------
+ * Producers (IO/RemoteStorage/MF, in the main library) add measured
+ * durations here through the backend vtable; thermal/memory/prefetch
+ * state arrives the same way. The Present thread exchanges the
+ * counters every frame and attributes dt: gate (paused/no-surface
+ * wait in hp_wsi_present_begin) + pres (inside DXVK Present: GPU /
+ * presentation wait) + pace (our own fps-cap sleep, intentional) +
+ * cpu (residual: guest main thread + everything not measured above).
+ * io/remote/mf/pipe/susp are sub-measurements that may overlap cpu
+ * (same thread) or run beside it (worker threads), so their shares
+ * are reported next to, not inside, the cpu/pres/pace split.
+ * Log-only: no behaviour, resolution or swapchain change. */
+alignas(64) static std::atomic<uint64_t> g_spk_us[HP_SPIKE_NCAT];
+alignas(64) static std::atomic<uint64_t> g_spk_bytes[HP_SPIKE_NCAT];
+alignas(64) static std::atomic<uint32_t> g_spk_n[HP_SPIKE_NCAT];
+static std::atomic<int> g_spk_th_status{-1}, g_spk_th_headroom{-1}, g_spk_th_cap{-1};
+static std::atomic<int> g_spk_mem_trim{-1}, g_spk_mem_low{0}, g_spk_pf_active{0};
+static std::atomic<uint64_t> g_spk_th_at_us{0}, g_spk_mem_at_us{0};
+static int spike_on() { return hp_spike_prof_on(); }
+static float spike_threshold_ms() {
+    static float thr = -1.0f;
+    if (thr < 0) {
+        const char* e = getenv("HP_SPIKE_MS");
+        thr = (e && *e) ? (float)atof(e) : 100.0f;
+        if (thr < 50.0f) thr = 50.0f;
+        if (thr > 1000.0f) thr = 1000.0f;
+    }
+    return thr;
+}
+extern "C" void hp_spike_add(int cat, uint64_t us, uint64_t bytes) {
+    if (!spike_on() || cat < 0 || cat >= HP_SPIKE_NCAT) return;
+    g_spk_n[cat].fetch_add(1, std::memory_order_relaxed);
+    g_spk_us[cat].fetch_add(us, std::memory_order_relaxed);
+    if (bytes) g_spk_bytes[cat].fetch_add(bytes, std::memory_order_relaxed);
+}
+extern "C" void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap) {
+    if (!spike_on()) return;
+    g_spk_th_status.store(status, std::memory_order_relaxed);
+    g_spk_th_headroom.store(headroom_milli, std::memory_order_relaxed);
+    g_spk_th_cap.store(effective_cap, std::memory_order_relaxed);
+    g_spk_th_at_us.store(mono_us(), std::memory_order_relaxed);
+}
+extern "C" void hp_spike_set_memory(int trim_level, int low_memory) {
+    if (!spike_on()) return;
+    g_spk_mem_trim.store(trim_level, std::memory_order_relaxed);
+    g_spk_mem_low.store(low_memory, std::memory_order_relaxed);
+    g_spk_mem_at_us.store(mono_us(), std::memory_order_relaxed);
+}
+extern "C" void hp_spike_set_prefetch(int active) {
+    if (!spike_on()) return;
+    g_spk_pf_active.store(active ? 1 : 0, std::memory_order_relaxed);
+}
 /* Precision monotonic frame pacer driven by W64_FPS_CAP (or HP_FPS_LIMIT override; 0 = uncapped).
  * Prevents 120 Hz MAILBOX displays from spinning menus/loading at 150-300 fps and heating the SoC,
  * and locks 30 FPS mode to exact 33.33 ms intervals (4x divider on 120 Hz, 2x on 60 Hz).
@@ -794,15 +916,17 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
 #endif
     }
     if (sync_ovr >= 0) sync = (uint32_t)sync_ovr;
-    int st = stutter_on();
+    int st = stutter_on() || spike_on();
     uint64_t pt0 = st ? mono_us() : 0;
     hp_wsi_present_begin();
+    uint64_t pt_gate = st ? mono_us() : 0;
     HRESULT hr;
     if (kind == NK_PRESENT1)
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT, const void*)>(fn)(self, sync, flags, params);
     else
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT)>(fn)(self, sync, flags);
     hp_wsi_present_end();
+    uint64_t pt_pres = st ? mono_us() : 0;
     if (hr == E_FAIL && !hp_wsi_has_window()) {
         /* Surface died while backgrounding: report occluded instead of a fatal
          * E_FAIL so the game survives pause/resume on every backend. The
@@ -845,6 +969,13 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         static int dti = 0;
         static uint32_t bkt[6], w_gp_n, w_cp_n, w_sp_n;
         static uint64_t w_gp_us, w_cp_us, w_sp_us;
+        /* spike-profiler window (same 150f cadence as [stutter]) */
+        static uint64_t w_dt_us, w_cpu_us, w_cpu_other_us, w_pres_us, w_gate_us, w_pace_us;
+        static uint64_t w_cat_us[HP_SPIKE_NCAT], w_cat_bytes[HP_SPIKE_NCAT];
+        static uint32_t w_cat_n[HP_SPIKE_NCAT];
+        static uint32_t w_frames, w_hot, w_pf, w_lowmem, w_spikes, w_spike_hot, w_suppressed;
+        static uint32_t w_dom[8]; /* cpu,pres,gate,io,remote,mf,pipe,susp (dt>=45ms frames) */
+        static const char* const dom_names[8] = { "cpu", "pres", "gate", "io", "remote", "mf", "pipe", "susp" };
         uint32_t gp_n = g_st_gp_n.exchange(0, std::memory_order_relaxed);
         uint64_t gp_us = g_st_gp_us.exchange(0, std::memory_order_relaxed);
         uint32_t cp_n = g_st_cp_n.exchange(0, std::memory_order_relaxed);
@@ -852,12 +983,71 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         uint32_t sp_n = g_st_sp_n.exchange(0, std::memory_order_relaxed);
         uint64_t sp_us = g_st_sp_us.exchange(0, std::memory_order_relaxed);
         w_gp_n += gp_n; w_gp_us += gp_us; w_cp_n += cp_n; w_cp_us += cp_us; w_sp_n += sp_n; w_sp_us += sp_us;
+        uint32_t cat_n[HP_SPIKE_NCAT]; uint64_t cat_us[HP_SPIKE_NCAT], cat_bytes[HP_SPIKE_NCAT];
+        for (int i = 0; i < HP_SPIKE_NCAT; i++) {
+            cat_n[i] = g_spk_n[i].exchange(0, std::memory_order_relaxed);
+            cat_us[i] = g_spk_us[i].exchange(0, std::memory_order_relaxed);
+            cat_bytes[i] = g_spk_bytes[i].exchange(0, std::memory_order_relaxed);
+            w_cat_n[i] += cat_n[i]; w_cat_us[i] += cat_us[i]; w_cat_bytes[i] += cat_bytes[i];
+        }
         if (prev_t) {
-            float dt = (float)(pt1 - prev_t) / 1000.0f;
-            float pr = (float)(pt1 - pt0) / 1000.0f;
+            uint64_t dt_us = pt1 - prev_t;
+            float dt = (float)dt_us / 1000.0f;
+            float pr = (float)(pt1 - pt0) / 1000.0f; /* legacy pres= (incl. pace) */
+            uint64_t gate_us = pt_gate - pt0;
+            uint64_t pres_us = pt_pres - pt_gate;
+            uint64_t pace_us = pt1 - pt_pres;
+            uint64_t cpu_us = dt_us > gate_us + pres_us + pace_us
+                                  ? dt_us - gate_us - pres_us - pace_us : 0;
+            uint64_t sub_us = cat_us[HP_SPIKE_IO] + cat_us[HP_SPIKE_REMOTE] + cat_us[HP_SPIKE_MF];
+            uint64_t cpu_other_us = cpu_us > sub_us ? cpu_us - sub_us : 0;
+            uint64_t pipe_us = gp_us + cp_us;
             int bi = dt < 20 ? 0 : dt < 30 ? 1 : dt < 45 ? 2 : dt < 80 ? 3 : dt < 150 ? 4 : 5;
             bkt[bi]++;
-            if (dt >= 250.0f) {
+            int th_status = g_spk_th_status.load(std::memory_order_relaxed);
+            int hot = th_status >= 2; /* moderate+ */
+            int pf = g_spk_pf_active.load(std::memory_order_relaxed);
+            int lowmem = g_spk_mem_low.load(std::memory_order_relaxed);
+            w_frames++; w_dt_us += dt_us; w_cpu_us += cpu_us; w_cpu_other_us += cpu_other_us;
+            w_pres_us += pres_us; w_gate_us += gate_us; w_pace_us += pace_us;
+            if (hot) w_hot++;
+            if (pf) w_pf++;
+            if (lowmem) w_lowmem++;
+            /* dominant bucket for slow frames; pace excluded (cap sleep) */
+            uint64_t dom_v[8] = { cpu_other_us, pres_us, gate_us, cat_us[HP_SPIKE_IO],
+                                  cat_us[HP_SPIKE_REMOTE], cat_us[HP_SPIKE_MF], pipe_us, sp_us };
+            int dom = 0;
+            for (int i = 1; i < 8; i++) if (dom_v[i] > dom_v[dom]) dom = i;
+            if (dt >= 45.0f) w_dom[dom]++;
+            if (spike_on()) {
+                if (dt >= spike_threshold_ms()) {
+                    w_spikes++;
+                    if (hot) w_spike_hot++;
+                    /* rate-limit: at most 1 line / 2 s, 200 per session;
+                     * suppressed spikes are counted in [spike-prof] */
+                    static uint64_t last_spike_log_us = 0;
+                    static int spike_logged = 0;
+                    if (spike_logged < 200 && pt1 - last_spike_log_us >= 2000000ull) {
+                        spike_logged++;
+                        last_spike_log_us = pt1;
+                        int th_hr = g_spk_th_headroom.load(std::memory_order_relaxed);
+                        uint64_t th_at = g_spk_th_at_us.load(std::memory_order_relaxed);
+                        w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | cpu=%.1f gate=%.1f pace=%.1f io=%u(%.1fms,%.2fMiB) remote=%u(%.1fms) mf=%u(%.1fms) gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms) dom=%s th=%d/hr=%.2f/cap=%d(age=%.0fs) mem=trim%d/low%d pf=%d",
+                                n, dt, pres_us / 1000.0, sync, cpu_us / 1000.0, gate_us / 1000.0,
+                                pace_us / 1000.0, cat_n[HP_SPIKE_IO], cat_us[HP_SPIKE_IO] / 1000.0,
+                                cat_bytes[HP_SPIKE_IO] / 1048576.0, cat_n[HP_SPIKE_REMOTE],
+                                cat_us[HP_SPIKE_REMOTE] / 1000.0, cat_n[HP_SPIKE_MF],
+                                cat_us[HP_SPIKE_MF] / 1000.0, gp_n, gp_us / 1000.0, cp_n,
+                                cp_us / 1000.0, sp_n, sp_us / 1000.0, dom_names[dom], th_status,
+                                th_hr >= 0 ? th_hr / 1000.0 : -1.0,
+                                g_spk_th_cap.load(std::memory_order_relaxed),
+                                th_at ? (pt1 - th_at) / 1000000.0 : -1.0,
+                                g_spk_mem_trim.load(std::memory_order_relaxed), lowmem, pf);
+                    } else {
+                        w_suppressed++;
+                    }
+                }
+            } else if (dt >= 250.0f) {
                 static int spk = 0;
                 if (spk++ < 50)
                     w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms)",
@@ -866,12 +1056,54 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             dts[dti++] = dt;
             if (dti == 150) {
                 std::sort(dts, dts + 150);
-                w64_log("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
-                        sync, dts[75], dts[142], dts[148], dts[149], bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
-                        w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
+                if (stutter_on())
+                    w64_log("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
+                            sync, dts[75], dts[142], dts[148], dts[149], bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
+                            w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
+                if (spike_on() && w_dt_us) {
+                    /* shares of window dt; io/remote/mf/pipe/susp may
+                     * overlap cpu, so shares need not sum to 100 */
+                    double inv = 100.0 / (double)w_dt_us;
+                    double finv = w_frames ? 100.0 / (double)w_frames : 0.0;
+                    w64_log("[spike-prof] 150f dt=%.0fms share%% cpu=%.1f(cpu_other=%.1f io=%.1f remote=%.1f mf=%.1f) pres=%.1f gate=%.1f pace=%.1f pipe=%.1f susp=%.1f | io=%u(%.1fMiB) remote=%u mf=%u | dom45 cpu:%u pres:%u gate:%u io:%u remote:%u mf:%u pipe:%u susp:%u | spikes=%u(hot=%u suppressed=%u) th_hot=%.0f%% pf=%.0f%% lowmem=%.0f%% th=%d",
+                            w_dt_us / 1000.0, w_cpu_us * inv, w_cpu_other_us * inv,
+                            w_cat_us[HP_SPIKE_IO] * inv, w_cat_us[HP_SPIKE_REMOTE] * inv,
+                            w_cat_us[HP_SPIKE_MF] * inv, w_pres_us * inv, w_gate_us * inv,
+                            w_pace_us * inv, (w_gp_us + w_cp_us) * inv, w_sp_us * inv,
+                            w_cat_n[HP_SPIKE_IO], w_cat_bytes[HP_SPIKE_IO] / 1048576.0,
+                            w_cat_n[HP_SPIKE_REMOTE], w_cat_n[HP_SPIKE_MF],
+                            w_dom[0], w_dom[1], w_dom[2], w_dom[3], w_dom[4], w_dom[5],
+                            w_dom[6], w_dom[7], w_spikes, w_spike_hot, w_suppressed,
+                            w_hot * finv, w_pf * finv, w_lowmem * finv,
+                            g_spk_th_status.load(std::memory_order_relaxed));
+                }
                 dti = 0; std::memset(bkt, 0, sizeof bkt);
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
+                w_dt_us = w_cpu_us = w_cpu_other_us = w_pres_us = w_gate_us = w_pace_us = 0;
+                std::memset(w_cat_us, 0, sizeof w_cat_us);
+                std::memset(w_cat_bytes, 0, sizeof w_cat_bytes);
+                std::memset(w_cat_n, 0, sizeof w_cat_n);
+                std::memset(w_dom, 0, sizeof w_dom);
+                w_frames = w_hot = w_pf = w_lowmem = w_spikes = w_spike_hot = w_suppressed = 0;
             }
+        }
+        /* Wave10 item 7: gradual cold expiry of the trace cache, only
+         * on a slow cadence and only with frame slack (dt EMA at or
+         * below 90% of the target period). With HP_STUTTER=0 there is
+         * no dt signal here and expiry simply never runs (fail-open;
+         * both are diagnostics). Present/swapchain behaviour itself
+         * is unchanged. */
+        static uint32_t dt_ema_us = 0;
+        if (prev_t) {
+            uint32_t dt_us = (uint32_t)(pt1 - prev_t);
+            dt_ema_us = dt_ema_us ? (dt_ema_us * 15u + dt_us) / 16u : dt_us;
+        }
+        if (prev_t && n % HP_W10_COLD_SWEEP_FRAMES == 0) {
+            int cap = effective_fps_cap();
+            uint32_t target_us = (cap >= 10 && cap <= 240)
+                                     ? (uint32_t)(1000000 / cap) : 16667u;
+            int slack = dt_ema_us * 10u <= target_us * 9u ? 1 : 0;
+            hp_w10_cold_sweep(n, slack);
         }
         prev_t = pt1;
     }
@@ -931,6 +1163,11 @@ static const hp_dxvk_backend_t g_hp_backend = {
     hp_d3d11_create_device,
     hp_dxgi_create_factory,
     reinterpret_cast<void*>(&hp_native_present),
+    hp_spike_add,
+    hp_spike_set_thermal,
+    hp_spike_set_memory,
+    hp_spike_set_prefetch,
+    hp_stutter_add_susp,
 };
 extern "C" __attribute__((visibility("default"))) const hp_dxvk_backend_t* hp_dxvk_get_backend(void) {
     return &g_hp_backend;

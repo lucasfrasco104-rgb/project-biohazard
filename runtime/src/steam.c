@@ -2,6 +2,9 @@
  * steam.c - steam_api64.dll offline shim for RE Engine (2019) (AppID 418370).
  */
 #include "w64.h"
+#include "hp_spike_prof.h"
+#include "io_cache.h"
+#include "hp_wave13.h"   /* wave13 item 3: save-write invalidation */
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -38,6 +41,155 @@ static void steam_save_path(const char *rel, char *out, size_t cap)
     snprintf(out, cap, "%s/%s", dir, clean[0] ? clean : "unnamed");
 }
 
+
+/* ---- In-memory RemoteStorage read cache ----
+ * Log evidence (0.5.13-exp): the game re-reads data000.bin (~5.4 MB) and
+ * data00-1.bin (~57 KB) from FUSE/emulated storage 6+ times during menu /
+ * continue flow, each time a full fopen+fread of the whole save. Cache the
+ * file bytes in RAM (few slots, capped size) and serve repeats from
+ * memory. Freshness: every hit re-stats the file and compares size+mtime,
+ * so an external change (backup restore, another writer) invalidates the
+ * slot; FileWrite/FileWriteAsync/FileDelete invalidate explicitly.
+ * Race guard: size+mtime (1-second granularity, fixed-size saves) cannot
+ * tell a same-second rewrite apart, so a fill that started before a write
+ * could otherwise insert the old bytes AFTER the writer's invalidation
+ * (no slot existed yet to drop) and resurrect the old save on later hits.
+ * Every invalidation therefore bumps a global generation counter, and a
+ * fill only inserts if the generation is unchanged since before it
+ * stat'ed/read the file; otherwise it serves its snapshot to the caller
+ * (the read raced the write) but caches nothing. */
+#define RS_CACHE_SLOTS 4
+#define RS_CACHE_MAX_BYTES (16u * 1024u * 1024u)
+typedef struct {
+    char     path[1280];
+    uint8_t *data;
+    uint32_t size;
+    int64_t  mtime;
+    uint64_t tick;
+} rs_slot_t;
+static rs_slot_t       g_rs_cache[RS_CACHE_SLOTS];
+static uint64_t        g_rs_tick;
+static uint64_t        g_rs_gen; /* bumped by every invalidation, slot or not */
+static pthread_mutex_t g_rs_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void rs_cache_invalidate(const char *path)
+{
+    pthread_mutex_lock(&g_rs_mu);
+    g_rs_gen++; /* also cancels fills still in flight (no slot to drop yet) */
+    for (int i = 0; i < RS_CACHE_SLOTS; i++) {
+        if (g_rs_cache[i].data && !strcmp(g_rs_cache[i].path, path)) {
+            free(g_rs_cache[i].data);
+            g_rs_cache[i].data = NULL;
+            g_rs_cache[i].path[0] = 0;
+            g_rs_cache[i].size = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_rs_mu);
+}
+
+/* Serve [off, off+want) of `path` into dst. Returns bytes copied, or
+ * (uint32_t)-1 when the file cannot be opened/read at all (caller keeps
+ * its old failure semantics). *hit is set when served from RAM. */
+static uint32_t rs_cache_read(const char *path, uint32_t off, void *dst,
+                              uint32_t want, int *hit)
+{
+    *hit = 0;
+    /* Capture the generation BEFORE stat/fopen/fread: any invalidation
+     * from here on means a write/delete raced this read, and the bytes
+     * below may be the pre-write snapshot. */
+    pthread_mutex_lock(&g_rs_mu);
+    uint64_t gen = g_rs_gen;
+    pthread_mutex_unlock(&g_rs_mu);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return (uint32_t)-1;
+    pthread_mutex_lock(&g_rs_mu);
+    for (int i = 0; i < RS_CACHE_SLOTS; i++) {
+        rs_slot_t *sl = &g_rs_cache[i];
+        if (!sl->data || strcmp(sl->path, path)) continue;
+        if ((off_t)sl->size == st.st_size && sl->mtime == (int64_t)st.st_mtime) {
+            uint32_t avail = off < sl->size ? sl->size - off : 0;
+            uint32_t n = want < avail ? want : avail;
+            if (n) memcpy(dst, sl->data + off, n);
+            sl->tick = ++g_rs_tick;
+            *hit = 1;
+            pthread_mutex_unlock(&g_rs_mu);
+            return n;
+        }
+        /* Stale (size/mtime moved): drop and fall through to disk. */
+        free(sl->data); sl->data = NULL; sl->path[0] = 0; sl->size = 0;
+        break;
+    }
+    pthread_mutex_unlock(&g_rs_mu);
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return (uint32_t)-1;
+    /* Size guard BEFORE narrowing to uint32_t: a >4 GiB file would wrap
+     * under the cap and get truncated into the cache. */
+    if (st.st_size <= 0 || st.st_size > (off_t)RS_CACHE_MAX_BYTES) {
+        /* Too big (or empty) to cache: plain ranged read, old behaviour. */
+        uint32_t n = 0;
+        if (want && fseek(fp, (long)off, SEEK_SET) == 0)
+            n = (uint32_t)fread(dst, 1, want, fp);
+        fclose(fp);
+        return n;
+    }
+    uint32_t fsize = (uint32_t)st.st_size; /* safe: 0 < size <= 16 MiB */
+    uint8_t *buf = (uint8_t *)malloc(fsize);
+    if (!buf) { fclose(fp); return (uint32_t)-1; }
+    uint32_t got = (uint32_t)fread(buf, 1, fsize, fp);
+    fclose(fp);
+    if (got != fsize) { /* shrank mid-read: serve what we got, don't cache */
+        uint32_t avail = off < got ? got - off : 0;
+        uint32_t n = want < avail ? want : avail;
+        if (n) memcpy(dst, buf + off, n);
+        free(buf);
+        return n;
+    }
+    uint32_t avail = off < fsize ? fsize - off : 0;
+    uint32_t n = want < avail ? want : avail;
+    if (n) memcpy(dst, buf + off, n);
+    pthread_mutex_lock(&g_rs_mu);
+    if (gen != g_rs_gen) {
+        /* A write/delete invalidated while this fill was reading: buf may
+         * be the old save. Serve it to this caller only, cache nothing. */
+        pthread_mutex_unlock(&g_rs_mu);
+        free(buf);
+        return n;
+    }
+    /* Dedup: never hold two slots for one path (a stale first match would
+     * shadow a fresh second one in the hit scan). A matching slot means a
+     * concurrent fill already cached these bytes; a mismatching one is
+     * replaced in place. */
+    int victim = -1;
+    for (int i = 0; i < RS_CACHE_SLOTS; i++) {
+        if (!g_rs_cache[i].data || strcmp(g_rs_cache[i].path, path)) continue;
+        if (g_rs_cache[i].size == fsize &&
+            g_rs_cache[i].mtime == (int64_t)st.st_mtime) {
+            g_rs_cache[i].tick = ++g_rs_tick;
+            pthread_mutex_unlock(&g_rs_mu);
+            free(buf);
+            return n;
+        }
+        victim = i;
+        break;
+    }
+    if (victim < 0) {
+        victim = 0;
+        for (int i = 0; i < RS_CACHE_SLOTS; i++) {
+            if (!g_rs_cache[i].data) { victim = i; break; }
+            if (g_rs_cache[i].tick < g_rs_cache[victim].tick) victim = i;
+        }
+    }
+    free(g_rs_cache[victim].data);
+    snprintf(g_rs_cache[victim].path, sizeof g_rs_cache[victim].path, "%s", path);
+    g_rs_cache[victim].data = buf;
+    g_rs_cache[victim].size = fsize;
+    g_rs_cache[victim].mtime = (int64_t)st.st_mtime;
+    g_rs_cache[victim].tick = ++g_rs_tick;
+    pthread_mutex_unlock(&g_rs_mu);
+    return n;
+}
+
 const char *w64_current_hostfn(void);
 
 static int steam_fake(void)
@@ -53,7 +205,7 @@ static void SteamInternal_SteamAPI_Init_(CPU *c)
     RET(steam_fake() ? 0 : 2);
 }
 static void SteamAPI_GetHSteamUser_(CPU *c) { RET(1); }
-static void SteamAPI_Shutdown_(CPU *c) { RETV(); }
+static void SteamAPI_Shutdown_(CPU *c) { hp_io_cache_log_summary("steam-shutdown"); RETV(); }
 static void SteamAPI_RegisterCallback_(CPU *c) { RETV(); }
 static void SteamAPI_UnregisterCallback_(CPU *c) { RETV(); }
 
@@ -228,6 +380,13 @@ static void method(CPU *c)
     snprintf(ifn, sizeof ifn, "%.*s", (int)pl, n);
     const uint64_t steamid = 0x0110000100000001ull;
     uint64_t r = 0;
+    /* Spike profiler: only the RemoteStorage data path (k=0..4) is
+     * timed; the branch falls through to the single RET(r) below. */
+    int spk_remote = hp_spike_prof_on() && k >= 0 && k <= 4 &&
+        (!strncmp(ifn, "STEAMREMOTESTORAGE_INTERFACE_VERSION", 36) ||
+         !strncmp(ifn, "SteamRemoteStorage", 18));
+    uint64_t spk_t0 = spk_remote ? w64_now_ns() : 0;
+    uint64_t spk_bytes = spk_remote ? AU(3) : 0;
     int sret = 0;
     if (!strncmp(ifn, "SteamClient", 11)) {
         if (k == 0 || k == 1 || k == 2 || k == 3) { RET(1); } /* CreateSteamPipe / BRelease / ConnectToGlobalUser */
@@ -281,13 +440,22 @@ static void method(CPU *c)
             int32_t sz = AI(3);
             if (fn && buf && sz >= 0) {
                 steam_save_path(fn, sp, sizeof sp);
+                /* Invalidate before AND after: the first bump discards
+                 * fills already in flight, the second evicts/discards
+                 * anything a concurrent reader filled from the torn,
+                 * half-written file. The cache is never populated from
+                 * the write buffer. */
+                rs_cache_invalidate(sp); /* integra: um memcache so (guard geracao) */
                 FILE *fp = fopen(sp, "wb");
                 if (fp) {
                     if (sz > 0) fwrite(buf, 1, (size_t)sz, fp);
                     fclose(fp);
+                    rs_cache_invalidate(sp);
+                    hp_w13_invalidate_path(sp);
                     r = 1;
-                    w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok", fn, sz);
+                    w64_log("[steam] RemoteStorage FileWrite(%s, %d B) -> ok (memcache invalidated)", fn, sz);
                 }
+                rs_cache_invalidate(sp); /* integra: um memcache so (guard geracao) */
             }
         } else if (k == 1) { /* FileRead(pchFile, pvData, cubDataToRead) */
             const char *fn = A(1) ? AS(1) : NULL;
@@ -295,11 +463,12 @@ static void method(CPU *c)
             int32_t sz = AI(3);
             if (fn && buf && sz > 0) {
                 steam_save_path(fn, sp, sizeof sp);
-                FILE *fp = fopen(sp, "rb");
-                if (fp) {
-                    r = (uint64_t)fread(buf, 1, (size_t)sz, fp);
-                    fclose(fp);
-                    w64_log("[steam] RemoteStorage FileRead(%s, %d B) -> %llu", fn, sz, (unsigned long long)r);
+                int hit = 0;
+                uint32_t n = rs_cache_read(sp, 0, buf, (uint32_t)sz, &hit);
+                if (n != (uint32_t)-1) {
+                    r = n;
+                    w64_log("[steam] RemoteStorage FileRead(%s, %d B) -> %llu%s", fn, sz,
+                            (unsigned long long)r, hit ? " (memcache hit)" : " (memcache fill)");
                 }
             }
         } else if (k == 2) { /* FileWriteAsync(pchFile, pvData, cubData) -> SteamAPICall_t */
@@ -309,15 +478,19 @@ static void method(CPU *c)
             int32_t er = 2; /* k_EResultFail */
             if (fn && (buf || sz == 0)) {
                 steam_save_path(fn, sp, sizeof sp);
+                rs_cache_invalidate(sp); /* integra: um memcache so (guard geracao) */
                 char tmp[1300];
                 snprintf(tmp, sizeof tmp, "%s.tmp", sp);
                 FILE *fp = fopen(tmp, "wb");
                 if (fp) {
                     size_t wn = sz > 0 ? fwrite(buf, 1, sz, fp) : 0;
                     fclose(fp);
-                    if (wn == sz && rename(tmp, sp) == 0) er = 1; /* k_EResultOK */
+                    if (wn == sz && rename(tmp, sp) == 0) { er = 1; rs_cache_invalidate(sp); } /* k_EResultOK */
                     else unlink(tmp);
+                    hp_w13_invalidate_path(sp);
+                    hp_w13_invalidate_path(tmp);
                 }
+                rs_cache_invalidate(sp); /* integra: um memcache so (guard geracao) */
             }
             r = apicall_add(1, er, 0, sz, NULL);
             w64_log("[steam] RemoteStorage FileWriteAsync(%s, %u B) -> call=%llu res=%d",
@@ -330,19 +503,23 @@ static void method(CPU *c)
             uint8_t *rbuf = NULL;
             if (fn) {
                 steam_save_path(fn, sp, sizeof sp);
-                FILE *fp = fopen(sp, "rb");
-                if (fp) {
-                    if (fseek(fp, (long)off, SEEK_SET) == 0 && sz > 0) {
-                        rbuf = (uint8_t *)malloc(sz);
-                        if (rbuf) {
-                            got = (uint32_t)fread(rbuf, 1, sz, fp);
+                if (sz == 0) {
+                    struct stat st2;
+                    er = (stat(sp, &st2) == 0) ? 1 : 9;
+                } else {
+                    rbuf = (uint8_t *)malloc(sz);
+                    if (rbuf) {
+                        int hit = 0;
+                        uint32_t n = rs_cache_read(sp, off, rbuf, sz, &hit);
+                        if (n != (uint32_t)-1) {
+                            got = n;
                             er = 1; /* k_EResultOK */
+                        } else {
+                            free(rbuf); rbuf = NULL;
                         }
-                    } else if (sz == 0) {
-                        er = 1;
                     }
-                    fclose(fp);
                 }
+                if (er != 1) { free(rbuf); rbuf = NULL; got = 0; }
             }
             r = apicall_add(2, er, off, got, rbuf);
             w64_log("[steam] RemoteStorage FileReadAsync(%s, off=%u, req=%u) -> call=%llu got=%u res=%d",
@@ -370,7 +547,8 @@ static void method(CPU *c)
             r = 1;
         } else if (k == 6) { /* FileDelete */
             const char *fn = A(1) ? AS(1) : NULL;
-            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; }
+            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; rs_cache_invalidate(sp); }
+            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; hp_w13_invalidate_path(sp); }
         } else if (k == 13 || k == 14) { /* FileExists / FilePersisted */
             const char *fn = A(1) ? AS(1) : NULL;
             struct stat st;
@@ -424,6 +602,7 @@ static void method(CPU *c)
             r = 1;
         }
     }
+    if (spk_t0) hp_spike_add(HP_SPIKE_REMOTE, (w64_now_ns() - spk_t0) / 1000ull, spk_bytes);
     if (sret) { wr64(c->rdx, steamid); r = c->rdx; }
     if (!dup) w64_log("[steam] %s -> %#llx%s", n, (unsigned long long)r, sret ? " (CSteamID)" : "");
     RET(r);

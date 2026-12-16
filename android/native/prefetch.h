@@ -16,8 +16,8 @@ extern "C" {
 
 /* One-shot: extra calls are no-ops. Reads w64_gamedir / w64_userdir and
  * W64_SAVEDIR at call time. Kill-switch: HP_PREFETCH=0. Budgets:
- * HP_PREFETCH_MAX_MB (JIT+DXVK caches, default 640) and
- * HP_PREFETCH_PAK_MB (pak heads total, default 96). */
+ * HP_PREFETCH_MAX_MB (JIT+DXVK caches, default 448) and
+ * HP_PREFETCH_PAK_MB (pak heads total, default 32). */
 void hp_prefetch_start(void);
 
 #ifdef __cplusplus
