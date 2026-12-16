@@ -77,6 +77,10 @@ final class LauncherAmbientAudio {
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean wanted;
+    /** Owner's music-volume scale (dock button, 0..1). Multiplies
+     *  each layer's fixed target; 1 = previous loudness exactly,
+     *  0 = silent layers (focus still held, same as before). */
+    private float userVolumeScale = 1f;
     private boolean focusHeld;
     private float fadeFraction;
     private Runnable fadeStep;
@@ -156,6 +160,12 @@ final class LauncherAmbientAudio {
         return false;
     }
 
+    /** Apply the owner's volume scale live (no restart/fade). */
+    void setUserVolumeScale(float scale) {
+        userVolumeScale = Math.max(0f, Math.min(1f, scale));
+        applyVolumes();
+    }
+
     /** Pause playback and give audio focus back. */
     void stop() {
         wanted = false;
@@ -183,7 +193,7 @@ final class LauncherAmbientAudio {
     private void applyVolumes() {
         for (Track track : tracks) {
             if (track.player == null) continue;
-            float v = fadeFraction * track.targetVolume;
+            float v = fadeFraction * track.targetVolume * userVolumeScale;
             try { track.player.setVolume(v, v); }
             catch (Exception ignored) { }
         }

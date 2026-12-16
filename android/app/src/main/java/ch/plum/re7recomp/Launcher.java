@@ -18,12 +18,15 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.provider.OpenableColumns;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -123,17 +126,47 @@ public class Launcher extends Activity {
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
     static final String PREF_AUTO_BACKUP_AT = "auto_backup_at_ms";       // last auto-backup attempt (throttle); CANCELLED records nothing
     static final String PREF_AUTO_BACKUP_LAST = "auto_backup_last";      // "name|bytes" of newest auto backup (diagnostics)
+    static final String PREF_MUSIC_VOLUME = "music_volume_pct"; // 100|75|50|25|0, dock button lowers it (tap cycles back to 100); default 100 = previous loudness
+    static final String PREF_LOG_TAGS_FILTER = "log_tags_filter";        // sanitized saved-log tag filter (item 3, Tools)
+    static final String PREF_LOG_TAGS_LAST = "log_tags_last";            // last tags typed when saving a log snapshot
 
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
-    private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
+    private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
-    private Button heroProfileBtn, heroCacheBtn, heroSettingsBtn, heroExportBtn;
+    // Isolated save profiles (SaveProfiles): state snapshot for the UI,
+    // the Tools-page selection, and the busy/error gates that keep PLAY
+    // and backups out of the live save folder while a switch runs.
+    private SaveProfiles.State saveProfileState;
+    private String selectedSaveProfileId;
+    private String saveProfileError;
+    private volatile boolean saveProfileBusy;
+    // First async ensure() finished (success, degraded or blocking):
+    // PLAY stays gated until then, because a journal left by a
+    // crashed switch is only known once ensure() has looked.
+    private boolean saveProfileReady;
+    // Journal recovery failed: live-save owner uncertain, PLAY
+    // blocked. Without a journal, an ensure()/adoption/migration
+    // failure only degrades (state null, profiles disabled, PLAY
+    // allowed on the untouched live saves).
+    private boolean saveProfileBlocking;
+    private boolean saveProfileEnsurePending;
+    private boolean startupDeferredForSaveProfiles;
+    private String pendingAutoBackupReason;
+    private boolean pendingAutoBackupBypass;
+    private volatile boolean manualBackupRunning;
+    private Button heroSaveProfileBtn;
+    private TextView saveProfileActiveText, saveProfileNoteText;
+    private LinearLayout saveProfileListLayout;
+    private Button saveProfileChangeBtn, saveProfileNewBtn;
+    private Button saveProfileRenameBtn, saveProfileDeleteBtn;
+    private Button heroProfileBtn, heroCacheBtn, heroMusicBtn, heroSettingsBtn, heroExportBtn;
     private Button launchNowBtn, launchWaitBtn; // hero launch-mode segmented control (near PLAY)
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
+    private TextView heroConfigSummary;
     private View advancedPanel;
     private HeroBackgroundView heroBackground;
     private LauncherVideoBackgroundView videoBackground;
@@ -153,6 +186,7 @@ public class Launcher extends Activity {
     private int[] settingsHeaderSubRes;
     private TextView settingsHeaderTitle, settingsHeaderSub;
     private TextView settingsPresetPill, settingsProfileName, settingsProfileSummary;
+    private TextView settingsSummaryBody; // live active-config summary card body
     private final List<Button> settingRowBtns = new ArrayList<>();
     private int selectedSettingsTab;
     private OnBackInvokedCallback backCallback;
@@ -165,6 +199,7 @@ public class Launcher extends Activity {
     private volatile HttpURLConnection cacheDownloadConnection;
     private boolean pendingAutostart;
     private volatile boolean autoBackupRunning;
+    private volatile boolean diagZipRunning;
     /** PLAY cancel token of the in-flight background auto backup;
      *  null when none runs. The pre-import backup never gets one. */
     private volatile AutoBackup.Cancellation autoBackupCancellation;
@@ -284,6 +319,34 @@ public class Launcher extends Activity {
             return b;
         }
         File fallback = new File(userDir(a), "backups");
+        fallback.mkdirs();
+        return fallback;
+    }
+
+    /** Isolated save-profile folders: sibling of the live saves dir
+     *  (Android/media/<pkg>/save_profiles/<id> normally, user/save_profiles
+     *  on the fallback), so profiles stay visible over USB next to the
+     *  saves they isolate. The live saves dir itself never moves. */
+    static File saveProfilesDir(Activity a) {
+        File parent = saveDir(a).getParentFile();
+        return parent != null ? new File(parent, "save_profiles")
+                : new File(userDir(a), "save_profiles");
+    }
+
+    /** Accessible diagnostic-package folder in Android/media/<pkg>/diagnostics
+     *  (sibling of saves/ and backups/, visible over USB so the .zip can be
+     *  sent as-is; falls back to userDir/diagnostics). */
+    @SuppressWarnings("deprecation")
+    static File diagnosticsDir(Activity a) {
+        File[] media = a.getExternalMediaDirs();
+        if (media != null && media.length > 0 && media[0] != null
+                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(media[0]))) {
+            File d = new File(media[0], "diagnostics");
+            d.mkdirs();
+            try { new File(media[0], ".nomedia").createNewFile(); } catch (Exception ignored) { }
+            return d;
+        }
+        File fallback = new File(userDir(a), "diagnostics");
         fallback.mkdirs();
         return fallback;
     }
@@ -463,6 +526,38 @@ public class Launcher extends Activity {
         restyleSettingRows();
         updateLaunchModeButtons(p);
         updateHero(p);
+        updateSaveProfileUi();
+        updateActiveConfigSummary();
+        updateHeroConfigSummary(p);
+        updateHeroMusicButton(p);
+    }
+
+    private static String rowText(Button btn) {
+        return (btn == null || btn.getText() == null) ? null : btn.getText().toString();
+    }
+
+    /** Live summary of the active configuration, at the top of the
+     *  settings sheet (visible on every tab). It reuses the option
+     *  rows' own localized "Label: value" texts, so it always
+     *  matches the options below and refreshes on every tap --
+     *  every option listener, preset/profile apply, driver cycle
+     *  and launch-mode switch already funnels through
+     *  updateSettingButtons(). Display only: it reads no
+     *  preference and writes nothing. */
+    private void updateActiveConfigSummary() {
+        if (settingsSummaryBody == null) return;
+        settingsSummaryBody.setText(ActiveConfigSummary.format(new String[][] {
+                { rowText(presetBtn), rowText(resBtn), rowText(aspectBtn),
+                  rowText(interlacedBtn), rowText(fpsBtn) },
+                { rowText(dxvkBtn), rowText(asyncBtn), rowText(drvBtn),
+                  rowText(vramBtn), rowText(frameQueueBtn), rowText(tbdrSafeBtn) },
+                { rowText(cpuBtn), rowText(shaderBtn), rowText(thermalBtn),
+                  rowText(turboBtn), rowText(perfLogBtn), rowText(gpuProfBtn) },
+                { rowText(jitCompatBtn), rowText(jitPrecompileBtn),
+                  rowText(jitPrecompileAllBtn), rowText(jitPrecompileWaitBtn),
+                  rowText(resIdxFixBtn), rowText(hudBtn) },
+                { rowText(touchBtn), rowText(rumbleBtn), rowText(languageBtn) },
+        }));
     }
 
     // Figma palette (SPEC.md, 2400x1080 frames; dp below is px/2.5,
@@ -672,6 +767,7 @@ public class Launcher extends Activity {
         heroProfileBtn.setText(twoLineText("✓  " + getString(name), summary,
                 17f, 11f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
+        updateHeroMusicButton(p);
         heroCacheBtn.setText(twoLineText(
                 "◈  " + getString(R.string.hero_cache_pdata),
                 getString(all ? R.string.opt_on : R.string.opt_off),
@@ -697,6 +793,39 @@ public class Launcher extends Activity {
         }
         if (settingsProfileName != null) settingsProfileName.setText(getString(name));
         if (settingsProfileSummary != null) settingsProfileSummary.setText(summary);
+    }
+
+    /** Stored music volume, clamped to the dock button's steps. */
+    private int musicVolumePct(SharedPreferences p) {
+        int pct = p.getInt(PREF_MUSIC_VOLUME, 100);
+        return pct == 75 || pct == 50 || pct == 25 || pct == 0 ? pct : 100;
+    }
+
+    private void updateHeroMusicButton(SharedPreferences p) {
+        if (heroMusicBtn == null) return;
+        int pct = musicVolumePct(p);
+        heroMusicBtn.setText(twoLineText(
+                "\u266a  " + pct + "%",
+                getString(R.string.hero_music),
+                13f, 10f, COL_TEXT));
+        heroMusicBtn.setContentDescription(
+                getString(R.string.hero_music_volume_desc, pct));
+    }
+
+    /** Each tap lowers the launcher music one step
+     *  (100 -> 75 -> 50 -> 25 -> 0 -> 100), applies live to the
+     *  piano+wind layers and persists. Background, music track
+     *  and system stream volume are untouched. */
+    private void cycleMusicVolume() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int cur = musicVolumePct(p);
+        int next = cur == 100 ? 75 : cur == 75 ? 50
+                : cur == 50 ? 25 : cur == 25 ? 0 : 100;
+        p.edit().putInt(PREF_MUSIC_VOLUME, next).apply();
+        if (ambientAudio != null) {
+            ambientAudio.setUserVolumeScale(next / 100f);
+        }
+        updateHeroMusicButton(p);
     }
 
     private void cycleHeroProfile() {
@@ -907,7 +1036,8 @@ public class Launcher extends Activity {
      *  same staging/rollback import as a picked ZIP, so a fresh install
      *  starts with a warm cache and no external file. */
     private boolean maybeAutoImportEmbeddedCache() {
-        if (cacheImporting || importer != null) return false;
+        if (cacheImporting || importer != null || saveProfileBusy)
+            return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         long assetSize = -1L;
         try {
@@ -949,7 +1079,8 @@ public class Launcher extends Activity {
      *  Scoped storage may hide Download/ from a direct File check on modern
      *  Android; the manual document picker below is the reliable fallback. */
     private boolean maybeAutoImportDownloadCache() {
-        if (cacheImporting || importer != null) return false;
+        if (cacheImporting || importer != null || saveProfileBusy)
+            return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         if (dirSize(new File(userDir(this), "dxvk269_cache")) > 0L) return false;
         File zip = findDownloadCacheZip();
@@ -965,7 +1096,7 @@ public class Launcher extends Activity {
     }
 
     private void pickCacheZip() {
-        if (cacheImporting || importer != null) return;
+        if (cacheImporting || importer != null || saveProfileBusy) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -999,6 +1130,10 @@ public class Launcher extends Activity {
     }
 
     private void confirmAndImportCache(Uri uri) {
+        if (saveProfileBusy) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
         CacheSource source = new CacheSource() {
             @Override public InputStream open() throws Exception {
                 InputStream in = getContentResolver().openInputStream(uri);
@@ -1030,7 +1165,7 @@ public class Launcher extends Activity {
      *  a manually picked file. Confirmation happens up front so a 283 MB
      *  download is never wasted on a cache the user does not want replaced. */
     private void confirmAndDownloadCache() {
-        if (cacheImporting || importer != null) return;
+        if (cacheImporting || importer != null || saveProfileBusy) return;
         long existing = optimizedCacheBytes();
         String message = existing > 0L
                 ? getString(R.string.status_cache_download_confirm_replace,
@@ -1048,6 +1183,10 @@ public class Launcher extends Activity {
 
     private void startCacheDownload(boolean overwriteConfirmed) {
         if (cacheImporting || importer != null) return;
+        if (saveProfileBusy) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
         cacheImporting = true;
         cacheImportCancel = false;
         setBusy(true);
@@ -1100,6 +1239,8 @@ public class Launcher extends Activity {
                 setBusy(false);
                 updateJitCacheButton();
                 refresh();
+                ensureSaveProfilesAsync();
+                runPendingAutoBackup();
                 if (error == null) {
                     recordCacheImportOk(null);
                     status.setText(getString(R.string.status_cache_import_done,
@@ -1597,6 +1738,13 @@ public class Launcher extends Activity {
     private void startCacheImport(CacheSource source, boolean overwriteConfirmed,
                                   String autoSignature, boolean preserveHotDxvk) {
         if (cacheImporting || importer != null) return;
+        // Central gate: picker/confirm dialogs can outlive the moment
+        // a profile ensure/switch starts; the pre-import backup reads
+        // the live saves, so it must never overlap one.
+        if (saveProfileBusy) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
         cacheImporting = true;
         cacheImportCancel = false;
         setBusy(true);
@@ -1627,13 +1775,16 @@ public class Launcher extends Activity {
                 setBusy(false);
                 updateJitCacheButton();
                 refresh();
+                ensureSaveProfilesAsync();
+                runPendingAutoBackup();
                 if (error == null) {
                     recordCacheImportOk(autoSignature);
                     status.setText(getString(embedded
                                     ? R.string.status_cache_embedded_done
                                     : R.string.status_cache_import_done,
                             String.format(Locale.ROOT, "%.1f", doneBytes / (1024.0 * 1024.0))));
-                    if (pendingAutostart && GameImporter.installed(gameDir(this))) {
+                    if (pendingAutostart && !saveProfileBusy
+                            && GameImporter.installed(gameDir(this))) {
                         pendingAutostart = false;
                         startGame();
                     }
@@ -2200,13 +2351,19 @@ public class Launcher extends Activity {
         if (list != null) {
             java.util.Arrays.sort(list, (a, b) -> a.getName().compareTo(b.getName()));
             for (File f : list) {
-                if (f.isFile() && !f.getName().endsWith(".tmp")) out.add(f);
+                if (f.isFile() && !f.getName().endsWith(".tmp")
+                        && !SaveProfiles.MARKER_NAME.equals(f.getName()))
+                    out.add(f);
             }
         }
         return out;
     }
 
     private void backupSaves() {
+        if (saveProfileBusy || manualBackupRunning) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
         File primary = saveDir(this);
         File fallback = new File(userDir(this), "steam_saves");
         boolean sameDir;
@@ -2217,6 +2374,11 @@ public class Launcher extends Activity {
             return;
         }
         String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date());
+        // Hold the gate across the picker: profile ops, PLAY and a
+        // second backup stay out until the document is written or
+        // the picker is cancelled (onActivityResult clears it).
+        manualBackupRunning = true;
+        updateSaveProfileUi();
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("application/zip");
@@ -2224,11 +2386,21 @@ public class Launcher extends Activity {
         try {
             startActivityForResult(i, EXPORT_SAVES);
         } catch (Exception e) {
+            manualBackupRunning = false;
             status.setText(getString(R.string.status_saves_backup_failed, String.valueOf(e.getMessage())));
         }
     }
 
     private void writeSavesBackup(Uri uri) {
+        // Recheck on picker return: an ensure/switch may have started
+        // while the picker was open in another task state.
+        if (saveProfileBusy) {
+            manualBackupRunning = false;
+            status.setText(R.string.save_profile_busy);
+            ensureSaveProfilesAsync();
+            return;
+        }
+        manualBackupRunning = true;
         new Thread(() -> {
             try {
                 File primary = saveDir(this);
@@ -2268,12 +2440,585 @@ public class Launcher extends Activity {
                 }
                 final int c = count;
                 final long kb = Math.max(1L, (written + 1023L) / 1024L);
-                ui.post(() -> status.setText(getString(R.string.status_saves_backed_up, c, kb)));
+                ui.post(() -> {
+                    manualBackupRunning = false;
+                    status.setText(getString(R.string.status_saves_backed_up, c, kb));
+                    updateSaveProfileUi();
+                    if (play != null && importer == null) refresh();
+                    ensureSaveProfilesAsync();
+                });
             } catch (Exception e) {
-                ui.post(() -> status.setText(getString(R.string.status_saves_backup_failed,
-                        String.valueOf(e.getMessage()))));
+                ui.post(() -> {
+                    manualBackupRunning = false;
+                    status.setText(getString(R.string.status_saves_backup_failed,
+                            String.valueOf(e.getMessage())));
+                    updateSaveProfileUi();
+                    if (play != null && importer == null) refresh();
+                    ensureSaveProfilesAsync();
+                });
             }
         }, "saves-backup").start();
+    }
+
+    /* Isolated save profiles (SaveProfiles): the live saves dir holds
+     * the active profile's working copy; each profile's isolated copy
+     * lives in saveProfilesDir. Switching snapshots the live dir into
+     * the previous profile first, then loads the target (journaled in
+     * the core, recovered by ensureSaveProfiles). The UI mirrors the
+     * owner's Tools mockup: active card + Change Profile, manager row
+     * (New Empty / Rename / Delete), available-slots list, path note;
+     * the hero pill on the main screen shows the active profile.
+     * Operations run on a background thread and are refused while the
+     * game, an import or a backup could touch the live saves. */
+    /** Async ensure: first-run adoption copies the live saves and a
+     *  journal recovery can copy whole profiles, so this never runs
+     *  on the main thread. saveProfileBusy gates PLAY, backups,
+     *  cache import and profile ops until it finishes. Failure
+     *  without a switch journal degrades (profiles disabled, PLAY
+     *  allowed on the untouched live saves); only a failed journal
+     *  recovery blocks PLAY. */
+    private void ensureSaveProfilesAsync() {
+        if (saveProfileBusy) return;
+        if (cacheImporting || importer != null || autoBackupRunning
+                || manualBackupRunning || launchingGame
+                || gameProcessAlive()) {
+            saveProfileEnsurePending = true;
+            return;
+        }
+        saveProfileEnsurePending = false;
+        saveProfileBusy = true;
+        final File live = saveDir(this);
+        final File root = saveProfilesDir(this);
+        final File fallbackRoot = new File(userDir(this), "save_profiles");
+        final String defaultName =
+                getString(R.string.save_profile_default_name);
+        if (play != null) play.setEnabled(false);
+        updateSaveProfileUi();
+        new Thread(() -> {
+            SaveProfiles.State result = null;
+            Exception failure = null;
+            try {
+                // Profiles created while the media dir was unavailable
+                // live under user/save_profiles; migrate them next to
+                // the accessible saves the first time media is back.
+                SaveProfiles.migrateRootIfNeeded(fallbackRoot, root);
+                result = SaveProfiles.ensure(live, root, defaultName);
+            } catch (Exception e) {
+                failure = e;
+            }
+            final SaveProfiles.State done = result;
+            final Exception failed = failure;
+            ui.post(() -> {
+                saveProfileBusy = false;
+                saveProfileReady = true;
+                if (done != null) {
+                    saveProfileState = done;
+                    saveProfileError = null;
+                    saveProfileBlocking = false;
+                    if (selectedSaveProfileId == null
+                            || done.byId(selectedSaveProfileId) == null) {
+                        selectedSaveProfileId = done.activeId;
+                    }
+                } else {
+                    saveProfileState = null;
+                    saveProfileError = failed != null
+                            ? String.valueOf(failed.getMessage()) : "?";
+                    saveProfileBlocking = failed instanceof
+                            SaveProfiles.JournalRecoveryException;
+                }
+                updateSaveProfileUi();
+                if (isFinishing() || isDestroyed()) return;
+                if (!cacheImporting && importer == null) setBusy(false);
+                if (play != null && importer == null) refresh();
+                if (saveProfileError != null && !saveProfileBlocking)
+                    status.setText(getString(
+                            R.string.save_profile_degraded,
+                            saveProfileError));
+                // Work that was gated by the busy flag gets its turn:
+                // a queued auto backup first (PLAY below cancels it
+                // cooperatively), then deferred startup (auto cache
+                // import, then autostart) or the plain onResume
+                // auto-import check.
+                runPendingAutoBackup();
+                if (startupDeferredForSaveProfiles) {
+                    startupDeferredForSaveProfiles = false;
+                    boolean autoCacheImport = !saveProfileBlocking
+                            && (maybeAutoImportEmbeddedCache()
+                                    || maybeAutoImportDownloadCache());
+                    if (pendingAutostart && !autoCacheImport
+                            && GameImporter.installed(gameDir(this))) {
+                        pendingAutostart = false;
+                        startGame();
+                    }
+                } else if (pendingAutostart && !cacheImporting
+                        && GameImporter.installed(gameDir(this))) {
+                    pendingAutostart = false;
+                    startGame();
+                } else if (launcherResumed) {
+                    maybeAutoImportEmbeddedCache();
+                }
+            });
+        }, "save-profile-ensure").start();
+    }
+
+    private void runPendingAutoBackup() {
+        if (pendingAutoBackupReason == null || saveProfileBusy
+                || cacheImporting || importer != null
+                || autoBackupRunning || manualBackupRunning) return;
+        String reason = pendingAutoBackupReason;
+        boolean bypass = pendingAutoBackupBypass;
+        pendingAutoBackupReason = null;
+        pendingAutoBackupBypass = false;
+        maybeAutoBackup(reason, bypass);
+    }
+
+    private boolean saveProfileOpsBlocked() {
+        return saveProfileBusy || cacheImporting || importer != null
+                || autoBackupRunning || manualBackupRunning
+                || launchingGame || gameProcessAlive();
+    }
+
+    /** True while the :game process is alive, even backgrounded.
+     *  launchingGame alone is not enough: it clears on the first
+     *  onResume after a pause, but the game (singleTask, own
+     *  process) can still be open behind the launcher and keeps
+     *  saving into the live folder. Switching profiles then would
+     *  load another profile under the running game, whose next
+     *  save would contaminate it. Own processes are always visible
+     *  to getRunningAppProcesses. On the normal exit path the
+     *  process dies and the gate lifts by itself (ensure retries
+     *  on the next onResume). */
+    private boolean gameProcessAlive() {
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager)
+                            getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return false;
+            java.util.List<android.app.ActivityManager
+                    .RunningAppProcessInfo> procs =
+                    am.getRunningAppProcesses();
+            if (procs == null) return false;
+            String gameProc = getPackageName() + ":game";
+            for (android.app.ActivityManager.RunningAppProcessInfo p
+                    : procs) {
+                if (gameProc.equals(p.processName)) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private interface SaveProfileOp {
+        SaveProfiles.State run() throws Exception;
+    }
+
+    private void runSaveProfileOp(SaveProfileOp op, int successRes,
+                                  String successArg, boolean switching) {
+        if (saveProfileState == null || saveProfileError != null) {
+            status.setText(getString(R.string.save_profile_failed,
+                    saveProfileError != null ? saveProfileError : "?"));
+            return;
+        }
+        if (saveProfileOpsBlocked()) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
+        saveProfileBusy = true;
+        if (play != null) play.setEnabled(false);
+        if (switching) status.setText(R.string.save_profile_switching);
+        updateSaveProfileUi();
+        new Thread(() -> {
+            SaveProfiles.State result = null;
+            Exception failure = null;
+            Exception recoveryFailure = null;
+            try {
+                result = op.run();
+            } catch (Exception e) {
+                failure = e;
+                // A failed switch leaves its journal behind; recover
+                // (redo the interrupted phase from its intact source)
+                // before reporting, so the UI never shows a state the
+                // folders do not match. Only a failed journal
+                // recovery blocks PLAY; any other failure degrades
+                // to profiles-disabled with PLAY allowed.
+                try {
+                    result = SaveProfiles.ensure(saveDir(this),
+                            saveProfilesDir(this),
+                            getString(R.string.save_profile_default_name));
+                } catch (Exception rf) {
+                    result = null;
+                    recoveryFailure = rf;
+                }
+            }
+            final SaveProfiles.State done = result;
+            final Exception failed = failure;
+            final Exception recoveryFailed = recoveryFailure;
+            ui.post(() -> {
+                saveProfileBusy = false;
+                saveProfileReady = true;
+                saveProfileEnsurePending = false;
+                if (done != null) {
+                    saveProfileState = done;
+                    saveProfileError = null;
+                    saveProfileBlocking = false;
+                    if (selectedSaveProfileId == null
+                            || done.byId(selectedSaveProfileId) == null) {
+                        selectedSaveProfileId = done.activeId;
+                    }
+                    if (failed == null
+                            && successRes == R.string.save_profile_created) {
+                        for (SaveProfiles.Profile prof : done.profiles) {
+                            if (prof.name.equals(successArg)) {
+                                selectedSaveProfileId = prof.id;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    saveProfileState = null;
+                    saveProfileError = recoveryFailed != null
+                            ? String.valueOf(recoveryFailed.getMessage())
+                            : failed != null
+                                    ? String.valueOf(failed.getMessage())
+                                    : "?";
+                    saveProfileBlocking = recoveryFailed instanceof
+                            SaveProfiles.JournalRecoveryException;
+                }
+                updateSaveProfileUi();
+                refresh();
+                if (failed == null) {
+                    String arg = successArg != null ? successArg
+                            : done.active() != null ? done.active().name : "";
+                    status.setText(getString(successRes, arg));
+                } else {
+                    status.setText(getString(R.string.save_profile_failed,
+                            String.valueOf(failed.getMessage())));
+                }
+                runPendingAutoBackup();
+            });
+        }, "save-profile-op").start();
+    }
+
+    private SaveProfiles.Profile selectedSaveProfile() {
+        return saveProfileState != null
+                ? saveProfileState.byId(selectedSaveProfileId) : null;
+    }
+
+    private void showCreateSaveProfile() {
+        EditText input = saveProfileNameInput("");
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.save_profile_create_title)
+                .setView(input)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    String name = input.getText().toString();
+                    runSaveProfileOp(() -> SaveProfiles.create(
+                                    saveDir(this), saveProfilesDir(this),
+                                    getString(R.string.save_profile_default_name),
+                                    name),
+                            R.string.save_profile_created, name.trim(), false);
+                })
+                .show();
+    }
+
+    private void showRenameSaveProfile() {
+        SaveProfiles.Profile sel = selectedSaveProfile();
+        if (sel == null) return;
+        EditText input = saveProfileNameInput(sel.name);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.save_profile_rename_title)
+                .setView(input)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    String name = input.getText().toString();
+                    runSaveProfileOp(() -> SaveProfiles.rename(
+                                    saveDir(this), saveProfilesDir(this),
+                                    getString(R.string.save_profile_default_name),
+                                    sel.id, name),
+                            R.string.save_profile_renamed, name.trim(), false);
+                })
+                .show();
+    }
+
+    private EditText saveProfileNameInput(String initial) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint(R.string.save_profile_name_hint);
+        input.setText(initial);
+        input.setSelection(input.getText().length());
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        input.setFilters(new InputFilter[] {
+                new InputFilter.LengthFilter(SaveProfiles.MAX_NAME_CHARS) });
+        int pad = dp(20);
+        input.setPadding(pad, dp(12), pad, dp(12));
+        return input;
+    }
+
+    private void confirmSwitchSaveProfile() {
+        SaveProfiles.Profile sel = selectedSaveProfile();
+        if (sel == null || saveProfileState == null
+                || sel.id.equals(saveProfileState.activeId)) return;
+        SaveProfiles.Profile active = saveProfileState.active();
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.save_profile_switch_title)
+                .setMessage(getString(R.string.save_profile_switch_message,
+                        active != null ? active.name : "?",
+                        sel.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.save_profile_change, (d, w) ->
+                        runSaveProfileOp(() -> SaveProfiles.switchTo(
+                                        saveDir(this), saveProfilesDir(this),
+                                        getString(R.string.save_profile_default_name),
+                                        sel.id),
+                                R.string.save_profile_switched, sel.name, true))
+                .show();
+    }
+
+    private void confirmDeleteSaveProfile() {
+        SaveProfiles.Profile sel = selectedSaveProfile();
+        if (sel == null || saveProfileState == null
+                || sel.id.equals(saveProfileState.activeId)) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.save_profile_delete_title)
+                .setMessage(getString(R.string.save_profile_delete_message,
+                        sel.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.save_profile_delete, (d, w) ->
+                        runSaveProfileOp(() -> SaveProfiles.delete(
+                                        saveDir(this), saveProfilesDir(this),
+                                        getString(R.string.save_profile_default_name),
+                                        sel.id),
+                                R.string.save_profile_deleted, sel.name, false))
+                .show();
+    }
+
+    /** Tools-page save-profiles section, in the settings sheet's own
+     *  palette/row shapes (owner mockup): section header, active card
+     *  with Change Profile, manager card, available-slots card, path
+     *  note. Only containers are new; background/music are untouched. */
+    private void buildSaveProfilesSection(LinearLayout page) {
+        LinearLayout section = new LinearLayout(this);
+        section.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sectionLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        sectionLp.topMargin = dp(16);
+        page.addView(section, sectionLp);
+
+        TextView header = new TextView(this);
+        header.setText("▣  " + getString(R.string.save_profiles_title));
+        header.setTextColor(COL_AMBER_LIGHT);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        header.setLetterSpacing(0.06f);
+        section.addView(header);
+
+        LinearLayout activeCard = saveProfileCard();
+        TextView activeTitle = saveProfileCardTitle(
+                R.string.save_profile_active_title);
+        activeCard.addView(activeTitle);
+        LinearLayout activeRow = new LinearLayout(this);
+        activeRow.setOrientation(LinearLayout.HORIZONTAL);
+        activeRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams activeRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        activeRowLp.topMargin = dp(6);
+        saveProfileActiveText = new TextView(this);
+        saveProfileActiveText.setTextColor(COL_TEXT);
+        saveProfileActiveText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        saveProfileActiveText.setSingleLine(true);
+        saveProfileActiveText.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        saveProfileActiveText.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        saveProfileActiveText.setPadding(dp(12), dp(8), dp(12), dp(8));
+        saveProfileActiveText.setBackground(
+                heroBg(COL_PANEL, COL_PILL_STROKE, 8));
+        activeRow.addView(saveProfileActiveText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        saveProfileChangeBtn = new Button(this);
+        saveProfileChangeBtn.setText(R.string.save_profile_change);
+        saveProfileChangeBtn.setOnClickListener(
+                v -> confirmSwitchSaveProfile());
+        stylePlayButton(saveProfileChangeBtn);
+        saveProfileChangeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        saveProfileChangeBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        LinearLayout.LayoutParams changeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        changeLp.leftMargin = dp(10);
+        activeRow.addView(saveProfileChangeBtn, changeLp);
+        activeCard.addView(activeRow, activeRowLp);
+        section.addView(activeCard);
+
+        LinearLayout managerCard = saveProfileCard();
+        LinearLayout managerRow = new LinearLayout(this);
+        managerRow.setOrientation(LinearLayout.HORIZONTAL);
+        managerRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView managerTitle = saveProfileCardTitle(
+                R.string.save_profile_manager);
+        managerRow.addView(managerTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        saveProfileNewBtn = saveProfileSmallButton(
+                R.string.save_profile_new, COL_AMBER_LIGHT);
+        saveProfileNewBtn.setOnClickListener(v -> showCreateSaveProfile());
+        managerRow.addView(saveProfileNewBtn);
+        saveProfileRenameBtn = saveProfileSmallButton(
+                R.string.save_profile_rename, COL_TEXT);
+        saveProfileRenameBtn.setOnClickListener(v -> showRenameSaveProfile());
+        managerRow.addView(saveProfileRenameBtn);
+        saveProfileDeleteBtn = saveProfileSmallButton(
+                R.string.save_profile_delete, COL_AMBER_LIGHT);
+        saveProfileDeleteBtn.setOnClickListener(
+                v -> confirmDeleteSaveProfile());
+        managerRow.addView(saveProfileDeleteBtn);
+        managerCard.addView(managerRow);
+        section.addView(managerCard);
+
+        LinearLayout listCard = saveProfileCard();
+        listCard.addView(saveProfileCardTitle(
+                R.string.save_profile_available));
+        saveProfileListLayout = new LinearLayout(this);
+        saveProfileListLayout.setOrientation(LinearLayout.VERTICAL);
+        listCard.addView(saveProfileListLayout);
+        section.addView(listCard);
+
+        saveProfileNoteText = new TextView(this);
+        saveProfileNoteText.setTextColor(COL_MUTED);
+        saveProfileNoteText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        saveProfileNoteText.setPadding(dp(12), dp(8), dp(12), dp(8));
+        saveProfileNoteText.setBackground(
+                heroBg(COL_PANEL, COL_MOSS_STROKE, 8));
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = dp(6);
+        section.addView(saveProfileNoteText, noteLp);
+    }
+
+    private LinearLayout saveProfileCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private TextView saveProfileCardTitle(int res) {
+        TextView t = new TextView(this);
+        t.setText(res);
+        t.setTextColor(COL_TEXT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        return t;
+    }
+
+    private Button saveProfileSmallButton(int res, int textColor) {
+        Button btn = new Button(this);
+        btn.setText(res);
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setTextColor(textColor);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        btn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        btn.setBackground(heroBg(COL_PANEL, COL_MOSS_STROKE, 8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    /** Re-renders the hero pill and the Tools section from the last
+     *  core state snapshot. Stats come from the core: the active
+     *  profile reports the live folder, inactive ones their isolated
+     *  folder. Safe to call before the views exist. */
+    private void updateSaveProfileUi() {
+        SaveProfiles.Profile active = saveProfileState != null
+                ? saveProfileState.active() : null;
+        if (heroSaveProfileBtn != null) {
+            heroSaveProfileBtn.setText(active != null
+                    ? getString(R.string.save_profile_hero, active.name)
+                    : saveProfileBusy || !saveProfileReady
+                            ? getString(R.string.save_profile_loading)
+                            : getString(R.string.save_profile_failed,
+                                    saveProfileError != null
+                                            ? saveProfileError : "?"));
+            heroSaveProfileBtn.setEnabled(!saveProfileBusy);
+        }
+        if (saveProfileActiveText == null) return;
+        if (saveProfileState != null
+                && (selectedSaveProfileId == null
+                        || saveProfileState.byId(selectedSaveProfileId) == null)) {
+            selectedSaveProfileId = saveProfileState.activeId;
+        }
+        saveProfileActiveText.setText(active != null
+                ? getString(R.string.save_profile_active_line, active.name,
+                        active.fileCount, cacheSizeLabel(active.bytes))
+                : saveProfileBusy || !saveProfileReady
+                        ? getString(R.string.save_profile_loading)
+                        : getString(saveProfileBlocking
+                                        ? R.string.save_profile_failed
+                                        : R.string.save_profile_degraded,
+                                saveProfileError != null
+                                        ? saveProfileError : "?"));
+        saveProfileNoteText.setText(getString(R.string.save_profile_note,
+                saveProfilesDir(this).getAbsolutePath(),
+                saveDir(this).getAbsolutePath()));
+        boolean blocked = saveProfileOpsBlocked()
+                || saveProfileState == null;
+        SaveProfiles.Profile sel = selectedSaveProfile();
+        boolean selInactive = sel != null && saveProfileState != null
+                && !sel.id.equals(saveProfileState.activeId);
+        saveProfileChangeBtn.setEnabled(!blocked && selInactive);
+        saveProfileNewBtn.setEnabled(!blocked);
+        saveProfileRenameBtn.setEnabled(!blocked && sel != null);
+        saveProfileDeleteBtn.setEnabled(!blocked && selInactive
+                && saveProfileState.profiles.size() > 1);
+        saveProfileListLayout.removeAllViews();
+        if (saveProfileState == null) return;
+        for (SaveProfiles.Profile prof : saveProfileState.profiles) {
+            boolean isActive = prof.id.equals(saveProfileState.activeId);
+            boolean isSelected = prof.id.equals(selectedSaveProfileId);
+            Button row = new Button(this);
+            row.setAllCaps(false);
+            row.setSingleLine(true);
+            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(4), dp(12), dp(4));
+            row.setTextColor(isActive ? COL_SUCCESS : COL_TEXT);
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            row.setText(getString(isActive
+                            ? R.string.save_profile_row_active
+                            : isSelected
+                                    ? R.string.save_profile_row_selected
+                                    : R.string.save_profile_row,
+                    prof.name, prof.fileCount,
+                    cacheSizeLabel(prof.bytes)));
+            row.setBackground(isActive
+                    ? heroBg(COL_MOSS, Color.argb(140, 232, 163, 61), 8)
+                    : isSelected
+                            ? heroBg(COL_PANEL_ALT, COL_PILL_STROKE, 8)
+                            : heroBg(COL_PANEL, COL_MOSS_STROKE, 8));
+            row.setEnabled(!blocked);
+            final String id = prof.id;
+            row.setOnClickListener(v -> {
+                selectedSaveProfileId = id;
+                updateSaveProfileUi();
+            });
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+            rowLp.topMargin = dp(5);
+            saveProfileListLayout.addView(row, rowLp);
+        }
     }
 
     /* Automatic save + cache backup (AutoBackup): triggers are the
@@ -2285,7 +3030,15 @@ public class Launcher extends Activity {
      * throttle; the fingerprint still dedups). Manual "Backup Saves"
      * above is unchanged. Restore is manual only. */
     private void maybeAutoBackup(String reason, boolean bypassThrottle) {
-        if (cacheImporting || importer != null || autoBackupRunning) return;
+        if (saveProfileBusy && !autoBackupRunning) {
+            // The return-from-game backup must not be lost just
+            // because the async profile ensure is still copying.
+            pendingAutoBackupReason = reason;
+            pendingAutoBackupBypass |= bypassThrottle;
+            return;
+        }
+        if (cacheImporting || importer != null || autoBackupRunning
+                || manualBackupRunning || saveProfileBusy) return;
         if (!bypassThrottle) {
             long lastAt = getSharedPreferences(PREFS, MODE_PRIVATE)
                     .getLong(PREF_AUTO_BACKUP_AT, 0L);
@@ -2306,6 +3059,11 @@ public class Launcher extends Activity {
                     autoBackupCancellation = null;
                 }
                 autoBackupRunning = false;
+                ui.post(() -> {
+                    if (saveProfileEnsurePending)
+                        ensureSaveProfilesAsync();
+                    runPendingAutoBackup();
+                });
             }
         }, "auto-backup");
         t.setPriority(Thread.MIN_PRIORITY);
@@ -2470,6 +3228,421 @@ public class Launcher extends Activity {
         }
     }
 
+    /* Item 3 (fila local): etiquetas personalizadas nos logs salvos.
+     * Tools -> "Saved Logs & Tags": snapshot the current export
+     * payload into user/saved_logs with user tags (sanitized by
+     * LogTags, never a path), list/filter snapshots by tag, edit
+     * tags, copy or delete one. Same sheet palette/rows as the rest
+     * of Tools; hero background and ambient music are untouched.
+     * Listing/saving run off the main thread; the dialog only shows
+     * what is actually on disk. */
+    private void showLogTagsDialog() {
+        String filter = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(PREF_LOG_TAGS_FILTER, "");
+        File dir = LogTags.savedLogsDir(userDir(this));
+        new Thread(() -> {
+            List<LogTags.Entry> all = LogTags.listSaved(dir, "");
+            List<LogTags.Entry> shown = LogTags.listSaved(dir, filter);
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                buildLogTagsDialog(dir, all, shown, filter);
+            });
+        }, "log-tags-list").start();
+    }
+
+    private EditText logTagsInput(String hint, String prefill) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setText(prefill == null ? "" : prefill);
+        input.setSelection(input.getText().length());
+        input.setSingleLine(true);
+        input.setTextColor(COL_TEXT);
+        input.setHintTextColor(COL_MUTED);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        input.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 10));
+        input.setPadding(dp(12), dp(8), dp(12), dp(8));
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        return input;
+    }
+
+    private TextView logTagsLabel(String text, int color, float sp) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(color);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        return t;
+    }
+
+    private String logSizeLabel(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L)
+            return String.format(Locale.ROOT, "%.0f KB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    private void buildLogTagsDialog(File dir, List<LogTags.Entry> all,
+                                    List<LogTags.Entry> shown, String filter) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(14), dp(18), dp(10));
+        root.setBackgroundColor(COL_CHARCOAL);
+        root.addView(logTagsLabel(getString(R.string.log_tags_hint), COL_MUTED, 12));
+        List<String> known = LogTags.allTags(all);
+        if (!known.isEmpty()) {
+            TextView knownView = logTagsLabel(
+                    getString(R.string.log_tags_known, LogTags.formatTags(known)),
+                    COL_AMBER_LIGHT, 12);
+            knownView.setPadding(0, dp(6), 0, 0);
+            root.addView(knownView);
+        }
+        EditText filterInput = logTagsInput(
+                getString(R.string.log_tags_filter_hint), filter);
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputLp.topMargin = dp(10);
+        root.addView(filterInput, inputLp);
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setPadding(0, dp(8), 0, 0);
+        Button applyBtn = new Button(this);
+        applyBtn.setText(R.string.log_tags_filter_apply);
+        styleHeroButton(applyBtn, COL_MOSS, COL_PILL_STROKE);
+        applyBtn.setOnClickListener(v -> {
+            String next = LogTags.formatTags(
+                    LogTags.parseTags(filterInput.getText().toString()));
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(PREF_LOG_TAGS_FILTER, next).apply();
+            if (holder[0] != null) holder[0].dismiss();
+            showLogTagsDialog();
+        });
+        filterRow.addView(applyBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button clearBtn = new Button(this);
+        clearBtn.setText(R.string.log_tags_filter_clear);
+        styleHeroButton(clearBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
+        clearBtn.setOnClickListener(v -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(PREF_LOG_TAGS_FILTER, "").apply();
+            if (holder[0] != null) holder[0].dismiss();
+            showLogTagsDialog();
+        });
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clearLp.leftMargin = dp(8);
+        filterRow.addView(clearBtn, clearLp);
+        root.addView(filterRow);
+
+        Button saveBtn = new Button(this);
+        saveBtn.setText(R.string.log_tags_save_current);
+        styleHeroButton(saveBtn, COL_AMBER, COL_AMBER_LIGHT);
+        saveBtn.setTextColor(0xFF241605);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setOnClickListener(v -> promptSaveLogWithTags(dir, holder[0]));
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveLp.topMargin = dp(8);
+        root.addView(saveBtn, saveLp);
+
+        TextView countView = logTagsLabel(
+                getString(R.string.log_tags_count, shown.size(), all.size()),
+                COL_MUTED, 12);
+        countView.setPadding(0, dp(10), 0, dp(2));
+        root.addView(countView);
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        if (shown.isEmpty()) {
+            list.addView(logTagsLabel(filter == null || filter.isEmpty()
+                    ? getString(R.string.log_tags_empty)
+                    : getString(R.string.log_tags_empty_filtered, filter),
+                    COL_MUTED, 13));
+        }
+        java.text.SimpleDateFormat dateFmt =
+                new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        for (LogTags.Entry e : shown) {
+            Button row = new Button(this);
+            String tagsLabel = e.tags.isEmpty()
+                    ? getString(R.string.log_tags_no_tags)
+                    : LogTags.formatTags(e.tags);
+            row.setText(twoLineText(e.name(),
+                    getString(R.string.log_tags_entry_sub,
+                            dateFmt.format(new java.util.Date(e.modifiedMs)),
+                            logSizeLabel(e.bytes), tagsLabel),
+                    13f, 11f, COL_TEXT));
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            styleHeroButton(row, COL_PANEL_ALT, COL_MOSS_STROKE);
+            row.setOnClickListener(v -> showSavedLogActions(dir, e, holder[0]));
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.topMargin = dp(6);
+            list.addView(row, rowLp);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(260)));
+
+        holder[0] = new AlertDialog.Builder(this)
+                .setTitle(R.string.log_tags_title)
+                .setView(root)
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void promptSaveLogWithTags(File dir, AlertDialog parent) {
+        String last = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(PREF_LOG_TAGS_LAST, "");
+        EditText input = logTagsInput(getString(R.string.log_tags_prompt_hint), last);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.log_tags_prompt_title)
+                .setView(input)
+                .setPositiveButton(R.string.log_tags_save, (d, w) -> {
+                    String raw = input.getText().toString();
+                    List<String> tags = LogTags.parseTags(raw);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_LOG_TAGS_LAST,
+                                    LogTags.formatTags(tags)).apply();
+                    if (parent != null) parent.dismiss();
+                    status.setText(R.string.log_tags_saving);
+                    new Thread(() -> {
+                        try {
+                            LogTags.Entry saved = LogTags.save(dir,
+                                    buildExportLog(), raw,
+                                    System.currentTimeMillis());
+                            ui.post(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                status.setText(getString(R.string.log_tags_saved,
+                                        saved.name(),
+                                        saved.tags.isEmpty()
+                                                ? getString(R.string.log_tags_no_tags)
+                                                : LogTags.formatTags(saved.tags)));
+                                showLogTagsDialog();
+                            });
+                        } catch (Exception e) {
+                            String msg = String.valueOf(e.getMessage());
+                            ui.post(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                status.setText(msg.contains("saved-logs full")
+                                        ? getString(R.string.log_tags_full,
+                                                LogTags.MAX_SAVED_LOGS)
+                                        : getString(R.string.log_tags_save_failed, msg));
+                            });
+                        }
+                    }, "log-tags-save").start();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showSavedLogActions(File dir, LogTags.Entry entry,
+                                     AlertDialog parent) {
+        CharSequence[] items = {
+                getString(R.string.log_tags_edit),
+                getString(R.string.log_tags_copy),
+                getString(R.string.log_tags_delete) };
+        new AlertDialog.Builder(this)
+                .setTitle(entry.name())
+                .setItems(items, (d, which) -> {
+                    if (which == 0) promptEditLogTags(dir, entry, parent);
+                    else if (which == 1) copySavedLog(dir, entry);
+                    else confirmDeleteSavedLog(dir, entry, parent);
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void promptEditLogTags(File dir, LogTags.Entry entry,
+                                   AlertDialog parent) {
+        EditText input = logTagsInput(getString(R.string.log_tags_prompt_hint),
+                LogTags.formatTags(entry.tags));
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.log_tags_edit_title)
+                .setView(input)
+                .setPositiveButton(R.string.log_tags_save, (d, w) -> {
+                    String raw = input.getText().toString();
+                    new Thread(() -> {
+                        try {
+                            List<String> tags = LogTags.setTags(dir, entry.file, raw);
+                            ui.post(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                status.setText(getString(R.string.log_tags_updated,
+                                        entry.name(),
+                                        tags.isEmpty()
+                                                ? getString(R.string.log_tags_no_tags)
+                                                : LogTags.formatTags(tags)));
+                                if (parent != null) parent.dismiss();
+                                showLogTagsDialog();
+                            });
+                        } catch (Exception e) {
+                            ui.post(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                status.setText(getString(
+                                        R.string.log_tags_action_failed,
+                                        String.valueOf(e.getMessage())));
+                            });
+                        }
+                    }, "log-tags-edit").start();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void copySavedLog(File dir, LogTags.Entry entry) {
+        new Thread(() -> {
+            // LogTags.copyText re-validates dir+file at read time
+            // (entry swapped for a symlink after listing is refused,
+            // never copied through) and returns the current-tag
+            // header plus a bounded 256 KB tail, like Copy Runtime
+            // Log: the clipboard never gets a snapshot whole.
+            final String out;
+            try {
+                out = LogTags.copyText(dir, entry.file, 256L * 1024L);
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    status.setText(getString(R.string.log_tags_action_failed,
+                            String.valueOf(e.getMessage())));
+                });
+                return;
+            }
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                ClipboardManager cm =
+                        (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(entry.name(), out));
+                    status.setText(getString(R.string.log_tags_copied,
+                            entry.name()));
+                }
+            });
+        }, "log-tags-copy").start();
+    }
+
+    private void confirmDeleteSavedLog(File dir, LogTags.Entry entry,
+                                       AlertDialog parent) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.log_tags_delete_title)
+                .setMessage(getString(R.string.log_tags_delete_message,
+                        entry.name()))
+                .setPositiveButton(R.string.log_tags_delete, (d, w) ->
+                        new Thread(() -> {
+                            try {
+                                LogTags.delete(dir, entry.file);
+                                ui.post(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    status.setText(getString(
+                                            R.string.log_tags_deleted, entry.name()));
+                                    if (parent != null) parent.dismiss();
+                                    showLogTagsDialog();
+                                });
+                            } catch (Exception e) {
+                                ui.post(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    status.setText(getString(
+                                            R.string.log_tags_action_failed,
+                                            String.valueOf(e.getMessage())));
+                                });
+                            }
+                        }, "log-tags-delete").start())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    /* Item 4: one-tap diagnostic package (.zip) in Tools. Bundles the
+     * runtime log tail, mali_crash_log.txt (stderr.log fallback), the
+     * last-session summary, a config snapshot (diagnostic header + all
+     * launcher prefs) and the log tags when there are any (item 3
+     * saved_logs/*.tags + log_tags_last/log_tags_filter prefs, read by
+     * name so this works whether or not item 3 has landed). Written to
+     * the accessible diagnostics/ folder; the dialog shows the full
+     * path with a copy button so it can be pasted/sent as-is.
+     * Read-only: no setting, save, cache or game file is touched, and
+     * the launcher style/background/music are unchanged. */
+    private String buildConfigSnapshot() {
+        StringBuilder sb = new StringBuilder(8192);
+        appendDiagnosticHeader(sb);
+        sb.append("\n=== Config snapshot (launcher prefs) ===\n");
+        Map<String, ?> all = getSharedPreferences(PREFS, MODE_PRIVATE).getAll();
+        List<String> keys = new ArrayList<>(all.keySet());
+        java.util.Collections.sort(keys);
+        for (String k : keys) {
+            String lo = k.toLowerCase(Locale.US);
+            // Never ship a credential-shaped pref in a sendable zip,
+            // even if a future feature stores one here.
+            if (lo.contains("token") || lo.contains("password")
+                    || lo.contains("secret") || lo.contains("api_key")) {
+                sb.append(k).append("=(omitido)\n");
+                continue;
+            }
+            sb.append(k).append('=').append(String.valueOf(all.get(k))).append('\n');
+        }
+        sb.append("\n=== Paths ===\n");
+        sb.append("userDir=").append(userDir(this).getAbsolutePath()).append('\n');
+        sb.append("saveDir=").append(saveDir(this).getAbsolutePath()).append('\n');
+        sb.append("backupDir=").append(backupDir(this).getAbsolutePath()).append('\n');
+        sb.append("diagnosticsDir=").append(diagnosticsDir(this).getAbsolutePath()).append('\n');
+        sb.append("gameDir=").append(gameDir(this).getAbsolutePath()).append('\n');
+        return sb.toString();
+    }
+
+    private void createDiagnosticPackage() {
+        if (diagZipRunning) return;
+        diagZipRunning = true;
+        if (diagZipBtn != null) diagZipBtn.setEnabled(false);
+        status.setText(R.string.status_diag_zip_working);
+        new Thread(() -> {
+            try {
+                SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                String tags = DiagnosticPackage.collectTagsText(userDir(this),
+                        p.getString("log_tags_last", ""),
+                        p.getString("log_tags_filter", ""));
+                DiagnosticPackage.Result r = DiagnosticPackage.create(
+                        diagnosticsDir(this), userDir(this),
+                        buildConfigSnapshot(), tags,
+                        "v" + BuildConfig.VERSION_NAME
+                                + " (code " + BuildConfig.VERSION_CODE + ")",
+                        System.currentTimeMillis());
+                final String path = r.file.getAbsolutePath();
+                final long kb = Math.max(1L, (r.bytes + 1023L) / 1024L);
+                ui.post(() -> {
+                    diagZipRunning = false;
+                    if (diagZipBtn != null) diagZipBtn.setEnabled(true);
+                    if (isFinishing() || isDestroyed()) return;
+                    status.setText(getString(R.string.status_diag_zip_done,
+                            r.file.getName(), kb));
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.diag_zip_title)
+                            .setMessage(getString(R.string.diag_zip_message, path, kb))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .setNeutralButton(R.string.diag_zip_copy_path, (d, w) -> {
+                                ClipboardManager cm = (ClipboardManager)
+                                        getSystemService(CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(ClipData.newPlainText(
+                                            "re7-diagnostic-zip-path", path));
+                                    status.setText(R.string.diag_zip_path_copied);
+                                }
+                            })
+                            .show();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    diagZipRunning = false;
+                    if (diagZipBtn != null) diagZipBtn.setEnabled(true);
+                    if (isFinishing() || isDestroyed()) return;
+                    status.setText(getString(R.string.status_diag_zip_failed,
+                            String.valueOf(e.getMessage())));
+                });
+            }
+        }, "diagnostic-zip").start();
+    }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         /* Predictive back (Android 13+ gesture; default-on for
@@ -2493,6 +3666,13 @@ public class Launcher extends Activity {
         for (File d : allImportDirs(this)) d.mkdirs();
         userDir(this).mkdirs();
         saveDir(this);
+        // Isolated save profiles: adopt existing saves into the
+        // default profile on first run and recover any interrupted
+        // switch before PLAY/autostart can touch the live saves.
+        // Async (adoption/recovery copy whole saves); the busy gate
+        // holds PLAY/autostart/import/backup until it finishes, and
+        // only a failed journal recovery blocks PLAY afterwards.
+        ensureSaveProfilesAsync();
         /* Pre-warm the bundled PanVK extraction off the main thread:
          * the first extraction decodes/inflates ~30 MB, and doing that
          * synchronously at game start risks an ANR. In auto mode (or a
@@ -2530,17 +3710,8 @@ public class Launcher extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
 
-        TextView credit = new TextView(this);
-        credit.setText("Modified and Enhanced by XHYN_PH");
-        credit.setTextColor(Color.rgb(236, 132, 134));
-        credit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        credit.setPaintFlags(credit.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
-        credit.setPadding(0, dp(2), 0, dp(4));
-        credit.setOnClickListener(v -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://youtube.com/@xhyn_ph"))); }
-            catch (Throwable ignored) { }
-        });
-        col.addView(credit);
+        // Visual footer brand removed at owner request; upstream
+        // attribution/license stay in LICENSE, README and notices.
 
         TextView sub = new TextView(this);
         sub.setText(getString((!BuildConfig.LAZY_JIT || Re7Activity.hasBundledAot(this)) ? R.string.subtitle_aot : R.string.subtitle_lazy, BuildConfig.VERSION_NAME));
@@ -2967,6 +4138,10 @@ public class Launcher extends Activity {
         exportLogBtn.setText(R.string.btn_export_log);
         exportLogBtn.setOnClickListener(v -> exportRuntimeLog());
         logRow.addView(exportLogBtn, wp);
+        logTagsBtn = new Button(this);
+        logTagsBtn.setText(R.string.btn_log_tags);
+        logTagsBtn.setOnClickListener(v -> showLogTagsDialog());
+        logRow.addView(logTagsBtn, wp);
         col.addView(logRow);
 
         LinearLayout sessionRow = new LinearLayout(this);
@@ -2981,6 +4156,15 @@ public class Launcher extends Activity {
         backupSavesBtn.setOnClickListener(v -> backupSaves());
         sessionRow.addView(backupSavesBtn, wp);
         col.addView(sessionRow);
+
+        LinearLayout diagRow = new LinearLayout(this);
+        diagRow.setOrientation(LinearLayout.HORIZONTAL);
+        diagRow.setPadding(0, dp(6), 0, 0);
+        diagZipBtn = new Button(this);
+        diagZipBtn.setText(R.string.btn_diagnostic_zip);
+        diagZipBtn.setOnClickListener(v -> createDiagnosticPackage());
+        diagRow.addView(diagZipBtn, wp);
+        col.addView(diagRow);
 
         helpView = new TextView(this);
         helpView.setTextColor(Color.rgb(164, 156, 154));
@@ -3131,6 +4315,46 @@ public class Launcher extends Activity {
         barLp.topMargin = dp(6);
         hero.addView(bar, barLp);
 
+        // Active save profile pill (main screen): slim glass pill in
+        // the hero palette, left-aligned above the launch-mode row.
+        // Tapping it opens Settings > Tools, where profiles are
+        // managed. Background, music and dock are untouched.
+        heroSaveProfileBtn = new Button(this);
+        heroSaveProfileBtn.setAllCaps(false);
+        heroSaveProfileBtn.setSingleLine(true);
+        heroSaveProfileBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heroSaveProfileBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        heroSaveProfileBtn.setPadding(dp(14), 0, dp(14), 0);
+        heroSaveProfileBtn.setBackground(heroBg(COL_PILL_GLASS, COL_MOSS_STROKE, 14));
+        heroSaveProfileBtn.setTextColor(COL_TEXT);
+        heroSaveProfileBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        heroSaveProfileBtn.setOnClickListener(v -> {
+            selectSettingsTab(4);
+            setAdvancedPanelVisible(true);
+        });
+        LinearLayout.LayoutParams heroSaveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        heroSaveLp.gravity = Gravity.START;
+        heroSaveLp.topMargin = dp(8);
+        hero.addView(heroSaveProfileBtn, heroSaveLp);
+        // Live active-config summary (item 2): compact panel right
+        // before launch, same glass style as the status pill. Text
+        // is rebuilt in updateHeroConfigSummary from the real prefs
+        // on every updateSettingButtons() pass.
+        heroConfigSummary = new TextView(this);
+        heroConfigSummary.setTextColor(COL_MUTED);
+        heroConfigSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        heroConfigSummary.setMaxLines(2);
+        heroConfigSummary.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heroConfigSummary.setBackground(heroBg(
+                Color.argb(150, 13, 17, 14), COL_MOSS_STROKE, 12));
+        heroConfigSummary.setPadding(dp(12), dp(5), dp(12), dp(5));
+        LinearLayout.LayoutParams cfgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cfgLp.topMargin = dp(8);
+        hero.addView(heroConfigSummary, cfgLp);
+
         // Launch-mode segmented control, directly above the dock so
         // the Play now / Wait for compile choice is visible next to
         // PLAY on the main screen (see setLaunchMode). Selection is
@@ -3161,7 +4385,10 @@ public class Launcher extends Activity {
         launchModeRow.addView(launchWaitBtn, launchWaitLp);
         hero.addView(launchModeRow, launchModeLp);
 
-        // Bottom dock: padding 24, gap 20, cards 820/330/330/656.
+        // Bottom dock, organized (item 6): profile 600, the three
+        // secondary options (Cache/Music/Settings) EQUAL at 300
+        // each, Play 536 -- same height, gaps, palette and
+        // background as before; only the unequal widths change.
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
         dock.setGravity(Gravity.CENTER_VERTICAL);
@@ -3176,7 +4403,7 @@ public class Launcher extends Activity {
         styleHeroButton(heroProfileBtn, COL_CARD_GLASS, COL_PILL_STROKE);
         heroProfileBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         heroProfileBtn.setPadding(dp(16), dp(4), dp(12), dp(4));
-        dock.addView(heroProfileBtn, new LinearLayout.LayoutParams(0, dp(52), 820f));
+        dock.addView(heroProfileBtn, new LinearLayout.LayoutParams(0, dp(52), 600f));
 
         heroCacheBtn = new Button(this);
         heroCacheBtn.setOnClickListener(v -> {
@@ -3184,9 +4411,17 @@ public class Launcher extends Activity {
         });
         styleHeroButton(heroCacheBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
         heroCacheBtn.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams cacheLp = new LinearLayout.LayoutParams(0, dp(52), 330f);
+        LinearLayout.LayoutParams cacheLp = new LinearLayout.LayoutParams(0, dp(52), 300f);
         cacheLp.leftMargin = dp(8);
         dock.addView(heroCacheBtn, cacheLp);
+
+        heroMusicBtn = new Button(this);
+        heroMusicBtn.setOnClickListener(v -> cycleMusicVolume());
+        styleHeroButton(heroMusicBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
+        heroMusicBtn.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams musicLp = new LinearLayout.LayoutParams(0, dp(52), 300f);
+        musicLp.leftMargin = dp(8);
+        dock.addView(heroMusicBtn, musicLp);
 
         heroSettingsBtn = new Button(this);
         heroSettingsBtn.setText(twoLineText("≡",
@@ -3196,7 +4431,7 @@ public class Launcher extends Activity {
                         || advancedPanel.getVisibility() != View.VISIBLE));
         styleHeroButton(heroSettingsBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
         heroSettingsBtn.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(0, dp(52), 330f);
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(0, dp(52), 300f);
         settingsLp.leftMargin = dp(8);
         dock.addView(heroSettingsBtn, settingsLp);
 
@@ -3206,7 +4441,7 @@ public class Launcher extends Activity {
         stylePlayButton(play);
         play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
         play.setPadding(dp(12), dp(4), dp(12), dp(4));
-        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(0, dp(52), 656f);
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(0, dp(52), 536f);
         playLp.leftMargin = dp(8);
         dock.addView(play, playLp);
 
@@ -3391,6 +4626,50 @@ public class Launcher extends Activity {
         header.addView(settingsPresetPill);
         main.addView(header);
 
+        // Live active-configuration summary card: same glass/panel
+        // palette as the rest of the sheet, always visible above
+        // the tab pages. Body text is filled by
+        // updateActiveConfigSummary() on every option change.
+        LinearLayout summaryCard = new LinearLayout(this);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        summaryCard.setPadding(dp(14), dp(8), dp(14), dp(8));
+        summaryCard.setBackground(heroBg(COL_PANEL, COL_PILL_STROKE, 10));
+        // Title + live note share one row: landscape height is
+        // scarce and the tab pages below need the room.
+        LinearLayout summaryHead = new LinearLayout(this);
+        summaryHead.setOrientation(LinearLayout.HORIZONTAL);
+        summaryHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView summaryTitle = new TextView(this);
+        summaryTitle.setText(R.string.settings_summary_title);
+        summaryTitle.setTextColor(COL_AMBER);
+        summaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        summaryTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        summaryTitle.setLetterSpacing(0.08f);
+        summaryTitle.setSingleLine(true);
+        summaryTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        summaryHead.addView(summaryTitle);
+        TextView summaryNote = new TextView(this);
+        summaryNote.setText(R.string.settings_summary_note);
+        summaryNote.setTextColor(COL_MUTED);
+        summaryNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        summaryNote.setSingleLine(true);
+        summaryNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        summaryNote.setPadding(dp(10), 0, 0, 0);
+        summaryHead.addView(summaryNote, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summaryCard.addView(summaryHead);
+        settingsSummaryBody = new TextView(this);
+        settingsSummaryBody.setTextColor(COL_TEXT);
+        settingsSummaryBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        settingsSummaryBody.setLineSpacing(0f, 1.25f);
+        settingsSummaryBody.setPadding(0, dp(3), 0, 0);
+        summaryCard.addView(settingsSummaryBody);
+        LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        summaryLp.topMargin = dp(10);
+        main.addView(summaryCard, summaryLp);
+
         // One scrollable page per category; scroll position is kept
         // per tab because each page is its own ScrollView.
         FrameLayout pageHost = new FrameLayout(this);
@@ -3416,36 +4695,36 @@ public class Launcher extends Activity {
 
         // Graphics (maliPresetBtn lives in the action bar below as
         // Reset Preset -- same object, same listener).
-        addSettingRow(pages[0], presetBtn);
-        addSettingRow(pages[0], resBtn);
-        addSettingRow(pages[0], aspectBtn);
-        addSettingRow(pages[0], interlacedBtn);
-        addSettingRow(pages[0], fpsBtn);
-        addSettingRow(pages[0], frameQueueBtn);
-        addSettingRow(pages[0], tbdrSafeBtn);
-        addSettingRow(pages[0], dxvkBtn);
-        addSettingRow(pages[0], asyncBtn);
-        addSettingRow(pages[0], vramBtn);
+        addSettingRow(pages[0], presetBtn, R.string.caption_preset);
+        addSettingRow(pages[0], resBtn, R.string.caption_res);
+        addSettingRow(pages[0], aspectBtn, R.string.caption_aspect);
+        addSettingRow(pages[0], interlacedBtn, R.string.caption_interlaced);
+        addSettingRow(pages[0], fpsBtn, R.string.caption_fps);
+        addSettingRow(pages[0], frameQueueBtn, R.string.caption_frame_queue);
+        addSettingRow(pages[0], tbdrSafeBtn, R.string.caption_tbdr_safe);
+        addSettingRow(pages[0], dxvkBtn, R.string.caption_dxvk);
+        addSettingRow(pages[0], asyncBtn, R.string.caption_async);
+        addSettingRow(pages[0], vramBtn, R.string.caption_vram);
         // Performance
-        addSettingRow(pages[1], cpuBtn);
-        addSettingRow(pages[1], shaderBtn);
-        addSettingRow(pages[1], thermalBtn);
-        addSettingRow(pages[1], turboBtn);
-        addSettingRow(pages[1], perfLogBtn);
-        addSettingRow(pages[1], gpuProfBtn);
-        addSettingRow(pages[1], jitCompatBtn);
-        addSettingRow(pages[1], jitPrecompileBtn);
-        addSettingRow(pages[1], jitPrecompileAllBtn);
-        addSettingRow(pages[1], jitPrecompileWaitBtn);
-        addSettingRow(pages[1], resIdxFixBtn);
-        addSettingRow(pages[1], hudBtn);
+        addSettingRow(pages[1], cpuBtn, R.string.caption_cpu_cores);
+        addSettingRow(pages[1], shaderBtn, R.string.caption_shader_threads);
+        addSettingRow(pages[1], thermalBtn, R.string.caption_thermal_adaptive);
+        addSettingRow(pages[1], turboBtn, R.string.caption_turbo);
+        addSettingRow(pages[1], perfLogBtn, R.string.caption_perf_log);
+        addSettingRow(pages[1], gpuProfBtn, R.string.caption_gpu_prof);
+        addSettingRow(pages[1], jitCompatBtn, R.string.caption_jit_compat);
+        addSettingRow(pages[1], jitPrecompileBtn, R.string.caption_jit_precompile);
+        addSettingRow(pages[1], jitPrecompileAllBtn, R.string.caption_jit_precompile_all);
+        addSettingRow(pages[1], jitPrecompileWaitBtn, R.string.caption_jit_precompile_wait);
+        addSettingRow(pages[1], resIdxFixBtn, R.string.caption_res_idx_fix);
+        addSettingRow(pages[1], hudBtn, R.string.caption_fps_hud);
         // Driver & controls
-        addSettingRow(pages[2], drvBtn);
-        addSettingRow(pages[2], importDrvBtn);
+        addSettingRow(pages[2], drvBtn, R.string.caption_driver);
+        addSettingRow(pages[2], importDrvBtn, R.string.caption_import_driver);
         addSettingRow(pages[2], removeDrvBtn);
-        addSettingRow(pages[2], touchBtn);
-        addSettingRow(pages[2], rumbleBtn);
-        addSettingRow(pages[2], languageBtn);
+        addSettingRow(pages[2], touchBtn, R.string.caption_touch);
+        addSettingRow(pages[2], rumbleBtn, R.string.caption_rumble);
+        addSettingRow(pages[2], languageBtn, R.string.caption_language);
         // Data & cache
         addSettingRow(pages[3], importBtn);
         addSettingRow(pages[3], packBtn);
@@ -3457,8 +4736,11 @@ public class Launcher extends Activity {
         // Tools
         addSettingRow(pages[4], copyLogBtn);
         addSettingRow(pages[4], exportLogBtn);
+        addSettingRow(pages[4], logTagsBtn);
         addSettingRow(pages[4], summaryBtn);
         addSettingRow(pages[4], backupSavesBtn);
+        buildSaveProfilesSection(pages[4]);
+        addSettingRow(pages[4], diagZipBtn);
         col.removeView(helpView);
         helpView.setTextColor(COL_MUTED);
         LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
@@ -3526,11 +4808,21 @@ public class Launcher extends Activity {
         updateSettingButtons();
         updateJitCacheButton();
         refresh();
-        boolean autoCacheImport = maybeAutoImportEmbeddedCache() || maybeAutoImportDownloadCache();
-        if (launchIntent != null && launchIntent.getBooleanExtra("autostart", false)
-                && GameImporter.installed(gameDir(this))) {
-            if (autoCacheImport) pendingAutostart = true;
-            else startGame();
+        if (saveProfileBusy) {
+            // Auto cache import + autostart wait for the async
+            // profile ensure; its completion runs them in order.
+            startupDeferredForSaveProfiles = true;
+            if (launchIntent != null
+                    && launchIntent.getBooleanExtra("autostart", false)
+                    && GameImporter.installed(gameDir(this)))
+                pendingAutostart = true;
+        } else {
+            boolean autoCacheImport = maybeAutoImportEmbeddedCache() || maybeAutoImportDownloadCache();
+            if (launchIntent != null && launchIntent.getBooleanExtra("autostart", false)
+                    && GameImporter.installed(gameDir(this))) {
+                if (autoCacheImport) pendingAutostart = true;
+                else startGame();
+            }
         }
     }
 
@@ -3542,6 +4834,16 @@ public class Launcher extends Activity {
      *  only -- the button, its listener and its preference are the
      *  original ones, reparented into the category page. */
     private void addSettingRow(LinearLayout page, Button btn) {
+        addSettingRow(page, btn, 0);
+    }
+
+    /** Option row plus a practical one-line caption under it
+     *  (plain language: what it does and the trade-off). The
+     *  caption is a passive TextView -- not clickable, no
+     *  preference, no listener; the button keeps its original
+     *  listener and stored value. captionRes 0 = no caption
+     *  (action buttons in Data/Tools). */
+    private void addSettingRow(LinearLayout page, Button btn, int captionRes) {
         if (btn == null) return;
         ViewGroup parent = (ViewGroup) btn.getParent();
         if (parent != null) parent.removeView(btn);
@@ -3553,7 +4855,13 @@ public class Launcher extends Activity {
         btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         btn.setPadding(dp(14), dp(6), dp(14), dp(6));
-        int fill = (page.getChildCount() % 2 == 0) ? COL_PANEL : COL_PANEL_ALT;
+        // Alternate fills by row (button) count, not child count:
+        // caption TextViews are children too and must not flip it.
+        int rows = 0;
+        for (int i = 0; i < page.getChildCount(); i++) {
+            if (page.getChildAt(i) instanceof Button) rows++;
+        }
+        int fill = (rows % 2 == 0) ? COL_PANEL : COL_PANEL_ALT;
         android.graphics.drawable.StateListDrawable bg =
                 new android.graphics.drawable.StateListDrawable();
         bg.addState(new int[] { -android.R.attr.state_enabled },
@@ -3566,6 +4874,16 @@ public class Launcher extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         lp.topMargin = dp(6);
         page.addView(btn, lp);
+        if (captionRes != 0) {
+            TextView caption = new TextView(this);
+            caption.setText(captionRes);
+            caption.setTextColor(COL_MUTED);
+            caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            caption.setPadding(dp(14), dp(2), dp(14), 0);
+            page.addView(caption, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
     }
 
     private void selectSettingsTab(int idx) {
@@ -3677,7 +4995,64 @@ public class Launcher extends Activity {
 
     private void startAmbientAudio() {
         if (ambientAudio == null) ambientAudio = new LauncherAmbientAudio(this);
+        ambientAudio.setUserVolumeScale(musicVolumePct(
+                getSharedPreferences(PREFS, MODE_PRIVATE)) / 100f);
         ambientAudio.start();
+    }
+
+    /** Hero active-config line from the real stored prefs. The
+     *  DXVK values mirror the native rules in android_main.c:
+     *  DXVK 2.6.9 + Mali forces gplAsyncCache/minSwapchainLatency
+     *  False; off Mali they follow async/frame-queue; unknown SoC
+     *  or other backends show n/a, never an invented value. ADPF is the
+     *  runtime APerformanceHint session (API 31+, on unless
+     *  RE2_ADPF=0, which the launcher never sets). MP4 video goes
+     *  through AMediaCodec (re2_compat.c). Display only. */
+    private void updateHeroConfigSummary(SharedPreferences p) {
+        if (heroConfigSummary == null) return;
+        String profile = p.getString(PREF_HERO_PROFILE, "mali_g99");
+        int name = "balanced".equals(profile)
+                ? R.string.hero_profile_balanced
+                : "custom".equals(profile)
+                        ? R.string.hero_profile_custom
+                        : R.string.hero_profile_mali;
+        String vram = p.getString(PREF_VRAM_MB, "2048");
+        String vramLabel = "auto".equals(vram)
+                ? getString(R.string.config_vram_auto)
+                : vram + " MiB";
+        boolean dxvk269 = "2.6.9".equals(p.getString(PREF_DXVK_VER, "1.9.2"));
+        // Native rule (android_main.c): the forced False pair is
+        // Mali+2.6.9 only. Off Mali the conf emits gplAsyncCache=
+        // (async && gpl) and minSwapchainLatency=(frameQueue==1).
+        // GPU vendor is not directly readable in the launcher, so
+        // derive it from the SoC (MediaTek = Mali on this device
+        // class, Qualcomm = Adreno); unknown SoC shows n/a instead
+        // of inventing a value.
+        String soc = "";
+        if (Build.VERSION.SDK_INT >= 31) {
+            soc = (Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL)
+                    .toLowerCase(Locale.ROOT);
+        }
+        String hw = (Build.HARDWARE == null ? "" : Build.HARDWARE)
+                .toLowerCase(Locale.ROOT);
+        boolean maliSoc = soc.contains("mediatek") || hw.startsWith("mt");
+        boolean adrenoSoc = soc.contains("qualcomm")
+                || hw.contains("qcom");
+        String gpl = "n/a";
+        String msl = "n/a";
+        if (dxvk269 && maliSoc) {
+            gpl = "False";
+            msl = "False";
+        } else if (dxvk269 && adrenoSoc) {
+            boolean gplAsync = "gpl_async".equals(
+                    p.getString(PREF_DXVK_ASYNC, "gpl_async"));
+            gpl = gplAsync ? "True" : "False";
+            msl = p.getInt(PREF_FRAME_QUEUE, 1) == 1 ? "True" : "False";
+        }
+        String adpf = getString(Build.VERSION.SDK_INT >= 31
+                ? R.string.config_value_on : R.string.config_value_off);
+        heroConfigSummary.setText(getString(R.string.config_summary_line,
+                getString(name), vramLabel, gpl, msl, adpf));
     }
 
     @Override protected void onPause() {
@@ -3704,6 +5079,14 @@ public class Launcher extends Activity {
             launchingGame = false;
             gameLaunchPaused = false;
         }
+        // Refresh save-profile identity/stats: returning from the
+        // game the live folder is newer than the snapshot the UI
+        // holds, and saves may have been edited over USB while the
+        // launcher was backgrounded. Async; the busy gate holds
+        // PLAY/backup/import until it finishes (a journal would mean
+        // a switch was interrupted, which recovery must finish
+        // before PLAY anyway).
+        if (!launchBlip) ensureSaveProfilesAsync();
         boolean panelOpen = isPanelOpen();
         if (videoBackground != null) {
             videoBackground.setWanted(!panelOpen && !launchBlip);
@@ -3744,6 +5127,17 @@ public class Launcher extends Activity {
             play.setEnabled(false);
             return;
         }
+        if (saveProfileBusy || !saveProfileReady) {
+            play.setEnabled(false);
+            status.setText(R.string.save_profile_loading);
+            return;
+        }
+        if (saveProfileBlocking) {
+            play.setEnabled(false);
+            status.setText(getString(R.string.save_profile_failed,
+                    saveProfileError != null ? saveProfileError : "?"));
+            return;
+        }
 
         File found = gameDir(this);
         boolean ok = GameImporter.installed(found);
@@ -3751,7 +5145,9 @@ public class Launcher extends Activity {
         packSearch.add(GameImporter.HUB_FALLBACK);
         File pack = ok ? null : GameImporter.findPack(packSearch);
         if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
-        play.setEnabled(ok);
+        // Degraded (state null, no journal) still plays: the live
+        // saves were never touched by the failed adoption/migration.
+        play.setEnabled(ok && !saveProfileBusy && !manualBackupRunning);
         if (ok) {
             String src;
             if (isSdCard(this, found)) src = getString(R.string.status_source_sdcard);
@@ -3764,14 +5160,22 @@ public class Launcher extends Activity {
     }
 
     private void setBusy(boolean busy) {
-        play.setEnabled(!busy && !cacheImporting && GameImporter.installed(gameDir(this)));
+        play.setEnabled(!busy && !cacheImporting && !saveProfileBusy
+                && saveProfileReady && !saveProfileBlocking
+                && !manualBackupRunning
+                && GameImporter.installed(gameDir(this)));
         importBtn.setEnabled(!busy);
         packBtn.setEnabled(!busy);
-        if (importCacheBtn != null) importCacheBtn.setEnabled(!busy);
-        if (backupSavesBtn != null) backupSavesBtn.setEnabled(!busy);
+        if (importCacheBtn != null)
+            importCacheBtn.setEnabled(!busy && !saveProfileBusy);
+        if (backupSavesBtn != null)
+            backupSavesBtn.setEnabled(!busy && !saveProfileBusy
+                    && !manualBackupRunning);
+        if (diagZipBtn != null) diagZipBtn.setEnabled(!busy && !diagZipRunning);
         if (launchNowBtn != null) launchNowBtn.setEnabled(!busy);
         if (launchWaitBtn != null) launchWaitBtn.setEnabled(!busy);
-        if (downloadCacheBtn != null) downloadCacheBtn.setEnabled(!busy);
+        if (downloadCacheBtn != null)
+            downloadCacheBtn.setEnabled(!busy && !saveProfileBusy);
         if (busy) {
             if (clearJitBtn != null) clearJitBtn.setEnabled(false);
             if (clearDxvkBtn != null) clearDxvkBtn.setEnabled(false);
@@ -3781,6 +5185,7 @@ public class Launcher extends Activity {
         }
         cancelBtn.setVisibility(busy ? View.VISIBLE : View.GONE);
         bar.setVisibility(busy ? View.VISIBLE : View.GONE);
+        updateSaveProfileUi();
     }
 
     private void unpack(File pack, Runnable afterwards) {
@@ -3810,8 +5215,11 @@ public class Launcher extends Activity {
                 if (packFd != null) { try { packFd.close(); } catch (Exception ignored) { } packFd = null; }
                 setBusy(false);
                 refresh();
+                ensureSaveProfilesAsync();
                 boolean ok = GameImporter.installed(gameDir(this));
-                play.setEnabled(ok);
+                play.setEnabled(ok && saveProfileReady
+                        && !saveProfileBusy && !saveProfileBlocking
+                        && !manualBackupRunning);
                 status.setText(ok ? getString(R.string.status_ready_to_play, res.message) : res.message);
             });
         }, "unpack").start();
@@ -3832,6 +5240,22 @@ public class Launcher extends Activity {
     private void startGame() {
         if (cacheImporting) {
             status.setText(R.string.status_cache_import_wait);
+            return;
+        }
+        if (saveProfileBusy || !saveProfileReady) {
+            status.setText(R.string.save_profile_loading);
+            return;
+        }
+        if (manualBackupRunning) {
+            status.setText(R.string.save_profile_busy);
+            return;
+        }
+        // Only a failed journal recovery blocks PLAY. Degraded
+        // (adoption/migration failed without a journal, state null)
+        // plays on the untouched live saves, profiles disabled.
+        if (saveProfileBlocking) {
+            status.setText(getString(R.string.save_profile_failed,
+                    saveProfileError != null ? saveProfileError : "?"));
             return;
         }
         // PLAY wins over a background auto backup: cancel it
@@ -3943,8 +5367,15 @@ public class Launcher extends Activity {
             }, "log-export").start();
             return;
         }
-        if (req == EXPORT_SAVES && res == RESULT_OK && data != null && data.getData() != null) {
-            writeSavesBackup(data.getData());
+        if (req == EXPORT_SAVES) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                writeSavesBackup(data.getData());
+            } else {
+                manualBackupRunning = false;
+                updateSaveProfileUi();
+                if (play != null && importer == null) refresh();
+                ensureSaveProfilesAsync();
+            }
             return;
         }
         if (req == PICK_CACHE && res == RESULT_OK && data != null && data.getData() != null) {
