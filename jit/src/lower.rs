@@ -102,6 +102,29 @@ pub fn narrow_reload_enabled() -> bool {
     })
 }
 
+/// jit-deep codegen (extended arith fusion, completed dead-flag gating,
+/// direct-link site cache) entered in the 0.5.15 integration and the game
+/// has presented black ever since (0.5.15/0.5.16 logs: presents continue,
+/// guest never reaches save-read/audio, RemoteStorage path arrives
+/// truncated). Until the guilty item is isolated on device, deep codegen
+/// is OFF by default and the proven 0.5.13 (cache v5) lowering is what
+/// compiles: CMP/TEST fusion only, basic dead-flag gating only, flag
+/// vars always defined by ADC/SBB/MUL/PTEST/SHLD/SHRD/RCL/RCR/CLC/STC/
+/// CMC/SAHF/IMUL-1op. Re-enable for bisect with W64_JIT_DEEP=1 (the
+/// cache version bump to v8 keeps deep-compiled v6/v7 records from ever
+/// loading into a suspect-isolation session; see cache.rs).
+pub fn jit_deep_enabled() -> bool {
+    static DEEP: OnceLock<bool> = OnceLock::new();
+    *DEEP.get_or_init(|| {
+        let deep = std::env::var("W64_JIT_DEEP").map(|v| v.trim() == "1").unwrap_or(false);
+        eprintln!(
+            "[jit] jit-deep codegen {} (W64_JIT_DEEP; default off = 0.5.13 lowering)",
+            if deep { "ON" } else { "off" }
+        );
+        deep
+    })
+}
+
 fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
     matches!(
         m,
@@ -131,22 +154,27 @@ fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
             | Mnemonic::Ucomiss
             | Mnemonic::Comisd
             | Mnemonic::Ucomisd
+    ) || (jit_deep_enabled()
+        && matches!(
+            m,
             // jit-deep: these used to compute/def flag vars unconditionally
             // even when liveness proved every written bit dead. Their
-            // lowering now gates each def on cur_live_flags (ADC/SBB/RCL/
+            // lowering gates each def on cur_live_flags (ADC/SBB/RCL/
             // RCR/CMC still *read* CF, which rflags_read accounts for).
-            | Mnemonic::Adc
-            | Mnemonic::Sbb
-            | Mnemonic::Mul
-            | Mnemonic::Clc
-            | Mnemonic::Stc
-            | Mnemonic::Cmc
-            | Mnemonic::Ptest
-            | Mnemonic::Shld
-            | Mnemonic::Shrd
-            | Mnemonic::Rcl
-            | Mnemonic::Rcr
-    )
+            // Gated only under W64_JIT_DEEP=1; suspect isolation keeps the
+            // unconditional 0.5.13 defs (see flag_live).
+            Mnemonic::Adc
+                | Mnemonic::Sbb
+                | Mnemonic::Mul
+                | Mnemonic::Clc
+                | Mnemonic::Stc
+                | Mnemonic::Cmc
+                | Mnemonic::Ptest
+                | Mnemonic::Shld
+                | Mnemonic::Shrd
+                | Mnemonic::Rcl
+                | Mnemonic::Rcr
+        ))
 }
 
 fn compute_function_usage(
@@ -309,13 +337,15 @@ fn compute_function_usage(
         let rmod = ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined();
         if (rmod & ALL_ARITH_FLAGS) != 0 {
             if is_live_flag_gated_mnemonic(m)
-                || (matches!(m, Mnemonic::Imul) && ins.op_count() == 1)
+                || (jit_deep_enabled()
+                    && matches!(m, Mnemonic::Imul)
+                    && ins.op_count() == 1)
             {
                 if live != 0 {
                     uses_flags = true;
                     writes_flags = true;
                 }
-            } else if !matches!(m, Mnemonic::Imul) {
+            } else if !matches!(m, Mnemonic::Imul) || ins.op_count() == 1 {
                 uses_flags = true;
                 writes_flags = true;
             }
@@ -1581,7 +1611,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     #[inline]
     pub(crate) fn flag_live(&self, bit: u32) -> bool {
-        (self.cur_live_flags & bit) != 0
+        // Suspect isolation (jit-deep off): every flag def gated through this
+        // helper is emitted unconditionally, exactly like the proven
+        // 0.5.13 lowering. Basic DFE in set_*_flags reads cur_live_flags
+        // directly and is unaffected.
+        !jit_deep_enabled() || (self.cur_live_flags & bit) != 0
     }
 
     fn set_zsp_flags(&mut self, res: Value, width: u32) {
@@ -2007,12 +2041,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return None;
         }
         let m0 = ins.mnemonic();
-        if !matches!(
-            m0,
-            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Sub | Mnemonic::Add
-                | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor
-                | Mnemonic::Inc | Mnemonic::Dec
-        ) {
+        // Suspect isolation: only the CMP/TEST fusion proven in 0.5.13; the
+        // arith/logic producers are jit-deep (W64_JIT_DEEP=1).
+        if !matches!(m0, Mnemonic::Cmp | Mnemonic::Test)
+            && !(jit_deep_enabled()
+                && matches!(
+                    m0,
+                    Mnemonic::Sub
+                        | Mnemonic::Add
+                        | Mnemonic::And
+                        | Mnemonic::Or
+                        | Mnemonic::Xor
+                        | Mnemonic::Inc
+                        | Mnemonic::Dec
+                ))
+        {
             return None;
         }
         let m1 = next_ins.mnemonic();

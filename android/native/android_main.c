@@ -367,6 +367,43 @@ static void env_from_property(void)
     }
 }
 
+/* Tela preta 0.5.15/0.5.16 -- suspect isolation, NOT broad safe mode
+ * (see TELA_PRETA_SUSPEITAS_REPORT.md). Evidence: presents/HUD alive,
+ * guest never reaches save-read/audio/MF, and the RemoteStorage path
+ * arrives truncated at exactly 8 chars ("./win64_") where 0.5.13 had
+ * the full "./win64_save/data00-128.bin". Only integration items with
+ * a direct mechanism to corrupt guest memory/strings or feed the
+ * guest wrong data/metadata before that point are OFF by default:
+ *   - jit-deep codegen (fusion/DFE/direct-link) + cache v8, gated in
+ *     the JIT itself (W64_JIT_DEEP=1 re-enables; v6/v7 never load);
+ *   - HP_NEON_COPY: HLE memcpy/memset/memmove write guest buffers
+ *     directly (17..4096 B window covers path-sized copies);
+ *   - HP_IO_CACHE: .pak block LRU fills guest buffers from cached
+ *     blocks (wrong block/offset = corrupted guest data pre-#13);
+ *   - HP_DIRCACHE: guest-visible stat/listing metadata + host-path
+ *     resolution cache (stat hit logged right before the truncated
+ *     #13; stale metadata can divert the guest before save-read).
+ * Everything else from the integration stays ON (dynprio, idle-poll,
+ * yield, tick, xinput cache, scratch, contain, memshed, frame-relief,
+ * transition cleanup, aux gates/conc, lock fast paths, audio/MF
+ * pools, compile backpressure, log early-out, MF release, profiler,
+ * launcher features): audit + log timing give them no mechanism to
+ * truncate a guest string or stall the guest before save-read (see
+ * report, item by item). Each suspect keeps its kill-switch and can
+ * be re-enabled ONE at a time for bisect via debug.re7recomp.env
+ * (NAME=1), which env_from_property() applies first -- setenv(...,0)
+ * below never overrides an explicit value. */
+static void black_screen_suspects_defaults(void)
+{
+    static const char *const off_by_default[] = {
+        "HP_NEON_COPY", /* wave13 NEON memcpy/memset/memmove (guest buffers) */
+        "HP_DIRCACHE",  /* wave13 stat/list metadata cache (guest-visible) */
+        "HP_IO_CACHE",  /* .pak block LRU (fills guest buffers) */
+    };
+    for (size_t i = 0; i < sizeof off_by_default / sizeof *off_by_default; i++)
+        setenv(off_by_default[i], "0", 0);
+}
+
 static int g_rc = -1;
 static void *game_thread(void *arg)
 {
@@ -1126,6 +1163,7 @@ static void archive_prev_log(const char *userdir, const char *logp)
 __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 {
     env_from_property();
+    black_screen_suspects_defaults();
     snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.re7recomp/files/game");
     snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.re7recomp/files/user");
     mkdir(w64_userdir, 0777);
@@ -1193,6 +1231,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     archive_prev_log(w64_userdir, logp);
     unlink(logp);
     setenv("W64_LOGFILE", logp, 0);
+    w64_log("[tela-preta] only black-screen suspects off by default (jit-deep+cache-v8, neon-copy, dircache, io-cache; all other integration optimizations ON; re-enable one suspect via debug.re7recomp.env NAME=1, jit-deep via W64_JIT_DEEP=1)");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}

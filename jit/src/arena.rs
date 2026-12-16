@@ -28,9 +28,12 @@ const LINK_MASK: usize = LINK_SLOTS - 1;
 fn direct_link_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("W64_JIT_DIRECT_LINK")
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true);
+        // Suspect isolation: direct-link is jit-deep; off unless W64_JIT_DEEP=1
+        // (see lower::jit_deep_enabled) and not explicitly disabled.
+        let on = crate::lower::jit_deep_enabled()
+            && std::env::var("W64_JIT_DIRECT_LINK")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(true);
         eprintln!("[jit] direct-link site cache {} (W64_JIT_DIRECT_LINK)", if on { "on" } else { "off" });
         on
     })
@@ -810,6 +813,10 @@ mod tests {
 
     #[test]
     fn direct_link_site_cache_hit_miss_and_validation() {
+        // Suspect isolation: direct-link only exists under W64_JIT_DEEP=1.
+        if !direct_link_enabled() {
+            return;
+        }
         let table = CodeTable::new();
         let func: SeNtFn64 = unsafe { core::mem::transmute(0x2000usize) };
         // Unknown site misses; wrong target for a known site also misses
