@@ -1,6 +1,8 @@
 # Standalone build environment for Project Nemesis (RE Engine 2019) (Clean-Room Cranelift ARM64 Lazy JIT).
 #   ./build.sh --lazy
-FROM debian:bookworm
+# Docker Hub auth (401) broke CI runs 49905144420/49905657297; AWS public
+# mirror of the same official debian image avoids the registry login path.
+FROM public.ecr.aws/docker/library/debian:bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       clang lld cmake ninja-build make gdb git curl ca-certificates unzip xz-utils file binutils \
