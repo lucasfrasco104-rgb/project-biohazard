@@ -3,8 +3,41 @@
 //! x87 fallback, and relocatable helper table for persistent on-device code cache).
 
 use crate::cpu::*;
+use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+/// Batched hot-path counters (jit-deep): TLS pending flushed to globals
+/// every 8192 events, same discipline as the arena lookup counters --
+/// a fetch_add per call/tail-hop would hammer one cache line at
+/// millions of transitions/s across guest threads.
+static TAIL_HOPS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static TAIL_PENDING: Cell<u64> = const { Cell::new(0) };
+    static DIRECT_PENDING: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+fn bump(pending: &'static std::thread::LocalKey<Cell<u64>>, global: &AtomicU64) {
+    pending.with(|c| {
+        let n = c.get() + 1;
+        if n >= 8192 {
+            c.set(0);
+            global.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
+pub fn tail_hops() -> u64 {
+    TAIL_HOPS.load(Ordering::Relaxed)
+}
+
+pub fn direct_calls() -> u64 {
+    DIRECT_CALLS.load(Ordering::Relaxed)
+}
 
 // Optional NT hooks bound by nt_driver64.h at arming.
 pub static NT_TURN_ENTER: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -482,6 +515,7 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
 unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     let cpu = &mut *c;
     while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
+        bump(&TAIL_PENDING, &TAIL_HOPS);
         let next = cpu.rip;
         rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
     }
@@ -498,6 +532,7 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
+    bump(&DIRECT_PENDING, &DIRECT_CALLS);
     let cpu = &mut *c;
     if cpu.error != SE_OK {
         return cpu.error;
@@ -510,7 +545,9 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
     cpu.call_depth += 1;
-    let rc = if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
+    // Direct-link site cache keyed by this call site's resume PC; on a
+    // miss the normal lookup/compile runs and publishes the site.
+    let rc = if let Some((func, has_eh)) = crate::nt_direct_lookup_global(resume, target) {
         invoke_jit(c, target, func, has_eh)
     } else {
         nt_dispatch_one(c, target, resume, new_rsp)

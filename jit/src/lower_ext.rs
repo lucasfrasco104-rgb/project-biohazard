@@ -7,7 +7,7 @@ use crate::memory::HelperId;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value};
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register, RflagsBits};
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// Load a 128-bit XMM operand into two `i64` values `(lo, hi)`.
@@ -144,19 +144,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // Flag / control / misc instructions
             // ----------------------------------------------------------------
             Mnemonic::Clc => {
-                let z = self.b.ins().iconst(types::I8, 0);
-                self.b.def_var(self.cf, z);
+                if self.flag_live(RflagsBits::CF) {
+                    let z = self.b.ins().iconst(types::I8, 0);
+                    self.b.def_var(self.cf, z);
+                }
                 return Ok(Some(false));
             }
             Mnemonic::Stc => {
-                let o = self.b.ins().iconst(types::I8, 1);
-                self.b.def_var(self.cf, o);
+                if self.flag_live(RflagsBits::CF) {
+                    let o = self.b.ins().iconst(types::I8, 1);
+                    self.b.def_var(self.cf, o);
+                }
                 return Ok(Some(false));
             }
             Mnemonic::Cmc => {
-                let c = self.b.use_var(self.cf);
-                let nc = self.b.ins().bxor_imm(c, 1);
-                self.b.def_var(self.cf, nc);
+                if self.flag_live(RflagsBits::CF) {
+                    let c = self.b.use_var(self.cf);
+                    let nc = self.b.ins().bxor_imm(c, 1);
+                    self.b.def_var(self.cf, nc);
+                }
                 return Ok(Some(false));
             }
             Mnemonic::Lahf => {
@@ -173,10 +179,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Sahf => {
                 let ah = self.read_gpr(Register::AH);
-                for (var, mask) in [(self.cf, 1i64), (self.pf, 4), (self.af, 16), (self.zf, 64), (self.sf, 128)] {
-                    let m_v = self.and_imm(ah, mask as u64);
-                    let bit = self.b.ins().icmp_imm(IntCC::NotEqual, m_v, 0);
-                    self.b.def_var(var, bit);
+                for (var, mask, live_bit) in [
+                    (self.cf, 1i64, RflagsBits::CF),
+                    (self.pf, 4, RflagsBits::PF),
+                    (self.af, 16, RflagsBits::AF),
+                    (self.zf, 64, RflagsBits::ZF),
+                    (self.sf, 128, RflagsBits::SF),
+                ] {
+                    if self.flag_live(live_bit) {
+                        let m_v = self.and_imm(ah, mask as u64);
+                        let bit = self.b.ins().icmp_imm(IntCC::NotEqual, m_v, 0);
+                        self.b.def_var(var, bit);
+                    }
                 }
                 return Ok(Some(false));
             }
@@ -309,28 +323,34 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let is_zero = self.b.ins().icmp_imm(IntCC::Equal, cnt_eff, 0);
                 let final_res = self.b.ins().select(is_zero, dst, res_raw);
                 self.write_op(ins, 0, final_res, w);
-                // Update ZF/SF/PF/CF when count != 0
-                let old_cf = self.b.use_var(self.cf);
-                let new_cf64 = if m == Mnemonic::Shld {
-                    let s = self.b.ins().ushr(dst, inv);
-                    self.and_imm(s, 1)
-                } else {
-                    let cm1 = self.b.ins().iadd_imm(cnt_eff, -1);
-                    let s = self.b.ins().ushr(dst, cm1);
-                    self.and_imm(s, 1)
-                };
-                let new_cf = self.b.ins().ireduce(types::I8, new_cf64);
-                let cf_v = self.b.ins().select(is_zero, old_cf, new_cf);
-                self.b.def_var(self.cf, cf_v);
-                let zf_new = self.b.ins().icmp_imm(IntCC::Equal, final_res, 0);
-                let old_zf = self.b.use_var(self.zf);
-                let zf_v = self.b.ins().select(is_zero, old_zf, zf_new);
-                self.b.def_var(self.zf, zf_v);
-                let sb = self.b.ins().ushr_imm(final_res, bits - 1);
-                let sf_new = self.b.ins().ireduce(types::I8, sb);
-                let old_sf = self.b.use_var(self.sf);
-                let sf_v = self.b.ins().select(is_zero, old_sf, sf_new);
-                self.b.def_var(self.sf, sf_v);
+                // Update ZF/SF/CF when count != 0, each only if live.
+                if self.flag_live(RflagsBits::CF) {
+                    let old_cf = self.b.use_var(self.cf);
+                    let new_cf64 = if m == Mnemonic::Shld {
+                        let s = self.b.ins().ushr(dst, inv);
+                        self.and_imm(s, 1)
+                    } else {
+                        let cm1 = self.b.ins().iadd_imm(cnt_eff, -1);
+                        let s = self.b.ins().ushr(dst, cm1);
+                        self.and_imm(s, 1)
+                    };
+                    let new_cf = self.b.ins().ireduce(types::I8, new_cf64);
+                    let cf_v = self.b.ins().select(is_zero, old_cf, new_cf);
+                    self.b.def_var(self.cf, cf_v);
+                }
+                if self.flag_live(RflagsBits::ZF) {
+                    let zf_new = self.b.ins().icmp_imm(IntCC::Equal, final_res, 0);
+                    let old_zf = self.b.use_var(self.zf);
+                    let zf_v = self.b.ins().select(is_zero, old_zf, zf_new);
+                    self.b.def_var(self.zf, zf_v);
+                }
+                if self.flag_live(RflagsBits::SF) {
+                    let sb = self.b.ins().ushr_imm(final_res, bits - 1);
+                    let sf_new = self.b.ins().ireduce(types::I8, sb);
+                    let old_sf = self.b.use_var(self.sf);
+                    let sf_v = self.b.ins().select(is_zero, old_sf, sf_new);
+                    self.b.def_var(self.sf, sf_v);
+                }
                 return Ok(Some(false));
             }
             Mnemonic::Rcl | Mnemonic::Rcr => {
@@ -384,9 +404,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     (r, self.b.ins().ireduce(types::I8, cf_bit1))
                 };
                 let final_r = self.b.ins().select(is_zero, a, res);
-                let final_cf = self.b.ins().select(is_zero, old_cf, new_cf);
                 self.write_op(ins, 0, final_r, w);
-                self.b.def_var(self.cf, final_cf);
+                if self.flag_live(RflagsBits::CF) {
+                    let final_cf = self.b.ins().select(is_zero, old_cf, new_cf);
+                    self.b.def_var(self.cf, final_cf);
+                }
                 return Ok(Some(false));
             }
 
@@ -1104,23 +1126,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Ptest => {
                 let (a0, a1) = self.load_xmm_pair(ins, 0);
                 let (b0, b1) = self.load_xmm_pair(ins, 1);
-                let and0 = self.b.ins().band(a0, b0);
-                let and1 = self.b.ins().band(a1, b1);
-                let and_or = self.b.ins().bor(and0, and1);
-                let zf_v = self.b.ins().icmp_imm(IntCC::Equal, and_or, 0);
-                let na0 = self.b.ins().bnot(a0);
-                let na1 = self.b.ins().bnot(a1);
-                let anc0 = self.b.ins().band(na0, b0);
-                let anc1 = self.b.ins().band(na1, b1);
-                let anc_or = self.b.ins().bor(anc0, anc1);
-                let cf_v = self.b.ins().icmp_imm(IntCC::Equal, anc_or, 0);
-                let z8 = self.b.ins().iconst(types::I8, 0);
-                self.b.def_var(self.zf, zf_v);
-                self.b.def_var(self.cf, cf_v);
-                self.b.def_var(self.of, z8);
-                self.b.def_var(self.sf, z8);
-                self.b.def_var(self.pf, z8);
-                self.b.def_var(self.af, z8);
+                if self.flag_live(RflagsBits::ZF) {
+                    let and0 = self.b.ins().band(a0, b0);
+                    let and1 = self.b.ins().band(a1, b1);
+                    let and_or = self.b.ins().bor(and0, and1);
+                    let zf_v = self.b.ins().icmp_imm(IntCC::Equal, and_or, 0);
+                    self.b.def_var(self.zf, zf_v);
+                }
+                if self.flag_live(RflagsBits::CF) {
+                    let na0 = self.b.ins().bnot(a0);
+                    let na1 = self.b.ins().bnot(a1);
+                    let anc0 = self.b.ins().band(na0, b0);
+                    let anc1 = self.b.ins().band(na1, b1);
+                    let anc_or = self.b.ins().bor(anc0, anc1);
+                    let cf_v = self.b.ins().icmp_imm(IntCC::Equal, anc_or, 0);
+                    self.b.def_var(self.cf, cf_v);
+                }
+                if self.flag_live(RflagsBits::OF | RflagsBits::SF | RflagsBits::PF | RflagsBits::AF) {
+                    let z8 = self.b.ins().iconst(types::I8, 0);
+                    if self.flag_live(RflagsBits::OF) { self.b.def_var(self.of, z8); }
+                    if self.flag_live(RflagsBits::SF) { self.b.def_var(self.sf, z8); }
+                    if self.flag_live(RflagsBits::PF) { self.b.def_var(self.pf, z8); }
+                    if self.flag_live(RflagsBits::AF) { self.b.def_var(self.af, z8); }
+                }
                 return Ok(Some(false));
             }
             Mnemonic::Psadbw => {

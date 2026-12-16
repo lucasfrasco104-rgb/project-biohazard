@@ -11,11 +11,73 @@ const CACHE_SLOTS: usize = 1 << 19; // 524,288 slots (~8 MiB, holds full 314k-fu
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const L1_SLOTS: usize = 4096; // 64 KiB per-thread direct-mapped L1d cache
 const L1_MASK: usize = L1_SLOTS - 1;
+/// Direct-link call-site cache (jit-deep): per-thread, keyed by the guest
+/// resume PC of a constant-target CALL site (unique per call instruction)
+/// and validated against its constant target. This is the safe form of
+/// "direct block linking" for this architecture: the Cranelift code bytes
+/// carry no patchable call-site metadata (only Abs8 helper relocs) and
+/// live pages are sealed RX with other threads executing in them, so an
+/// in-place ARM64 B/BL patch would need a backend rewrite + thread
+/// quiesce. A TLS site cache gives the monomorphic fast path with zero
+/// atomics, zero W^X flips and no EH/call-depth bypass: the helper still
+/// owns stack push, call_depth, EH hook and tail-chain semantics.
+/// Kill-switch: W64_JIT_DIRECT_LINK=0.
+const LINK_SLOTS: usize = 1024;
+const LINK_MASK: usize = LINK_SLOTS - 1;
+
+fn direct_link_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("W64_JIT_DIRECT_LINK")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        eprintln!("[jit] direct-link site cache {} (W64_JIT_DIRECT_LINK)", if on { "on" } else { "off" });
+        on
+    })
+}
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
+
+/// Entry alignment policy (jit-deep): every entry keeps the historical
+/// 16-byte alignment; large entries (>= 1 KiB, the ones whose hot loop
+/// almost certainly lives in the first cache lines and which dominate
+/// iTLB/icache footprint) start on a 64-byte cache-line boundary so the
+/// entry/prologue never straddles two lines. Placement only: generated
+/// bytes and the disk-cache format are unchanged, so an existing cache
+/// (embedded or mutable) loads identically and just lands aligned.
+pub const HOT_ENTRY_ALIGN: usize = 64;
+pub const HOT_ENTRY_MIN_BYTES: usize = 1024;
+
+#[inline]
+pub fn entry_align(len: usize) -> usize {
+    if len >= HOT_ENTRY_MIN_BYTES { HOT_ENTRY_ALIGN } else { 16 }
+}
+
+#[inline]
+pub fn align_up(n: usize, align: usize) -> usize {
+    (n + align - 1) & !(align - 1)
+}
+
+/// Bytes an entry occupies in a packed batch, excluding any alignment
+/// padding *before* it (see `aligned_offset`).
+#[inline]
+pub fn entry_need(len: usize) -> usize {
+    align_up(len, entry_align(len))
+}
+
+/// Offset at which an entry of `len` bytes may start at/after `cursor`.
+#[inline]
+pub fn aligned_offset(cursor: usize, len: usize) -> usize {
+    align_up(cursor, entry_align(len))
+}
 
 struct ThreadL1 {
     gen: u64,
     entries: [(u64, usize); L1_SLOTS],
+    /// (resume_pc, target, tagged fn) direct-link entries; same gen
+    /// invalidation as `entries` (cleared together on re-init).
+    link_entries: [(u64, u64, usize); LINK_SLOTS],
+    link_hits_pending: u64,
+    link_miss_pending: u64,
     // 0.4.6: per-thread pending lookup counters, flushed to the global
     // atomics in batches. At 2.4-3.2M lookups/s across ~90 threads the old
     // fetch_add-per-lookup hammered one cache line; now the hot path only
@@ -51,6 +113,9 @@ thread_local! {
         core::cell::UnsafeCell::new(ThreadL1 {
             gen: 0,
             entries: [(0, 0); L1_SLOTS],
+            link_entries: [(0, 0, 0); LINK_SLOTS],
+            link_hits_pending: 0,
+            link_miss_pending: 0,
             hits_pending: 0,
             miss_pending: 0,
             slow_pending: 0,
@@ -74,6 +139,9 @@ pub struct CodeTable {
     l1_hits: AtomicU64,
     l1_miss: AtomicU64,
     slow_probes: AtomicU64,
+    link_hits: AtomicU64,
+    link_miss: AtomicU64,
+    link_published: AtomicU64,
 }
 
 impl CodeTable {
@@ -92,6 +160,9 @@ impl CodeTable {
             l1_hits: AtomicU64::new(0),
             l1_miss: AtomicU64::new(0),
             slow_probes: AtomicU64::new(0),
+            link_hits: AtomicU64::new(0),
+            link_miss: AtomicU64::new(0),
+            link_published: AtomicU64::new(0),
         }
     }
 
@@ -132,6 +203,7 @@ impl CodeTable {
                 }
             } else {
                 l1.entries.fill((0, 0));
+                l1.link_entries.fill((0, 0, 0));
                 l1.gen = cur_gen;
             }
             if !l1.global_mode {
@@ -223,6 +295,110 @@ impl CodeTable {
             }
         }
         self.fallback.lock().unwrap().get(&target).copied()
+    }
+
+    #[inline(always)]
+    fn link_idx(resume_pc: u64) -> usize {
+        (((resume_pc >> 4) ^ (resume_pc >> 15)) as usize) & LINK_MASK
+    }
+
+    /// Direct-link fast path for a constant-target CALL site. Returns the
+    /// previously resolved callee for exactly this (resume_pc, target).
+    #[inline(always)]
+    pub fn get_direct_link(&self, resume_pc: u64, target: u64) -> Option<(SeNtFn64, bool)> {
+        if !direct_link_enabled() {
+            return None;
+        }
+        let cur_gen = self.gen.load(Ordering::Relaxed);
+        let idx = Self::link_idx(resume_pc);
+        let (hit, fh, fm) = L1_CACHE.with(|cell| unsafe {
+            let l1 = &mut *cell.get();
+            if l1.gen != cur_gen {
+                l1.entries.fill((0, 0));
+                l1.link_entries.fill((0, 0, 0));
+                l1.gen = cur_gen;
+            }
+            let (k, t, raw) = *l1.link_entries.get_unchecked(idx);
+            let found = if k == resume_pc && t == target && raw != 0 {
+                Some(Self::unpack(raw))
+            } else {
+                None
+            };
+            if found.is_some() {
+                l1.link_hits_pending += 1;
+            } else {
+                l1.link_miss_pending += 1;
+            }
+            let mut fh = 0u64;
+            let mut fm = 0u64;
+            if l1.link_hits_pending >= COUNTER_FLUSH_BATCH {
+                fh = l1.link_hits_pending;
+                l1.link_hits_pending = 0;
+            }
+            if l1.link_miss_pending >= COUNTER_FLUSH_BATCH {
+                fm = l1.link_miss_pending;
+                l1.link_miss_pending = 0;
+            }
+            (found, fh, fm)
+        });
+        if fh > 0 {
+            self.link_hits.fetch_add(fh, Ordering::Relaxed);
+        }
+        if fm > 0 {
+            self.link_miss.fetch_add(fm, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    /// Publish a resolved constant-target CALL site into this thread's
+    /// direct-link cache. Pure TLS store: no lock, no atomic RMW on the
+    /// hot path, no code-page patch (see LINK_SLOTS doc).
+    #[inline(always)]
+    pub fn publish_direct_link(&self, resume_pc: u64, target: u64, func: SeNtFn64, has_eh: bool) {
+        if !direct_link_enabled() || resume_pc == 0 {
+            return;
+        }
+        let cur_gen = self.gen.load(Ordering::Relaxed);
+        let idx = Self::link_idx(resume_pc);
+        let raw = (func as usize) | (has_eh as usize);
+        let is_new = L1_CACHE.with(|cell| unsafe {
+            let l1 = &mut *cell.get();
+            if l1.gen != cur_gen {
+                l1.entries.fill((0, 0));
+                l1.link_entries.fill((0, 0, 0));
+                l1.gen = cur_gen;
+            }
+            let slot = l1.link_entries.get_unchecked_mut(idx);
+            let is_new = *slot != (resume_pc, target, raw);
+            *slot = (resume_pc, target, raw);
+            is_new
+        });
+        if is_new {
+            self.link_published.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// (link hits, link misses, link publishes); flushes this thread's
+    /// pending TLS counters first (other threads lag by <batch).
+    pub fn link_stats(&self) -> (u64, u64, u64) {
+        let (fh, fm) = L1_CACHE.with(|cell| unsafe {
+            let l1 = &mut *cell.get();
+            let out = (l1.link_hits_pending, l1.link_miss_pending);
+            l1.link_hits_pending = 0;
+            l1.link_miss_pending = 0;
+            out
+        });
+        if fh > 0 {
+            self.link_hits.fetch_add(fh, Ordering::Relaxed);
+        }
+        if fm > 0 {
+            self.link_miss.fetch_add(fm, Ordering::Relaxed);
+        }
+        (
+            self.link_hits.load(Ordering::Relaxed),
+            self.link_miss.load(Ordering::Relaxed),
+            self.link_published.load(Ordering::Relaxed),
+        )
     }
 
     /// Quiet membership probe for the staging neighbor scan: same slot walk
@@ -371,6 +547,20 @@ impl WxArena {
         if p == libc::MAP_FAILED {
             return Err(format!("mmap W^X slab failed (size={size})"));
         }
+        // Best-effort THP hint for the 4 MiB code slab: fewer iTLB entries
+        // for a ~100+ MiB code cache when the kernel allows it (Android
+        // often has THP off / 16 KiB pages, in which case this is a no-op
+        // and must never fail slab allocation). MADV_HUGEPAGE=14 on
+        // Linux/Android; logged once so a runtime.log proves whether the
+        // hint was accepted, not assumed.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let rc = libc::madvise(p, size, 14 /* MADV_HUGEPAGE */);
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                eprintln!("[jit] code arena MADV_HUGEPAGE rc={rc} slab_bytes={size} (best-effort, THP may be off)");
+            });
+        }
         Ok(Slab {
             base: p as *mut u8,
             len: size,
@@ -384,17 +574,17 @@ impl WxArena {
             return Err("empty machine code".into());
         }
         let mut slabs = self.slabs.lock().unwrap();
-        let need = (code.len() + 15) & !15;
+        let need = entry_need(code.len());
         let has_room = slabs
             .last()
-            .map(|s| s.used + need <= s.len)
+            .map(|s| aligned_offset(s.used, code.len()) + need <= s.len)
             .unwrap_or(false);
         if !has_room {
             let slab = self.alloc_slab(need)?;
             slabs.push(slab);
         }
         let slab = slabs.last_mut().unwrap();
-        let start_off = slab.used;
+        let start_off = aligned_offset(slab.used, code.len());
         let end_off = start_off + need;
         let page_start = start_off & !(self.page_size - 1);
         let page_end = (end_off + self.page_size - 1) & !(self.page_size - 1);
@@ -441,7 +631,7 @@ impl WxArena {
         let mut slabs = self.slabs.lock().unwrap();
         let mut idx = 0usize;
         while idx < slices.len() {
-            let first_need = (slices[idx].len() + 15) & !15;
+            let first_need = entry_need(slices[idx].len());
             if first_need == 0 {
                 return Err("empty machine code in batch".into());
             }
@@ -462,11 +652,13 @@ impl WxArena {
             let mut cursor = batch_start;
             let mut end_idx = idx;
             while end_idx < slices.len() {
-                let need = (slices[end_idx].len() + 15) & !15;
-                if need == 0 || cursor + need > slab.len {
+                let len = slices[end_idx].len();
+                let need = entry_need(len);
+                let start = aligned_offset(cursor, len);
+                if need == 0 || start + need > slab.len {
                     break;
                 }
-                cursor += need;
+                cursor = start + need;
                 end_idx += 1;
             }
             let page_start = batch_start & !(self.page_size - 1);
@@ -478,7 +670,8 @@ impl WxArena {
             }
             let mut off = batch_start;
             for code in &slices[idx..end_idx] {
-                let need = (code.len() + 15) & !15;
+                let need = entry_need(code.len());
+                off = aligned_offset(off, code.len());
                 let dst = unsafe { slab.base.add(off) };
                 unsafe {
                     ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
@@ -592,5 +785,47 @@ mod tests {
         // flushed by lookup_stats itself.
         assert!(hits >= 99, "hits={hits}");
         assert!(miss >= 2, "miss={miss}");
+    }
+
+    #[test]
+    fn entry_alignment_policy_and_batch_placement() {
+        assert_eq!(entry_align(16), 16);
+        assert_eq!(entry_align(HOT_ENTRY_MIN_BYTES - 1), 16);
+        assert_eq!(entry_align(HOT_ENTRY_MIN_BYTES), 64);
+        assert_eq!(entry_need(20), 32);
+        assert_eq!(entry_need(1025), 1088);
+        assert_eq!(aligned_offset(48, 2048), 64);
+        assert_eq!(aligned_offset(48, 20), 48);
+        // A small entry first must not push a following large entry off
+        // its 64-byte boundary (padding is inserted before it).
+        let arena = WxArena::new();
+        let small = vec![0xC3u8; 20];
+        let large = vec![0xC3u8; 2048];
+        let ptrs = arena.emit_batch(&[&small, &large]).unwrap();
+        assert_eq!(ptrs[0] as usize % 16, 0);
+        assert_eq!(ptrs[1] as usize % 64, 0, "large entry at {:p}", ptrs[1]);
+        let live = arena.emit_live(&large).unwrap();
+        assert_eq!(live as usize % 64, 0);
+    }
+
+    #[test]
+    fn direct_link_site_cache_hit_miss_and_validation() {
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x2000usize) };
+        // Unknown site misses; wrong target for a known site also misses
+        // (a resume PC is one call instruction with one constant target,
+        // anything else must never be served the cached callee).
+        assert!(table.get_direct_link(0x14000_1010, 0x14000_2000).is_none());
+        table.publish_direct_link(0x14000_1010, 0x14000_2000, func, true);
+        let hit = table.get_direct_link(0x14000_1010, 0x14000_2000).expect("link hit");
+        assert_eq!(hit.0 as usize, 0x2000);
+        assert!(hit.1, "EH tag preserved through link cache");
+        assert!(table.get_direct_link(0x14000_1010, 0x14000_3000).is_none());
+        assert!(table.get_direct_link(0x14000_1020, 0x14000_2000).is_none());
+        let (hits, miss, published) = table.link_stats();
+        assert!(hits >= 1 && miss >= 3 && published >= 1, "link stats {hits}/{miss}/{published}");
+        // Re-init clear invalidates site entries via gen.
+        table.clear();
+        assert!(table.get_direct_link(0x14000_1010, 0x14000_2000).is_none());
     }
 }

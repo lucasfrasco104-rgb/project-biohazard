@@ -998,9 +998,14 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     w64_jit_stats(&jit_comp, &jit_cached);
 #endif
     uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
+    uint64_t deep[9] = { 0 };
 #ifdef W64_LAZY_JIT
     extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
     w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
+    /* jit-deep: [0]link_hits [1]link_miss [2]link_pub [3]tail_hops
+     * [4]flag_writes [5]flag_dead [6]compiles [7]compile_us [8]direct_calls */
+    extern void w64_jit_deep_stats(uint64_t out[9]);
+    w64_jit_deep_stats(deep);
 #endif
     if (jit_out) *jit_out = jit_comp;
     if (com_out) *com_out = com_n;
@@ -1015,8 +1020,16 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_spin_stats(uint64_t out[6]);
     uint64_t spin_st[6] = { 0 };
     w64_spin_stats(spin_st);
-    char extra[320] = "";
+    char extra[640] = "";
     size_t pos = 0;
+    pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                            " | jitdeep link=%llu/%llu pub=%llu tail=%llu direct=%llu flags_dead=%llu/%llu (%.1f%%) compile_avg_us=%llu",
+                            (unsigned long long)deep[0], (unsigned long long)deep[1],
+                            (unsigned long long)deep[2], (unsigned long long)deep[3],
+                            (unsigned long long)deep[8],
+                            (unsigned long long)deep[5], (unsigned long long)deep[4],
+                            deep[4] ? 100.0 * (double)deep[5] / (double)deep[4] : 0.0,
+                            (unsigned long long)(deep[6] ? deep[7] / deep[6] : 0));
     pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
                             " | spin cs=%llu/%llu srw=%llu/%llu ev=%llu/%llu",
                             (unsigned long long)spin_st[0], (unsigned long long)spin_st[1],

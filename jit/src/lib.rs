@@ -124,7 +124,29 @@ pub(crate) struct CompiledOne {
 /// fresh Cranelift Context per call; its only globals are immutable
 /// OnceLocks -- ISA, caps, TSO, narrow-reload mode). Publishing is the
 /// caller's job, under compile_lock, via publish_batch_locked.
+/// Compile-time telemetry (jit-deep): every compile_one (demand,
+/// speculative neighbor, background precompile) timed once here, the
+/// single choke point. Cache-load hits are not compiles and are counted
+/// separately (cache_loaded_count), so avg compile time and cache hit
+/// share are both derivable in the `[sys]` line.
+static COMPILE_COUNT_ALL: AtomicU64 = AtomicU64::new(0);
+static COMPILE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn compile_one(
+    pe: &MappedPe,
+    va: u64,
+    max_insns: Option<usize>,
+) -> Result<CompiledOne, CompileFail> {
+    let t0 = Instant::now();
+    let out = compile_one_inner(pe, va, max_insns);
+    if out.is_ok() {
+        COMPILE_COUNT_ALL.fetch_add(1, Ordering::Relaxed);
+        COMPILE_US_TOTAL.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    out
+}
+
+fn compile_one_inner(
     pe: &MappedPe,
     va: u64,
     max_insns: Option<usize>,
@@ -318,7 +340,9 @@ impl JitEngine {
             return out;
         }
 
-        let aligned = |n: usize| (n + 15) & !15;
+        // Placement accounting mirrors arena::entry_need (64 B for large
+        // entries); pre-entry padding is <=48 B and inside the batch cap slack.
+        let aligned = crate::arena::entry_need;
         let mut batch: Vec<StagedFn> = vec![demanded];
         let mut batch_bytes = aligned(batch[0].patched.len());
         let spec_start = Instant::now();
@@ -598,6 +622,22 @@ pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
     engine().nt_fast_lookup(entry)
 }
 
+/// Constant-target CALL fast path: TLS direct-link site cache first,
+/// then the normal lookup/compile, publishing the site on success.
+#[inline(always)]
+pub(crate) fn nt_direct_lookup_global(
+    resume_pc: u64,
+    target: u64,
+) -> Option<(SeNtFn64, bool)> {
+    let eng = engine();
+    if let Some(hit) = eng.nt_table.get_direct_link(resume_pc, target) {
+        return Some(hit);
+    }
+    let hit = eng.nt_fast_lookup(target)?;
+    eng.nt_table.publish_direct_link(resume_pc, target, hit.0, hit.1);
+    Some(hit)
+}
+
 // ============================================================================
 // Clean-room C ABI (`runtime/src/w64_jit.h`)
 // ============================================================================
@@ -836,6 +876,36 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
         rc = memory::invoke_jit(c, target, f2, eh2);
     }
     rc
+}
+
+/// Deep JIT telemetry for the `[sys]` runtime.log line (jit-deep).
+/// `out` must hold 9 u64: [0]=direct-link hits [1]=direct-link misses
+/// [2]=direct-link publishes [3]=tail-chain hops [4]=flag writes total
+/// [5]=flag writes proven dead [6]=compiles (all paths) [7]=compile
+/// microseconds total [8]=direct CALL helper entries. L1 hit rate stays
+/// in w64_jit_lookup_stats; cache-loaded count in w64_jit_stats.
+#[no_mangle]
+pub extern "C" fn w64_jit_deep_stats(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let eng = engine();
+    let (lh, lm, lp) = eng.nt_table.link_stats();
+    let (ft, fd) = lower::flag_dead_stats();
+    let vals = [
+        lh,
+        lm,
+        lp,
+        memory::tail_hops(),
+        ft,
+        fd,
+        COMPILE_COUNT_ALL.load(Ordering::Relaxed),
+        COMPILE_US_TOTAL.load(Ordering::Relaxed),
+        memory::direct_calls(),
+    ];
+    unsafe {
+        core::ptr::copy_nonoverlapping(vals.as_ptr(), out, vals.len());
+    }
 }
 
 #[no_mangle]

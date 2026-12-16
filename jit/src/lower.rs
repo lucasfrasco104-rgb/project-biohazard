@@ -26,6 +26,42 @@ use std::sync::OnceLock;
 const ALL_ARITH_FLAGS: u32 =
     RflagsBits::CF | RflagsBits::PF | RflagsBits::AF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
+/// Dead-flag telemetry (jit-deep): defined arithmetic-flag writes
+/// (written|cleared|set, undefined bits excluded) vs the subset proven
+/// dead by `compute_live_flags` at the writing instruction. Counted at
+/// compile time only -- zero hot-path cost. Reported via
+/// `w64_jit_deep_stats` into the `[sys]` runtime.log line, so the DFE
+/// win is measured on-device instead of asserted.
+static FLAG_WRITES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FLAG_WRITES_DEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn flag_dead_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        FLAG_WRITES_TOTAL.load(Ordering::Relaxed),
+        FLAG_WRITES_DEAD.load(Ordering::Relaxed),
+    )
+}
+
+fn record_flag_dead_stats(decoded: &DecodedFunction, live_flags: &HashMap<u64, u32>) {
+    use std::sync::atomic::Ordering;
+    let (mut total, mut dead) = (0u64, 0u64);
+    for (&pc, ins) in &decoded.instructions {
+        let written = (ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set())
+            & ALL_ARITH_FLAGS;
+        if written == 0 {
+            continue;
+        }
+        let live = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+        total += written.count_ones() as u64;
+        dead += (written & !live).count_ones() as u64;
+    }
+    if total > 0 {
+        FLAG_WRITES_TOTAL.fetch_add(total, Ordering::Relaxed);
+        FLAG_WRITES_DEAD.fetch_add(dead, Ordering::Relaxed);
+    }
+}
+
 /// Per-function GPR and flag touch-set so leaf and small functions only load/flush
 /// the exact registers they actually touch instead of all 16 GPRs + 7 RFLAGS bits.
 #[derive(Copy, Clone, Debug)]
@@ -95,6 +131,21 @@ fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
             | Mnemonic::Ucomiss
             | Mnemonic::Comisd
             | Mnemonic::Ucomisd
+            // jit-deep: these used to compute/def flag vars unconditionally
+            // even when liveness proved every written bit dead. Their
+            // lowering now gates each def on cur_live_flags (ADC/SBB/RCL/
+            // RCR/CMC still *read* CF, which rflags_read accounts for).
+            | Mnemonic::Adc
+            | Mnemonic::Sbb
+            | Mnemonic::Mul
+            | Mnemonic::Clc
+            | Mnemonic::Stc
+            | Mnemonic::Cmc
+            | Mnemonic::Ptest
+            | Mnemonic::Shld
+            | Mnemonic::Shrd
+            | Mnemonic::Rcl
+            | Mnemonic::Rcr
     )
 }
 
@@ -257,12 +308,14 @@ fn compute_function_usage(
         }
         let rmod = ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined();
         if (rmod & ALL_ARITH_FLAGS) != 0 {
-            if is_live_flag_gated_mnemonic(m) {
+            if is_live_flag_gated_mnemonic(m)
+                || (matches!(m, Mnemonic::Imul) && ins.op_count() == 1)
+            {
                 if live != 0 {
                     uses_flags = true;
                     writes_flags = true;
                 }
-            } else if !matches!(m, Mnemonic::Imul) || ins.op_count() == 1 {
+            } else if !matches!(m, Mnemonic::Imul) {
                 uses_flags = true;
                 writes_flags = true;
             }
@@ -1506,6 +1559,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    #[inline]
+    pub(crate) fn flag_live(&self, bit: u32) -> bool {
+        (self.cur_live_flags & bit) != 0
+    }
+
     fn set_zsp_flags(&mut self, res: Value, width: u32) {
         let live = self.cur_live_flags;
         if (live & (RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF)) == 0 {
@@ -1906,19 +1964,35 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         old
     }
 
-    /// Try to fuse `(CMP | TEST) + (Jcc | CMOVcc | SETcc)` when arithmetic flags are dead
-    /// after the consumer, emitting a single native `icmp` + branch/select instead of full RFLAGS.
+    /// Try to fuse a flag-setting op + `(Jcc | CMOVcc | SETcc)` when
+    /// arithmetic flags are dead after the consumer, emitting a single
+    /// native `icmp` + branch/select instead of materializing RFLAGS.
+    /// Covered producers (jit-deep extended the original CMP/TEST):
+    /// CMP/SUB (full unsigned+signed cc set, SUB writes back),
+    /// TEST/AND/OR/XOR (CF=OF=0 cc set, logic ops write back),
+    /// ADD/INC/DEC (ZF/SF cc only -- CF/OF/PF/AF would need the full
+    /// flag computation this fusion exists to avoid; write back).
+    /// PF cc (10/11) and OF-dependent cc on ADD/INC/DEC fall through to
+    /// the unfused path. LOCK-prefixed producers never fuse (atomic
+    /// RMW semantics live in emit_lock_rmw). The support decision is
+    /// made before any operand is read or written, so returning None
+    /// never leaves half-emitted state.
     fn try_lower_fused_cmp_test(
         &mut self,
         ins: &Instruction,
         next_ins: &Instruction,
         next_live_after: u32,
     ) -> Option<bool> {
-        if next_live_after != 0 {
+        if next_live_after != 0 || ins.has_lock_prefix() {
             return None;
         }
         let m0 = ins.mnemonic();
-        if !matches!(m0, Mnemonic::Cmp | Mnemonic::Test) {
+        if !matches!(
+            m0,
+            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Sub | Mnemonic::Add
+                | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor
+                | Mnemonic::Inc | Mnemonic::Dec
+        ) {
             return None;
         }
         let m1 = next_ins.mnemonic();
@@ -1927,50 +2001,94 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if !matches!(w, 1 | 2 | 4 | 8) {
             return None;
         }
+        // Decide cc support up front (see doc comment).
+        let supported = match m0 {
+            Mnemonic::Cmp | Mnemonic::Sub => matches!(cc, 2..=7 | 12..=15),
+            Mnemonic::Test | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor => {
+                matches!(cc, 0..=9 | 12..=15)
+            }
+            _ => matches!(cc, 4 | 5 | 8 | 9), // Add/Inc/Dec: ZF/SF only
+        };
+        if !supported {
+            return None;
+        }
 
-        let cond = if m0 == Mnemonic::Cmp {
-            let icc = match cc {
-                2 => IntCC::UnsignedLessThan,
-                3 => IntCC::UnsignedGreaterThanOrEqual,
-                4 => IntCC::Equal,
-                5 => IntCC::NotEqual,
-                6 => IntCC::UnsignedLessThanOrEqual,
-                7 => IntCC::UnsignedGreaterThan,
-                12 => IntCC::SignedLessThan,
-                13 => IntCC::SignedGreaterThanOrEqual,
-                14 => IntCC::SignedLessThanOrEqual,
-                15 => IntCC::SignedGreaterThan,
-                _ => return None,
-            };
-            let a = self.read_op(ins, 0, w);
-            let b = self.read_op(ins, 1, w);
-            let (_, at) = self.reduce_to_width(a, w);
-            let (_, bt) = self.reduce_to_width(b, w);
-            self.b.ins().icmp(icc, at, bt)
-        } else {
-            // TEST: OF=0, CF=0, ZF=(r==0), SF=(r<0)
-            let icc = match cc {
-                4 | 6 => IntCC::Equal,
-                5 | 7 => IntCC::NotEqual,
-                8 | 12 => IntCC::SignedLessThan,
-                9 | 13 => IntCC::SignedGreaterThanOrEqual,
-                14 => IntCC::SignedLessThanOrEqual,
-                15 => IntCC::SignedGreaterThan,
-                _ => return None,
-            };
-            let same_reg = ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register
-                && ins.op0_register() == ins.op1_register();
-            let a = self.read_op(ins, 0, w);
-            let (_, at) = self.reduce_to_width(a, w);
-            let r = if same_reg {
-                at
-            } else {
+        let cond = match m0 {
+            Mnemonic::Cmp | Mnemonic::Sub => {
+                let icc = match cc {
+                    2 => IntCC::UnsignedLessThan,
+                    3 => IntCC::UnsignedGreaterThanOrEqual,
+                    4 => IntCC::Equal,
+                    5 => IntCC::NotEqual,
+                    6 => IntCC::UnsignedLessThanOrEqual,
+                    7 => IntCC::UnsignedGreaterThan,
+                    12 => IntCC::SignedLessThan,
+                    13 => IntCC::SignedGreaterThanOrEqual,
+                    14 => IntCC::SignedLessThanOrEqual,
+                    _ => IntCC::SignedGreaterThan,
+                };
+                let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
+                if m0 == Mnemonic::Sub {
+                    let r = self.b.ins().isub(a, b);
+                    self.write_op(ins, 0, r, w);
+                }
+                let (_, at) = self.reduce_to_width(a, w);
                 let (_, bt) = self.reduce_to_width(b, w);
-                self.b.ins().band(at, bt)
-            };
-            self.b.ins().icmp_imm(icc, r, 0)
+                self.b.ins().icmp(icc, at, bt)
+            }
+            Mnemonic::Test | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor => {
+                // Logic ops: OF=0, CF=0, ZF=(r==0), SF=(r<0).
+                let a = self.read_op(ins, 0, w);
+                let same_reg = ins.op0_kind() == OpKind::Register
+                    && ins.op1_kind() == OpKind::Register
+                    && ins.op0_register() == ins.op1_register();
+                let r = if m0 == Mnemonic::Xor && same_reg {
+                    self.b.ins().iconst(types::I64, 0)
+                } else {
+                    let b = self.read_op(ins, 1, w);
+                    match m0 {
+                        Mnemonic::Test | Mnemonic::And => self.b.ins().band(a, b),
+                        Mnemonic::Or => self.b.ins().bor(a, b),
+                        _ => self.b.ins().bxor(a, b),
+                    }
+                };
+                if m0 != Mnemonic::Test {
+                    self.write_op(ins, 0, r, w);
+                }
+                let (_, rt) = self.reduce_to_width(r, w);
+                match cc {
+                    0 | 2 => self.b.ins().iconst(types::I8, 0), // O/B: CF=OF=0
+                    1 | 3 => self.b.ins().iconst(types::I8, 1), // NO/AE
+                    4 | 6 => self.b.ins().icmp_imm(IntCC::Equal, rt, 0),
+                    5 | 7 => self.b.ins().icmp_imm(IntCC::NotEqual, rt, 0),
+                    8 | 12 => self.b.ins().icmp_imm(IntCC::SignedLessThan, rt, 0),
+                    9 | 13 => self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, rt, 0),
+                    14 => self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, rt, 0),
+                    _ => self.b.ins().icmp_imm(IntCC::SignedGreaterThan, rt, 0),
+                }
+            }
+            _ => {
+                // Add/Inc/Dec: ZF/SF from the written-back result only.
+                let a = self.read_op(ins, 0, w);
+                let r = match m0 {
+                    Mnemonic::Add => {
+                        let b = self.read_op(ins, 1, w);
+                        self.b.ins().iadd(a, b)
+                    }
+                    Mnemonic::Inc => self.b.ins().iadd_imm(a, 1),
+                    _ => self.b.ins().iadd_imm(a, -1),
+                };
+                self.write_op(ins, 0, r, w);
+                let (_, rt) = self.reduce_to_width(r, w);
+                let icc = match cc {
+                    4 => IntCC::Equal,
+                    5 => IntCC::NotEqual,
+                    8 => IntCC::SignedLessThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                self.b.ins().icmp_imm(icc, rt, 0)
+            }
         };
 
         match m1 {
@@ -2381,13 +2499,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let r = self.b.ins().iadd(ab, cin);
                 self.write_op(ins, 0, r, w);
                 self.set_add_flags(a, b, r, w, false);
-                let r_m = self.mask_width(r, w);
-                let c1 = self.b.ins().icmp(IntCC::UnsignedLessThan, r_m, a);
-                let c2 = self.b.ins().icmp(IntCC::Equal, r_m, a);
-                let cin_nz = self.b.ins().icmp_imm(IntCC::NotEqual, cin, 0);
-                let c2a = self.b.ins().band(c2, cin_nz);
-                let cf8 = self.b.ins().bor(c1, c2a);
-                self.b.def_var(self.cf, cf8);
+                if self.flag_live(RflagsBits::CF) {
+                    let r_m = self.mask_width(r, w);
+                    let c1 = self.b.ins().icmp(IntCC::UnsignedLessThan, r_m, a);
+                    let c2 = self.b.ins().icmp(IntCC::Equal, r_m, a);
+                    let cin_nz = self.b.ins().icmp_imm(IntCC::NotEqual, cin, 0);
+                    let c2a = self.b.ins().band(c2, cin_nz);
+                    let cf8 = self.b.ins().bor(c1, c2a);
+                    self.b.def_var(self.cf, cf8);
+                }
                 return Ok(false);
             }
             Mnemonic::Sub => {
@@ -2417,12 +2537,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let r = self.b.ins().isub(ab, bin);
                 self.write_op(ins, 0, r, w);
                 self.set_sub_flags(a, b, r, w, false);
-                let c1 = self.b.ins().icmp(IntCC::UnsignedLessThan, a, b);
-                let c2 = self.b.ins().icmp(IntCC::Equal, a, b);
-                let bin_nz = self.b.ins().icmp_imm(IntCC::NotEqual, bin, 0);
-                let c2a = self.b.ins().band(c2, bin_nz);
-                let cf8 = self.b.ins().bor(c1, c2a);
-                self.b.def_var(self.cf, cf8);
+                if self.flag_live(RflagsBits::CF) {
+                    let c1 = self.b.ins().icmp(IntCC::UnsignedLessThan, a, b);
+                    let c2 = self.b.ins().icmp(IntCC::Equal, a, b);
+                    let bin_nz = self.b.ins().icmp_imm(IntCC::NotEqual, bin, 0);
+                    let c2a = self.b.ins().band(c2, bin_nz);
+                    let cf8 = self.b.ins().bor(c1, c2a);
+                    self.b.def_var(self.cf, cf8);
+                }
                 return Ok(false);
             }
             Mnemonic::Cmp => {
@@ -2545,9 +2667,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
                     let ov = self.b.inst_results(call)[0];
                     self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_mul128: r0, r2
-                    let ov8 = self.b.ins().ireduce(types::I8, ov);
-                    self.b.def_var(self.cf, ov8);
-                    self.b.def_var(self.of, ov8);
+                    if self.flag_live(RflagsBits::CF | RflagsBits::OF) {
+                        let ov8 = self.b.ins().ireduce(types::I8, ov);
+                        if self.flag_live(RflagsBits::CF) { self.b.def_var(self.cf, ov8); }
+                        if self.flag_live(RflagsBits::OF) { self.b.def_var(self.of, ov8); }
+                    }
                 } else {
                     let w = self.op_size(ins, 0);
                     let (a, b) = if nops == 2 {
@@ -2572,9 +2696,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let call = self.b.ins().call_indirect(self.sig_mul128, fn_addr, &[self.cpu, rhs, sz, sgn]);
                 let ov = self.b.inst_results(call)[0];
                 self.load_state_from_cpu_mask(0x0005, 0, false); // se_jit_mul128: r0, r2
-                let ov8 = self.b.ins().ireduce(types::I8, ov);
-                self.b.def_var(self.cf, ov8);
-                self.b.def_var(self.of, ov8);
+                if self.flag_live(RflagsBits::CF | RflagsBits::OF) {
+                    let ov8 = self.b.ins().ireduce(types::I8, ov);
+                    if self.flag_live(RflagsBits::CF) { self.b.def_var(self.cf, ov8); }
+                    if self.flag_live(RflagsBits::OF) { self.b.def_var(self.of, ov8); }
+                }
                 return Ok(false);
             }
             Mnemonic::Div | Mnemonic::Idiv => {
@@ -2958,7 +3084,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     };
                     let new_rax = self.b.ins().select(eq, old_rax, fail_rax);
                     self.b.def_var(self.regs[0], new_rax);
-                    self.b.def_var(self.zf, eq);
+                    if self.flag_live(RflagsBits::ZF) {
+                        self.b.def_var(self.zf, eq);
+                    }
                     if (self.cur_live_flags & !RflagsBits::ZF) != 0 {
                         let diff = self.b.ins().isub(old_rax, old64);
                         self.set_sub_flags(old_rax, old64, diff, w, true);
@@ -2971,8 +3099,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let call = self.b.ins().call_indirect(self.sig_cmpxchg, fn_addr, &[self.cpu, addr, desired, sz]);
                 let ok = self.b.inst_results(call)[0];
                 self.load_state_from_cpu_mask(0x0001, 0, false); // se_jit_lock_cmpxchg: r0
-                let zf8 = self.b.ins().ireduce(types::I8, ok);
-                self.b.def_var(self.zf, zf8);
+                if self.flag_live(RflagsBits::ZF) {
+                    let zf8 = self.b.ins().ireduce(types::I8, ok);
+                    self.b.def_var(self.zf, zf8);
+                }
                 return Ok(false);
             }
             Mnemonic::Xadd => {
@@ -3780,6 +3910,7 @@ pub fn compile_function_for_isa_with_tso(
         (false, HashSet::new())
     };
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
+    record_flag_dead_stats(decoded, &live_flags);
     let usage = compute_function_usage(decoded, &live_flags);
     let cc = CallConv::triple_default(isa.triple());
 
@@ -4170,6 +4301,116 @@ mod tests {
         });
         // Even on false, 32-bit CMOVcc in x86-64 zeroes upper 32 bits of dest reg!
         assert_eq!(c4.r[0], 5);
+    }
+
+    #[test]
+    fn test_dead_flag_elimination_adc_mul_ptest_clc() {
+        // stc; adc eax, ebx; xor edx, edx; ret -- flags dead after ADC
+        // (XOR overwrites), result must still include carry-in.
+        let code_adc_dead: &[u8] = &[0xF9, 0x11, 0xD8, 0x31, 0xD2, 0xC3];
+        let c = run_snippet(code_adc_dead, |c| { c.r[0] = 0xFFFF_FFFF; c.r[3] = 0; });
+        assert_eq!(c.r[0], 0, "0xffffffff + 0 + CF(1) wraps to 0");
+        // adc eax, ebx; setc al; movzx eax, al; ret -- CF live into SETC.
+        let code_adc_live: &[u8] = &[0x11, 0xD8, 0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3];
+        let c = run_snippet(code_adc_live, |c| {
+            c.r[0] = 0xFFFF_FFFF; c.r[3] = 1; c.flags = FLAG_CF;
+        });
+        assert_eq!(c.r[0], 1, "carry-out must reach SETC");
+        let c = run_snippet(code_adc_live, |c| { c.r[0] = 1; c.r[3] = 1; c.flags = 0; });
+        assert_eq!(c.r[0], 0);
+        // sbb eax, ebx; setc al; movzx eax, al; ret -- borrow live.
+        let code_sbb: &[u8] = &[0x19, 0xD8, 0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3];
+        let c = run_snippet(code_sbb, |c| { c.r[0] = 0; c.r[3] = 0; c.flags = FLAG_CF; });
+        assert_eq!(c.r[0], 1, "0 - 0 - CF(1) borrows");
+        // mul ebx; ret -- CF/OF dead at RET (Win64 volatile), rdx:rax exact.
+        let code_mul: &[u8] = &[0xF7, 0xE3, 0xC3];
+        let c = run_snippet(code_mul, |c| { c.r[0] = 0xFFFF_FFFF; c.r[3] = 0x10; });
+        assert_eq!(c.r[0], 0xFFFF_FFF0);
+        assert_eq!(c.r[2], 0xF);
+        // ptest xmm0, xmm1; mov eax, 7; ret -- all PTEST flags dead.
+        let code_ptest: &[u8] = &[0x66, 0x0F, 0x38, 0x17, 0xC1, 0xB8, 7, 0, 0, 0, 0xC3];
+        let c = run_snippet(code_ptest, |c| { c.xmm[0] = [0xFF; 16]; c.xmm[1] = [0x0F; 16]; });
+        assert_eq!(c.r[0], 7);
+        // ptest xmm0, xmm1; setz al; movzx eax, al; ret -- ZF live.
+        let code_ptest_live: &[u8] = &[
+            0x66, 0x0F, 0x38, 0x17, 0xC1, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3,
+        ];
+        let c = run_snippet(code_ptest_live, |c| { c.xmm[0] = [0xF0; 16]; c.xmm[1] = [0x0F; 16]; });
+        assert_eq!(c.r[0], 1, "ptest AND=0 -> ZF=1");
+        // clc; ret -- CF dead, no undef flag var on flush.
+        let c = run_snippet(&[0xF8, 0xC3], |c| { c.r[0] = 42; c.flags = FLAG_CF; });
+        assert_eq!(c.r[0], 42);
+        // shld eax, ebx, 4; xor edx, edx; ret -- SHLD flags dead.
+        let code_shld: &[u8] = &[0x0F, 0xA4, 0xD8, 0x04, 0x31, 0xD2, 0xC3];
+        let c = run_snippet(code_shld, |c| { c.r[0] = 0x1234_5678; c.r[3] = 0x9ABC_DEF0; });
+        assert_eq!(c.r[0], 0x2345_6789);
+        let (total, dead) = flag_dead_stats();
+        assert!(total > 0 && dead > 0 && dead <= total, "flag stats {dead}/{total}");
+    }
+
+    #[test]
+    fn test_fused_arith_writeback_branches() {
+        // sub eax, ebx; je +6; mov ecx, 10; ret; mov ecx, 20; ret
+        // 29 D8 | 74 06 | B9 0A000000 | C3 | B9 14000000 | C3
+        let code_sub_je: &[u8] = &[
+            0x29, 0xD8, 0x74, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_sub_je, |c| { c.r[0] = 5; c.r[3] = 5; });
+        assert_eq!((c.r[0], c.r[1]), (0, 20), "sub writeback + je taken");
+        let c = run_snippet(code_sub_je, |c| { c.r[0] = 9; c.r[3] = 5; });
+        assert_eq!((c.r[0], c.r[1]), (4, 10), "sub writeback + je not taken");
+        // sub eax, ebx; cmovb eax, ecx; ret (unsigned borrow -> cmov)
+        // 29 D8 | 0F 42 C1 | C3
+        let code_sub_cmovb: &[u8] = &[0x29, 0xD8, 0x0F, 0x42, 0xC1, 0xC3];
+        let c = run_snippet(code_sub_cmovb, |c| { c.r[0] = 1; c.r[3] = 2; c.r[1] = 77; });
+        assert_eq!(c.r[0], 77);
+        let c = run_snippet(code_sub_cmovb, |c| { c.r[0] = 5; c.r[3] = 2; c.r[1] = 77; });
+        assert_eq!(c.r[0], 3);
+        // and eax, ebx; jz +6; mov ecx, 10; ret; mov ecx, 20; ret
+        // 21 D8 | 74 06 | ...
+        let code_and_jz: &[u8] = &[
+            0x21, 0xD8, 0x74, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_and_jz, |c| { c.r[0] = 0xF0; c.r[3] = 0x0F; });
+        assert_eq!((c.r[0], c.r[1]), (0, 20));
+        let c = run_snippet(code_and_jz, |c| { c.r[0] = 0xFF; c.r[3] = 0x0F; });
+        assert_eq!((c.r[0], c.r[1]), (0x0F, 10));
+        // or eax, ebx; setnz cl; movzx ecx, cl; ret
+        // 09 D8 | 0F 95 C1 | 0F B6 C9 | C3
+        let code_or_setnz: &[u8] = &[0x09, 0xD8, 0x0F, 0x95, 0xC1, 0x0F, 0xB6, 0xC9, 0xC3];
+        let c = run_snippet(code_or_setnz, |c| { c.r[0] = 0; c.r[3] = 0; });
+        assert_eq!((c.r[0], c.r[1]), (0, 0));
+        let c = run_snippet(code_or_setnz, |c| { c.r[0] = 0x10; c.r[3] = 0x01; });
+        assert_eq!((c.r[0], c.r[1]), (0x11, 1));
+        // xor eax, eax; je +6; mov ecx, 10; ret; mov ecx, 20; ret
+        let code_xor_je: &[u8] = &[
+            0x31, 0xC0, 0x74, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_xor_je, |c| { c.r[0] = 123; });
+        assert_eq!((c.r[0], c.r[1]), (0, 20));
+        // add eax, ebx; js +6; mov ecx, 10; ret; mov ecx, 20; ret
+        // 01 D8 | 78 06 | ...
+        let code_add_js: &[u8] = &[
+            0x01, 0xD8, 0x78, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_add_js, |c| { c.r[0] = 0x7FFF_FFFF; c.r[3] = 1; });
+        assert_eq!((c.r[0], c.r[1]), (0x8000_0000, 20));
+        let c = run_snippet(code_add_js, |c| { c.r[0] = 1; c.r[3] = 1; });
+        assert_eq!((c.r[0], c.r[1]), (2, 10));
+        // inc eax; jz +6; mov ecx, 10; ret; mov ecx, 20; ret (FF C0)
+        let code_inc_jz: &[u8] = &[
+            0xFF, 0xC0, 0x74, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_inc_jz, |c| { c.r[0] = 0xFFFF_FFFF; });
+        assert_eq!((c.r[0], c.r[1]), (0, 20));
+        // dec eax; jnz +6; mov ecx, 10; ret; mov ecx, 20; ret (FF C8, 75)
+        let code_dec_jnz: &[u8] = &[
+            0xFF, 0xC8, 0x75, 0x06, 0xB9, 0x0A, 0, 0, 0, 0xC3, 0xB9, 0x14, 0, 0, 0, 0xC3,
+        ];
+        let c = run_snippet(code_dec_jnz, |c| { c.r[0] = 1; });
+        assert_eq!((c.r[0], c.r[1]), (0, 10));
+        let c = run_snippet(code_dec_jnz, |c| { c.r[0] = 2; });
+        assert_eq!((c.r[0], c.r[1]), (1, 20));
     }
 
     #[test]
