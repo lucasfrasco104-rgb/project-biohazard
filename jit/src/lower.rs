@@ -509,25 +509,39 @@ fn compute_sync_profile(decoded: &DecodedFunction) -> (bool, HashSet<u64>) {
 }
 
 /// Exact CFG backwards liveness pass for arithmetic RFLAGS (`CF|PF|AF|ZF|SF|OF`).
-/// In cold-prefix verification mode (`identity_mem == false`), every CALL, RET, TAIL,
-/// helper-flushing op, indirect jump, and `stop_pc` forces `ALL_ARITH_FLAGS` live so the
-/// cold-prefix snapshot remains 100% bit-exact.
-/// In NT mode (`identity_mem == true`), Win64 ABI marks arithmetic flags volatile across
-/// `CALL` and `RET`, eliminating dead flag computations in function epilogues (`add rsp, N; ret`)
-/// and before calls (`sub rsp, N; call`) while keeping `TAIL`/indirect/barriers conservative.
+/// Every CALL, RET, TAIL, helper-flushing op, indirect jump, and `stop_pc`
+/// forces `ALL_ARITH_FLAGS` live, in both cold-prefix and NT mode.
+///
+/// NT mode used to treat CALL/RET as flag-killing (Win64 ABI marks
+/// arithmetic flags volatile across them). That is only safe for
+/// ABI-conforming callees/callers: internal RE Engine functions can and
+/// do pass or return state in flags (the classic `stc; ret` /
+/// `adc ...; ret` + caller `jc`, or a callee reading CF at entry).
+/// While only ADD/SUB/CMP/TEST/... were dead-flag gated this was mostly
+/// masked, because STC/CLC/CMC/ADC/SBB/MUL/PTEST/SHLD/SHRD/RCL/RCR/SAHF
+/// still defined their flag vars unconditionally and the flush at the
+/// call/ret boundary carried the exact value. Completing the gating
+/// (jit-deep, cache v6) removed that mask: a flag producer right before
+/// a CALL/RET whose result the other side reads was proven "dead",
+/// never defined, and the boundary flushed a stale flag var instead.
+/// First on-device run of that codegen (0.5.15-exp log 2026-12-16)
+/// presented black frames at a steady 48 fps and never reached the
+/// save/audio init the previous (v5) build reached ~0.2 s after the
+/// swapchain. Restoring CALL/RET as barriers keeps intra-function
+/// dead-flag elimination and fusion, and makes flag state exact at
+/// every function boundary again.
 fn compute_live_flags(
     decoded: &DecodedFunction,
     stop_pc: u64,
-    identity_mem: bool,
+    // Kept for call-site symmetry; flag liveness no longer depends on
+    // the mode (CALL/RET are barriers in both, see doc comment).
+    _identity_mem: bool,
 ) -> HashMap<u64, u32> {
     let mut starts: Vec<u64> = decoded.block_starts.iter().copied()
         .filter(|s| decoded.instructions.contains_key(s))
         .collect();
     starts.sort_unstable();
 
-    let is_call = |ins: &Instruction| -> bool {
-        matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
-    };
 
     let is_barrier = |pc: u64, ins: &Instruction| -> bool {
         if stop_pc != 0 && pc == stop_pc {
@@ -537,8 +551,11 @@ fn compute_live_flags(
             return true;
         }
         match ins.flow_control() {
-            FlowControl::Call | FlowControl::IndirectCall => return !identity_mem,
-            FlowControl::Return => return !identity_mem,
+            // Function boundaries are flag barriers in both modes (see
+            // the doc comment above): the other side may read flags
+            // the Win64 ABI calls volatile.
+            FlowControl::Call | FlowControl::IndirectCall => return true,
+            FlowControl::Return => return true,
             FlowControl::IndirectBranch | FlowControl::Exception | FlowControl::Interrupt
             | FlowControl::XbeginXabortXend => return true,
             _ => {}
@@ -600,7 +617,8 @@ fn compute_live_flags(
                     break;
                 }
                 FlowControl::Return => {
-                    exits_conservatively = !identity_mem;
+                    // Caller may read flags (see doc comment): barrier.
+                    exits_conservatively = true;
                     break;
                 }
                 FlowControl::Interrupt if ins.mnemonic() == Mnemonic::Int3 => {
@@ -624,10 +642,6 @@ fn compute_live_flags(
             if is_barrier(ipc, ins) {
                 gen = ALL_ARITH_FLAGS;
                 kill = 0;
-            } else if identity_mem && is_call(ins) {
-                // Win64 ABI: arithmetic flags are caller-clobbered across CALL.
-                gen = 0;
-                kill = ALL_ARITH_FLAGS;
             } else {
                 let k = (ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined())
                     & ALL_ARITH_FLAGS;
@@ -674,8 +688,6 @@ fn compute_live_flags(
             result.insert(ipc, live);
             if is_barrier(ipc, ins) {
                 live = ALL_ARITH_FLAGS;
-            } else if identity_mem && is_call(ins) {
-                live = 0;
             } else {
                 let k = (ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined())
                     & ALL_ARITH_FLAGS;
@@ -1118,8 +1130,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn flush_state_for_call_or_ret(&mut self) {
-        let flush_flags = self.usage.writes_flags && (!self.identity_mem || self.usage.writes_df);
-        self.flush_state_to_cpu_ex(flush_flags);
+        // Flags flush at CALL/RET in BOTH modes, NT included. This used
+        // to skip the flush in NT mode (`identity_mem`) unless DF was
+        // written, on the Win64-ABI theory that arithmetic flags are
+        // volatile across a call -- the same theory compute_live_flags
+        // no longer relies on (see its doc comment: internal functions
+        // pass/return state in flags, e.g. `stc; ret` + caller `jc`).
+        // Keeping the producer live is not enough on its own: without
+        // this store the exact value stays in the Cranelift flag vars
+        // and the callee/caller reloads the stale `cpu.flags` instead.
+        self.flush_state_to_cpu_ex(self.usage.writes_flags);
     }
 
     pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
@@ -4652,5 +4672,49 @@ mod tests {
         });
         assert_eq!(xmm_f32(&c, 0), [1.25, -2.5, 3.75, 4.0]);
         assert_eq!(xmm_u32(&c, 15), [0xDEAD_BEEF, 0xCAFE_BABE, 0x1234_5678, 0x9ABC_DEF0]);
+    }
+
+    #[test]
+    fn flags_live_across_call_and_ret() {
+        // Regression (0.5.15 black screen): internal functions may pass
+        // or return state in flags, so a producer right before a CALL
+        // or RET must stay live in NT mode too. With CALL/RET killing
+        // flags, `stc; ret` compiled to a stale-CF flush once STC/ADC/
+        // MUL/... joined dead-flag gating (cache v6).
+        let entry = 0x1_0000_0000u64;
+        // stc; ret
+        let d = decode_snippet(&[0xF9, 0xC3]);
+        let live = compute_live_flags(&d, 0, true);
+        assert_ne!(live[&entry] & RflagsBits::CF, 0, "CF must be live after stc;ret");
+        // adc eax, 0; ret
+        let d = decode_snippet(&[0x83, 0xD0, 0x00, 0xC3]);
+        let live = compute_live_flags(&d, 0, true);
+        assert_ne!(live[&entry] & RflagsBits::CF, 0, "CF must be live after adc;ret");
+        assert_ne!(live[&entry] & RflagsBits::ZF, 0, "ZF must be live after adc;ret");
+        // stc; call +0; ret  (callee may read CF at entry)
+        let d = decode_snippet(&[0xF9, 0xE8, 0, 0, 0, 0, 0xC3]);
+        let live = compute_live_flags(&d, 0, true);
+        assert_ne!(live[&entry] & RflagsBits::CF, 0, "CF must be live after stc;call");
+        // Intra-function dead flags stay dead: add eax,1; add eax,2; ret
+        // -- first add's flags are overwritten by the second.
+        let d = decode_snippet(&[0x83, 0xC0, 0x01, 0x83, 0xC0, 0x02, 0xC3]);
+        let live = compute_live_flags(&d, 0, true);
+        assert_eq!(live[&entry], 0, "overwritten flags stay dead");
+        assert_eq!(live[&(entry + 3)], ALL_ARITH_FLAGS);
+
+        // Execution (NT mode, identity_mem=true via run_snippet): the
+        // flushed cpu.flags at RET must carry the producer's value, not
+        // the stale entry flags. flush_state_for_call_or_ret is the
+        // shared CALL/RET path, so this also covers the call boundary.
+        // stc; ret with CF clear on entry -> CF set on exit.
+        let c = run_snippet(&[0xF9, 0xC3], |c| { c.flags = 0; });
+        assert_ne!(c.flags & FLAG_CF, 0, "stc;ret must flush CF=1 in NT mode");
+        // clc; ret with CF set on entry -> CF clear on exit.
+        let c = run_snippet(&[0xF8, 0xC3], |c| { c.flags = FLAG_CF; });
+        assert_eq!(c.flags & FLAG_CF, 0, "clc;ret must flush CF=0 in NT mode");
+        // xor eax, eax; ret -> ZF=1 (and CF=0) flushed.
+        let c = run_snippet(&[0x31, 0xC0, 0xC3], |c| { c.r[0] = 7; c.flags = FLAG_CF; });
+        assert_ne!(c.flags & FLAG_ZF, 0, "xor eax,eax;ret must flush ZF=1 in NT mode");
+        assert_eq!(c.flags & FLAG_CF, 0, "xor eax,eax;ret must flush CF=0 in NT mode");
     }
 }

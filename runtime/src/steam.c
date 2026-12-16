@@ -547,8 +547,10 @@ static void method(CPU *c)
             r = 1;
         } else if (k == 6) { /* FileDelete */
             const char *fn = A(1) ? AS(1) : NULL;
-            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; rs_cache_invalidate(sp); }
-            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; hp_w13_invalidate_path(sp); }
+            /* Single unlink: the integra merge duplicated this line and
+             * the second unlink always failed, overwriting r with 0
+             * (FileDelete reported failure after deleting). */
+            if (fn) { steam_save_path(fn, sp, sizeof sp); r = (unlink(sp) == 0) ? 1 : 0; rs_cache_invalidate(sp); hp_w13_invalidate_path(sp); }
         } else if (k == 13 || k == 14) { /* FileExists / FilePersisted */
             const char *fn = A(1) ? AS(1) : NULL;
             struct stat st;

@@ -33,9 +33,20 @@
 //!   (`W64_JIT_PRECOMPILE_WAIT=1` + `precompile_wait.hold` in the cache
 //!   dir, both managed by Re7Activity) holds game entry behind the
 //!   loading overlay until this sweep completes; while the hold file
-//!   exists the sweep runs at full duty on the little cores instead of
-//!   half, and removing it (user enters early) drops back to half duty
-//!   without cancelling the sweep or invalidating its checkpoint.
+//!   exists the sweep runs at full duty instead of half, and removing
+//!   it (user enters early) drops back to half duty without cancelling
+//!   the sweep or invalidating its checkpoint. Wait mode also spawns
+//!   boost workers (total capped at 6, all cores, nice +5) on top of
+//!   the base little-core pair: the user is explicitly waiting behind
+//!   the overlay, so the big cores are otherwise idle while two A55
+//!   threads at nice +10 crawl the missing tail (measured 2026-12-16:
+//!   ~311 queue entries/s full duty vs ~210 half duty, 2 threads).
+//!   Boost workers only claim new chunks while the hold file exists;
+//!   entering early lets them finish their in-flight chunk, then park,
+//!   so gameplay keeps the exact base footprint. A ready cache still
+//!   spawns zero workers (fast path below) -- boost never recompiles
+//!   what is already cached. `HP_PRECOMPILE_WAIT_BOOST=0` restores
+//!   the base-only wait sweep.
 //! - Ready-cache fast path: full mode first measures actual coverage of
 //!   the .pdata set in the loaded cache (`contains_quiet` per entry, on
 //!   the spawner thread). A complete embedded/imported cache therefore
@@ -118,6 +129,35 @@ const CPU_CAP_MS: u64 = 120_000;
 const WALL_WINDOW: Duration = Duration::from_secs(600);
 const DEFAULT_CAP_FUNCS: u64 = 24_576;
 const MIN_MANIFEST: usize = 1000;
+/// Wait-mode boost ceiling: base little-core workers plus boost
+/// workers never exceed this, however many cores the device has.
+/// One core stays out of the compile pool for the overlay/menu.
+const WAIT_BOOST_MAX_WORKERS: usize = 6;
+
+/// Extra boost workers for an explicit wait-for-precompile launch.
+/// Pure decision (unit-tested): boost exists only in full mode with
+/// the wait hold armed, is capped at `WAIT_BOOST_MAX_WORKERS` total
+/// and at `cores - 1` total, and never shrinks the base pool.
+fn wait_boost_extra(
+    base_workers: usize,
+    mode_all: bool,
+    wait_requested: bool,
+    cores: usize,
+    boost_enabled: bool,
+) -> usize {
+    if !mode_all || !wait_requested || !boost_enabled {
+        return 0;
+    }
+    let target = WAIT_BOOST_MAX_WORKERS.min(cores.saturating_sub(1));
+    target.saturating_sub(base_workers)
+}
+
+/// A boost worker parks only at a chunk boundary once the wait hold
+/// is gone: mid-chunk it keeps compiling (half duty) so its claimed
+/// chunk is never stranded unprocessed for the rest of the session.
+fn boost_should_park(is_boost: bool, wait_hold: bool, chunk_idx: usize, chunk_end: usize) -> bool {
+    is_boost && !wait_hold && chunk_idx >= chunk_end
+}
 
 // ---------------------------------------------------------------------------
 // Phase signal from the host (presents + paused), fed by w64_jit_precompile_note
@@ -733,6 +773,11 @@ struct Run {
     entries: usize,
     mode_all: bool,
     missing_mode: bool,
+    /// Workers `[0, base_workers)` are the permanent little-core
+    /// pool; `[base_workers, base_workers + boost_workers)` are
+    /// wait-mode boost workers that park once the hold is released.
+    base_workers: usize,
+    boost_workers: usize,
     /// Claimed VAs (missing mode poison protection), snapshotted into
     /// the state file at every checkpoint: seeded with the previous
     /// sessions' poison skips (never re-enqueued, never dropped) plus
@@ -1000,18 +1045,59 @@ impl Run {
 // Thread placement: little cores + nice +10 (best effort, logged once)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_cpu_caps() -> Vec<(usize, u64)> {
+    let mut caps: Vec<(usize, u64)> = Vec::new();
+    for cpu in 0..64usize {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        if let Ok(txt) = std::fs::read_to_string(&path) {
+            if let Ok(v) = txt.trim().parse::<u64>() {
+                caps.push((cpu, v));
+            }
+        }
+    }
+    caps
+}
+
+/// Online core count for the wait-boost sizing: cpu_capacity entries
+/// when the kernel exposes them (same source as the affinity pin),
+/// else the std parallelism estimate.
+fn online_cores() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let caps = read_cpu_caps();
+        if !caps.is_empty() {
+            return caps.len();
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_affinity(cpus: &[usize]) -> bool {
+    unsafe {
+        let mut set: libc::cpu_set_t = core::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &c in cpus {
+            libc::CPU_SET(c, &mut set);
+        }
+        libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_nice(nice: i32) -> bool {
+    // nice is per-thread on Linux: setpriority needs our tid, not pid.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) == 0 }
+}
+
 fn pin_little_and_nice() -> String {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let mut caps: Vec<(usize, u64)> = Vec::new();
-        for cpu in 0..64usize {
-            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-            if let Ok(txt) = std::fs::read_to_string(&path) {
-                if let Ok(v) = txt.trim().parse::<u64>() {
-                    caps.push((cpu, v));
-                }
-            }
-        }
+        let caps = read_cpu_caps();
         let mut affinity = "none".to_string();
         if !caps.is_empty() {
             let min = caps.iter().map(|&(_, v)| v).min().unwrap();
@@ -1019,31 +1105,49 @@ fn pin_little_and_nice() -> String {
             if min < max {
                 let little: Vec<usize> =
                     caps.iter().filter(|&&(_, v)| v == min).map(|&(c, _)| c).collect();
-                unsafe {
-                    let mut set: libc::cpu_set_t = core::mem::zeroed();
-                    libc::CPU_ZERO(&mut set);
-                    for &c in &little {
-                        libc::CPU_SET(c, &mut set);
-                    }
-                    if libc::sched_setaffinity(
-                        0,
-                        core::mem::size_of::<libc::cpu_set_t>(),
-                        &set,
-                    ) == 0
-                    {
-                        affinity = format!("little({little:?})");
-                    } else {
-                        affinity = "pin_failed".to_string();
-                    }
+                if set_affinity(&little) {
+                    affinity = format!("little({little:?})");
+                } else {
+                    affinity = "pin_failed".to_string();
                 }
             } else {
                 affinity = "none(same_capacity)".to_string();
             }
         }
-        // nice is per-thread on Linux: setpriority needs our tid, not pid.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
-        let nice_rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, 10) };
-        format!("affinity={affinity} nice={}", if nice_rc == 0 { "10" } else { "failed" })
+        format!(
+            "affinity={affinity} nice={}",
+            if set_nice(10) { "10" } else { "failed" }
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        "affinity=none nice=none".to_string()
+    }
+}
+
+/// Wait-boost placement: every core (the user is waiting behind the
+/// overlay; big cores must not idle) at nice +5, so the overlay UI
+/// and the menu behind it still preempt compilation. Boost workers
+/// park as soon as the hold is released, so this placement never
+/// competes with actual gameplay.
+fn pin_all_and_nice() -> String {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let caps = read_cpu_caps();
+        let affinity = if caps.is_empty() {
+            "none".to_string()
+        } else {
+            let all: Vec<usize> = caps.iter().map(|&(c, _)| c).collect();
+            if set_affinity(&all) {
+                format!("all({all:?})")
+            } else {
+                "pin_failed".to_string()
+            }
+        };
+        format!(
+            "affinity={affinity} nice={}",
+            if set_nice(5) { "5" } else { "failed" }
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -1062,10 +1166,15 @@ fn worker(
     thread_idx: usize,
     gen: u64,
 ) {
-    let placement = pin_little_and_nice();
+    let is_boost = thread_idx >= run.base_workers;
+    let placement = if is_boost {
+        pin_all_and_nice()
+    } else {
+        pin_little_and_nice()
+    };
     if thread_idx == 0 {
         eprintln!(
-            "[jit-pre] start mode={} source={} entries={} resume_next={} queue_total={} verify_only={} threads={} cap={} {} duty={} backpressure={}",
+            "[jit-pre] start mode={} source={} entries={} resume_next={} queue_total={} verify_only={} threads={} cap={} {} duty={} backpressure={} base_workers={} boost_workers={}",
             if run.mode_all { "all_pdata" } else { "manifest" },
             run.manifest_name,
             run.entries,
@@ -1077,7 +1186,11 @@ fn worker(
             placement,
             if run.mode_all { "little_half_gameplay_quarter_background" } else { "phase" },
             if bp_enabled() { "on(HP_COMPILE_BACKPRESSURE)" } else { "off" },
+            run.base_workers,
+            run.boost_workers,
         );
+    } else if is_boost {
+        eprintln!("[jit-pre] boost worker {thread_idx} {placement} (parks when wait hold releases)");
     }
     let mut batch: Vec<StagedFn> = Vec::new();
     let mut batch_bytes = 0usize;
@@ -1199,6 +1312,35 @@ fn worker(
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
+        // Wait-boost park: the hold is gone (user entered early or
+        // the wait timed out) and this worker is at a chunk boundary,
+        // so it claims nothing new and gameplay keeps the base
+        // footprint. Mid-chunk boost workers fall through and finish
+        // their claimed chunk at half duty first. If every chunk is
+        // already claimed, exit instead of parking forever: the base
+        // workers finish the claimed tail and the last one out writes
+        // tag=complete (or this worker does, if it is last).
+        if boost_should_park(is_boost, wait_hold, chunk_idx, chunk_end) {
+            if run.next.load(Ordering::Relaxed) >= run.queue.total {
+                break;
+            }
+            if !flush(&mut batch, &mut batch_bytes) {
+                break;
+            }
+            if !claimed_chunk.is_empty() {
+                // Finished chunk: persist the smaller claimed set so
+                // a process death while parked cannot skip it.
+                run.unclaim_vas(&claimed_chunk);
+                claimed_chunk.clear();
+                if run.missing_mode {
+                    let _ = run.checkpoint(
+                        run.next.load(Ordering::Relaxed).min(run.queue.total),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         match duty {
             Duty::Paused | Duty::Parked => {
                 if !flush(&mut batch, &mut batch_bytes) {
@@ -1210,6 +1352,16 @@ fn worker(
             Duty::Background if thread_idx > 0 => {
                 if !flush(&mut batch, &mut batch_bytes) {
                     break;
+                }
+                // Boost workers unclaim before parking in background
+                // (same pattern as the backpressure park): a kill
+                // while backgrounded must not turn up to four extra
+                // claimed chunks into permanent claimed-skips. The
+                // chunk is re-claimed on resume, before compiling.
+                if is_boost && run.missing_mode && !claimed_chunk.is_empty() && !bp_unclaimed {
+                    run.unclaim_vas(&claimed_chunk);
+                    let _ = run.checkpoint(run.next.load(Ordering::Relaxed).min(run.queue.total));
+                    bp_unclaimed = true;
                 }
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
@@ -1596,12 +1748,13 @@ fn maybe_spawn_inner(
         let remaining = missing.len();
         let projected_mib = (cache_bytes + remaining as u64 * avg_rec) / (1024 * 1024);
         eprintln!(
-            "[jit-pre] all estimate entries={entries} loaded={loaded} covered={covered} missing={remaining} claimed_skipped={} queue_total={} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty (measured ETA in progress; ready cache entries are not re-examined)",
+            "[jit-pre] all estimate entries={entries} loaded={loaded} covered={covered} missing={remaining} claimed_skipped={} queue_total={} avg_record_bytes={avg_rec} projected_cache_mib~{projected_mib} cache_cap_mib={} time_estimate_min~{}-{} at 50-100 funcs/s little-core half-duty wait={} (measured ETA in progress; wait boost, when armed, beats this range; ready cache entries are not re-examined)",
             state.claimed.len(),
             queue.total,
             cache::cache_max_bytes() / (1024 * 1024),
             remaining / 100 / 60,
             remaining / 50 / 60,
+            wait_hold_path.is_some(),
         );
         (
             missing,
@@ -1653,6 +1806,23 @@ fn maybe_spawn_inner(
         let entries = vas.len();
         (vas, manifest_name, cap_funcs, 0, None, queue, SweepState::default(), entries, false)
     };
+    // Wait-mode boost: only an explicit wait launch (hold armed)
+    // gets extra all-core workers, and only over the missing tail
+    // queued above -- a ready cache returned earlier with zero
+    // workers, so boost can never recompile a ready cache.
+    let boost_enabled = std::env::var("HP_PRECOMPILE_WAIT_BOOST")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true);
+    let cores = online_cores();
+    let wait_armed = wait_hold_path.is_some();
+    let boost_workers = wait_boost_extra(threads, mode_all, wait_armed, cores, boost_enabled);
+    if wait_armed {
+        eprintln!(
+            "[jit-pre] wait boost base={threads} boost={boost_workers} total={} cores={cores} enabled={boost_enabled} (HP_PRECOMPILE_WAIT_BOOST=0 disables)",
+            threads + boost_workers
+        );
+    }
+    let total_workers = threads + boost_workers;
     let run = Arc::new(Run {
         vas,
         next: AtomicUsize::new(0),
@@ -1665,7 +1835,7 @@ fn maybe_spawn_inner(
         too_big: AtomicU64::new(counters.too_big),
         cpu_ms: AtomicU64::new(0),
         publish_max_us: AtomicU64::new(0),
-        workers_left: AtomicUsize::new(threads),
+        workers_left: AtomicUsize::new(total_workers),
         stop_reason: Mutex::new(None),
         start: Instant::now(),
         cap_funcs,
@@ -1673,6 +1843,8 @@ fn maybe_spawn_inner(
         entries,
         mode_all,
         missing_mode,
+        base_workers: threads,
+        boost_workers,
         // Seed with prior sessions' claimed poison skips so every
         // checkpoint of this run (including the verified done state)
         // keeps them; only this run's own clean chunks unclaim.
@@ -1683,7 +1855,11 @@ fn maybe_spawn_inner(
         state_path,
         cancel_path: if mode_all { Some(cancel_path) } else { None },
         wait_hold_path,
-        wait_hold_cached: AtomicBool::new(false),
+        // Armed wait = hold file created before native start, so
+        // seed the cache true: workers must not park / half-duty
+        // for the first 500 ms until the first re-stat. If the
+        // file is actually absent, that stat corrects it.
+        wait_hold_cached: AtomicBool::new(wait_armed),
         wait_hold_checked_ms: AtomicU64::new(0),
         progress_path: Some(progress_path),
         checkpoint_lock: Mutex::new(()),
@@ -1696,7 +1872,7 @@ fn maybe_spawn_inner(
         eprintln!("[jit-pre] off reason=reinit_during_scan");
         return;
     }
-    for idx in 0..threads {
+    for idx in 0..total_workers {
         let pe = Arc::clone(&pe);
         let run_thread = Arc::clone(&run);
         let spawned = std::thread::Builder::new()
@@ -2083,5 +2259,39 @@ mod tests {
         assert_eq!(m.update(10, Some(80), false).0, BpMode::Off);
         assert_eq!(m.pauses, 1);
         assert_eq!(m.update(4_010, Some(80), false).0, BpMode::Pause);
+    }
+
+    #[test]
+    fn wait_boost_only_for_explicit_wait_full_sweep() {
+        // Helio G99 shape: 8 cores, base pair -> 4 boost, 6 total.
+        assert_eq!(wait_boost_extra(2, true, true, 8, true), 4);
+        // No wait hold / manifest mode / kill-switch: base only,
+        // exactly the pre-boost footprint during gameplay.
+        assert_eq!(wait_boost_extra(2, true, false, 8, true), 0);
+        assert_eq!(wait_boost_extra(2, false, true, 8, true), 0);
+        assert_eq!(wait_boost_extra(2, true, true, 8, false), 0);
+        // Caps: total <= 6 and <= cores - 1; base never shrinks.
+        assert_eq!(wait_boost_extra(4, true, true, 8, true), 2);
+        assert_eq!(wait_boost_extra(6, true, true, 16, true), 0);
+        assert_eq!(wait_boost_extra(2, true, true, 16, true), 4);
+        assert_eq!(wait_boost_extra(2, true, true, 4, true), 1);
+        assert_eq!(wait_boost_extra(2, true, true, 3, true), 0);
+        assert_eq!(wait_boost_extra(2, true, true, 1, true), 0);
+        assert_eq!(wait_boost_extra(2, true, true, 0, true), 0);
+    }
+
+    #[test]
+    fn boost_parks_only_at_chunk_boundary_after_hold_release() {
+        // Hold active: boost compiles.
+        assert!(!boost_should_park(true, true, 0, 0));
+        assert!(!boost_should_park(true, true, 64, 64));
+        // Hold released mid-chunk: finish the claimed chunk first.
+        assert!(!boost_should_park(true, false, 10, 64));
+        // Hold released at a boundary (incl. before first claim):
+        // park, claim nothing new.
+        assert!(boost_should_park(true, false, 64, 64));
+        assert!(boost_should_park(true, false, 0, 0));
+        // Base workers never park on hold release.
+        assert!(!boost_should_park(false, false, 64, 64));
     }
 }
