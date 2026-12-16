@@ -389,14 +389,42 @@ static SDL_AudioStream *g_astream;
 static int g_ach = 2;
 static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void attach_surface(void)
+/* Returns 1 when a live surface was attached. A null SDL window
+ * pointer (surface not recreated yet on resume) must NOT be pushed
+ * into the WSI as a detach + unpause: that left the game presenting
+ * into no window (black screen, FPS counter only) until some later
+ * window event happened to reattach. Callers keep the WSI paused and
+ * the WINDOW_RESTORED/SHOWN/EXPOSED handler retries the attach. */
+static int attach_surface(void)
 {
-    ANativeWindow *nw = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    ANativeWindow *nw = g_win ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL) : NULL;
+    if (!nw) {
+        w64_log("[android] surface attach skipped (null window, staying paused)");
+        return 0;
+    }
     hp_wsi_set_window(nw);
     w64_log("[android] surface %p", (void *)nw);
+    return 1;
 }
 
 #define WM_ACTIVATEAPP 0x001C
+
+/* Single resume sequence for "a live surface is attached again":
+ * unpause the WSI, resume the audio device paused on background, and
+ * tell the guest the app is active. Both resume paths MUST go through
+ * here -- DID_ENTER_FOREGROUND (surface already back) and the
+ * WINDOW_RESTORED/SHOWN/EXPOSED retry (surface was still null at
+ * foreground time). The window-event path used to unpause the WSI and
+ * post WM_ACTIVATEAPP but never resume audio, so a resume whose
+ * surface arrived late came back with picture and no sound until the
+ * next background/foreground cycle. */
+static void resume_with_surface(void)
+{
+    g_w64_paused = 0;
+    hp_wsi_pause(0, 0);
+    if (g_astream) SDL_ResumeAudioStreamDevice(g_astream);
+    w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+}
 
 static void heap_trim(void)
 {
@@ -426,13 +454,12 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         heap_trim();
         w64_log("[android] paused (surface detached, heap purged)");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-        g_w64_paused = 0;
         if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 0);
         if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 0);
-        attach_surface();
-        hp_wsi_pause(0, 0);
-        if (g_astream) SDL_ResumeAudioStreamDevice(g_astream);
-        w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+        /* Surface may still be null here: stay paused (g_w64_paused
+         * included) and let the WINDOW_RESTORED/SHOWN/EXPOSED handler
+         * run the same resume sequence once the surface exists. */
+        if (attach_surface()) resume_with_surface();
     }
     return true;
 }
@@ -1586,11 +1613,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             case SDL_EVENT_WINDOW_SHOWN:
             case SDL_EVENT_WINDOW_EXPOSED:
                 if (!hp_wsi_has_window()) {
-                    attach_surface();
-                    if (hp_wsi_has_window()) {
-                        hp_wsi_pause(0, 0);
-                        w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
-                    }
+                    if (attach_surface()) resume_with_surface();
                 }
                 break;
             case SDL_EVENT_TERMINATING:
