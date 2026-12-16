@@ -168,7 +168,12 @@ final class AutoBackup {
         if (list != null) {
             Arrays.sort(list, (a, b) -> a.getName().compareTo(b.getName()));
             for (File f : list) {
-                if (f.isFile() && !f.getName().endsWith(".tmp")) out.add(f);
+                // The save-profile marker is launcher bookkeeping,
+                // not a save: never back it up (restoring it could
+                // misidentify which profile the live saves belong to).
+                if (f.isFile() && !f.getName().endsWith(".tmp")
+                        && !SaveProfiles.MARKER_NAME.equals(f.getName()))
+                    out.add(f);
             }
         }
         return out;
