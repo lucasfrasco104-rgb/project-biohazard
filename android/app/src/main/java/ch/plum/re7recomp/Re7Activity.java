@@ -71,7 +71,9 @@ public class Re7Activity extends SDLActivity {
      * never a soft-lock. The game itself boots normally behind the
      * overlay; only entry (seeing/touching it) is held. While held,
      * precompile_wait.hold exists in jit_cache and the native sweep
-     * runs at full duty on the little cores instead of half. */
+     * runs at full duty with extra all-core boost workers (total
+     * capped at 6) instead of the base little-core pair at half
+     * duty; boost workers park once the hold is released. */
     /* Initial grace is armed only once boot reaches stage >= 3 (game
      * entry running: Vulkan/DXVK load, executable mapping and the JIT
      * cache load -- inside which the sweep is spawned -- are done), so
@@ -922,6 +924,15 @@ public class Re7Activity extends SDLActivity {
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        /* Same guard as Launcher: the document picker returns an Intent
+         * with null extras, which NPEs inside framework result delivery
+         * on this Xiaomi build (ActivityThread deliverResultsIfNeeded,
+         * Bundle.getString on null, seen in the 2026-12-16 log). The
+         * framework catches and logs it, but normalize before super so
+         * SDLActivity/our reads never see a null-extras Intent. */
+        if (data != null && data.getExtras() == null) {
+            data.putExtras(new android.os.Bundle());
+        }
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != EXPORT_LOG_REQ || resultCode != RESULT_OK
                 || data == null || data.getData() == null) return;
