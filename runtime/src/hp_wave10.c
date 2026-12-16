@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include "hp_wave10.h"
 
+#include <stdatomic.h>
 #include <time.h>
 
 static _Atomic uint32_t g_w10_ema_permille;
@@ -32,22 +33,22 @@ static uint64_t w10_now_ms(void)
 void hp_w10_frame_note(int64_t actual_ns, int64_t target_ns)
 {
     hp_w10_frame_t s;
-    s.ema_permille = __atomic_load_n(&g_w10_ema_permille, __ATOMIC_RELAXED);
-    s.last_ms = __atomic_load_n(&g_w10_last_ms, __ATOMIC_RELAXED);
-    s.notes = __atomic_load_n(&g_w10_notes, __ATOMIC_RELAXED);
+    s.ema_permille = atomic_load_explicit(&g_w10_ema_permille, memory_order_relaxed);
+    s.last_ms = atomic_load_explicit(&g_w10_last_ms, memory_order_relaxed);
+    s.notes = atomic_load_explicit(&g_w10_notes, memory_order_relaxed);
     uint64_t before = s.notes;
     hp_w10_frame_state_note(&s, actual_ns, target_ns, w10_now_ms());
     if (s.notes == before) return; /* rejected sample: keep last state */
-    __atomic_store_n(&g_w10_ema_permille, s.ema_permille, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_w10_last_ms, s.last_ms, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_w10_notes, s.notes, __ATOMIC_RELAXED);
+    atomic_store_explicit(&g_w10_ema_permille, s.ema_permille, memory_order_relaxed);
+    atomic_store_explicit(&g_w10_last_ms, s.last_ms, memory_order_relaxed);
+    atomic_store_explicit(&g_w10_notes, s.notes, memory_order_relaxed);
 }
 
 int hp_w10_frame_pressure(void)
 {
     hp_w10_frame_t s;
-    s.ema_permille = __atomic_load_n(&g_w10_ema_permille, __ATOMIC_RELAXED);
-    s.last_ms = __atomic_load_n(&g_w10_last_ms, __ATOMIC_RELAXED);
-    s.notes = __atomic_load_n(&g_w10_notes, __ATOMIC_RELAXED);
+    s.ema_permille = atomic_load_explicit(&g_w10_ema_permille, memory_order_relaxed);
+    s.last_ms = atomic_load_explicit(&g_w10_last_ms, memory_order_relaxed);
+    s.notes = atomic_load_explicit(&g_w10_notes, memory_order_relaxed);
     return hp_w10_frame_state_pressure(&s, w10_now_ms());
 }
