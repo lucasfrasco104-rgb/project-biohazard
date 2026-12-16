@@ -11,10 +11,13 @@
 #include "hp_wave3.h"
 #include "hp_wave8.h" /* wave8 item 7: MF buffer release decision */
 #include <malloc.h>
-/* bionic ships malloc_trim (API 26+, minSdk 29) but its <malloc.h>
- * does not declare it (CI run 49867476260); declare it explicitly.
- * Identical redeclaration where glibc already declares it. */
-extern int malloc_trim(size_t pad);
+/* bionic (Scudo) neither declares nor exports malloc_trim: declaring
+ * it fixed the compile (run 49867476260) but the link then failed
+ * with "undefined symbol: malloc_trim" (run 49869762897). Weak
+ * reference: resolves where the libc provides it (glibc host),
+ * NULL on Android, where the trim is skipped -- freeing the frame
+ * above is the release that matters. */
+__attribute__((weak)) extern int malloc_trim(size_t pad);
 #include <time.h>
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1060,7 +1063,7 @@ static void mf_maybe_release_black(const char *why)
     }
     pthread_mutex_unlock(&g_mf_black_mu);
     if (!ok) return;
-    int trimmed = malloc_trim(0);
+    int trimmed = malloc_trim ? malloc_trim(0) : 0;
     static uint64_t last_log_ms;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
