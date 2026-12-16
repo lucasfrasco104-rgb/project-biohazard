@@ -4571,19 +4571,14 @@ public class Launcher extends Activity {
         View sidebarSpacer = new View(this);
         sidebar.addView(sidebarSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
 
-        // Footer: original credit (still tappable) + version line.
+        // Footer: game title + version line (creator brand removed per owner).
         col.removeView(title);
-        col.removeView(credit);
         col.removeView(sub);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         title.setTextColor(COL_MUTED);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         sidebar.addView(title);
-        credit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        credit.setTextColor(COL_MUTED);
-        credit.setPadding(0, dp(6), 0, 0);
-        sidebar.addView(credit);
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         sub.setTextColor(Color.rgb(150, 144, 128));
         sub.setPadding(0, dp(2), 0, 0);
