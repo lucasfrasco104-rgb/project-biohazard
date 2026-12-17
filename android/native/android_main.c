@@ -1555,12 +1555,16 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                      * config with Anisotropic8/16 from costing Mali
                      * texture bandwidth. d3d11.samplerLodBias adds to the
                      * game's mip LOD bias (range -2.0..1.0; positive =
-                     * coarser mips, less bandwidth, slight blur): +0.5 is
-                     * the conservative Mali value at 960x432 Interlaced,
-                     * HP_DXVK_SAMPLER_LOD_BIAS overrides (0 = off).
+                     * coarser mips, less bandwidth, slight blur). The
+                     * +0.5 Mali default entered untested in the 0.5.15
+                     * integration and is reverted to 0.0 (DXVK/game
+                     * behaviour, no added bias) while the blown-white
+                     * foliage is bisected one default at a time; no
+                     * causal claim either way. HP_DXVK_SAMPLER_LOD_BIAS
+                     * still overrides (0.5 restores the old value).
                      * No FPS gain is claimed; on-phone test decides. */
                     const char *lb_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                    double lod_bias = 0.5;
+                    double lod_bias = 0.0;
                     if (lb_env && *lb_env) {
                         lod_bias = strtod(lb_env, NULL);
                         if (lod_bias < -2.0) lod_bias = -2.0;

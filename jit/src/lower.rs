@@ -5244,4 +5244,142 @@ mod tests {
         }
         assert!(checked > 20_000, "cc equivalence sweep too small: {checked}");
     }
+
+    /// Equivalence sweep for shifts/rotates by CL (safe lowering,
+    /// jit-deep OFF): SHL/SHR/SAR/ROL/ROR at widths 1/2/4/8 against an
+    /// iterative bit-by-bit reference (one single-bit step at a time,
+    /// not the lowering's shift formulas). Count masking is pinned
+    /// (31 for w<8, 63 for w=8; raw CL values above the mask included,
+    /// and masked-to-zero counts must preserve every flag).
+    ///
+    /// Asserted flags are exactly the architecturally defined ones the
+    /// lowering computes: ZF/SF/PF from the result and CF (last bit
+    /// shifted out) for SHL/SHR/SAR with 1 <= count <= bits, plus
+    /// ZF/SF/PF preservation for ROL/ROR. Deliberately NOT asserted
+    /// (known gaps, found 2026-12-17, fix needs a cache-version
+    /// decision because it changes codegen): OF is never defined by
+    /// the shift/rotate lowering (architecturally defined for 1-bit
+    /// shifts/rotates, so a live OF reads stale), ROL/ROR never define
+    /// CF, and SAR with count > bits yields CF=0 instead of the sign
+    /// bit. AF is architecturally undefined after shifts. This test
+    /// pins the proven subset without blessing the gaps.
+    #[test]
+    fn test_shift_rotate_equivalence_by_cl() {
+        // (name, /digit, kind) kind: 0 shl, 1 shr, 2 sar, 3 rol, 4 ror.
+        // Encoding: `op eax, cl` = D3 /digit (D2 for byte), modrm rm=0.
+        let ops: [(&str, u8, u8); 5] = [
+            ("shl", 4, 0),
+            ("shr", 5, 1),
+            ("sar", 7, 2),
+            ("rol", 0, 3),
+            ("ror", 1, 4),
+        ];
+        let mut checked = 0u64;
+        for (name, digit, kind) in ops {
+            for w in [1u32, 2, 4, 8] {
+                let bits = w * 8;
+                let mask = ref_mask(w);
+                let modrm = 0xC0 | (digit << 3);
+                let mut code: Vec<u8> = Vec::new();
+                match w {
+                    1 => code.extend_from_slice(&[0xD2, modrm]),
+                    2 => code.extend_from_slice(&[0x66, 0xD3, modrm]),
+                    4 => code.extend_from_slice(&[0xD3, modrm]),
+                    _ => code.extend_from_slice(&[0x48, 0xD3, modrm]),
+                }
+                code.push(0xC3); // ret: flags live at the boundary
+                let (_arena, func) = compile_snippet_host(&code);
+                // Raw CL values: in-range edges plus above-mask values
+                // that must wrap through the 31/63 count mask.
+                let raw_counts: [u64; 14] =
+                    [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 255];
+                for &raw in &raw_counts {
+                    let cnt = raw & if w == 8 { 63 } else { 31 };
+                    for a in ref_edge_values(w) {
+                        // Iterative reference: single-bit steps.
+                        let mut res = a;
+                        let mut cf = false;
+                        for _ in 0..cnt {
+                            match kind {
+                                0 => {
+                                    cf = res & (1u64 << (bits - 1)) != 0;
+                                    res = (res << 1) & mask;
+                                }
+                                1 => {
+                                    cf = res & 1 != 0;
+                                    res >>= 1;
+                                }
+                                2 => {
+                                    cf = res & 1 != 0;
+                                    let sign = res & (1u64 << (bits - 1));
+                                    res = (res >> 1) | sign;
+                                }
+                                3 => {
+                                    let top = res >> (bits - 1);
+                                    res = ((res << 1) & mask) | top;
+                                }
+                                _ => {
+                                    let low = res & 1;
+                                    res = (res >> 1) | (low << (bits - 1));
+                                }
+                            }
+                        }
+                        // Alternate entry flags all-set / all-clear so
+                        // preservation and definition are both proven.
+                        for entry in [FLAG_ARITH, 0u64] {
+                            let sentinel = 0xA5A5_A5A5_A5A5_A5A5u64 & !mask;
+                            let init_rcx = 0x5A5A_5A5A_5A5A_5A00u64 | raw;
+                            let c = run_compiled(func, |c| {
+                                c.r[0] = sentinel | a;
+                                c.r[1] = init_rcx;
+                                c.flags = entry;
+                            });
+                            let want_r0 = match w {
+                                4 | 8 => res,
+                                _ => sentinel | res,
+                            };
+                            assert_eq!(
+                                c.r[0], want_r0,
+                                "{name} w{w} a={a:#x} raw_cl={raw}: result"
+                            );
+                            assert_eq!(c.r[1], init_rcx, "{name} w{w}: rcx clobbered");
+                            let zsp = FLAG_ZF | FLAG_SF | FLAG_PF;
+                            if cnt == 0 {
+                                // Masked count 0: no flag may change.
+                                assert_eq!(
+                                    c.flags & FLAG_ARITH,
+                                    entry & FLAG_ARITH,
+                                    "{name} w{w} a={a:#x} raw_cl={raw}: \
+                                     count-0 must preserve flags"
+                                );
+                            } else if kind <= 2 {
+                                assert_eq!(
+                                    c.flags & zsp,
+                                    ref_zsp(res, w),
+                                    "{name} w{w} a={a:#x} raw_cl={raw}: ZF/SF/PF"
+                                );
+                                if cnt <= bits as u64 {
+                                    assert_eq!(
+                                        c.flags & FLAG_CF != 0,
+                                        cf,
+                                        "{name} w{w} a={a:#x} raw_cl={raw}: CF"
+                                    );
+                                }
+                            } else {
+                                // ROL/ROR leave ZF/SF/PF untouched.
+                                assert_eq!(
+                                    c.flags & zsp,
+                                    entry & zsp,
+                                    "{name} w{w} a={a:#x} raw_cl={raw}: \
+                                     rotate must preserve ZF/SF/PF"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000, "shift/rotate sweep too small: {checked}");
+    }
 }

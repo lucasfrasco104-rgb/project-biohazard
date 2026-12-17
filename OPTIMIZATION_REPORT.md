@@ -463,3 +463,69 @@ intocados; VRAM 1800, GPL off, `gplAsyncCache=False`,
 `minSwapchainLatency=False`, ADPF, MP4 e `mali_crash_log.txt`
 intactos; 4 suspeitas desligadas; cache v5 não apagado; sem
 bump/push neste item.
+
+## JIT shift/rotate + precompile núcleos (2026-12-17, pós-gráfico 128bac3, sem bump/push)
+
+### 1. JIT — um item seguro: testes de equivalência shift/rotate (sem codegen)
+`test_shift_rotate_equivalence_by_cl` (`jit/src/lower.rs`, commit
+`fe671c4`): SHL/SHR/SAR/ROL/ROR por CL, larguras 1/2/4/8, contra
+referência iterativa bit a bit (não espelha as fórmulas do
+lowering), valores de borda, CL bruto acima da máscara (32/33/63/
+64/255 → máscara 31 p/ w<8, 63 p/ w=8) e contagem mascarada 0
+preservando **todas** as flags (entry all-set e all-clear).
+Assertado: resultado (com preservação de bits altos em 8/16 e
+zero-extend em 32), ZF/SF/PF do resultado e CF (último bit
+deslocado) p/ SHL/SHR/SAR com 1 ≤ count ≤ bits, preservação de
+ZF/SF/PF em ROL/ROR. Suíte: 43 → 44 testes, todos OK.
+jit-deep/direct-link seguem desligados; nenhum default mudou.
+
+**Gaps encontrados e provados por execução (probe temporário,
+removido; NÃO corrigidos — correção muda codegen e exige decisão
+de versão de cache, pois o cache v8 atual guarda código com o
+comportamento antigo):**
+- OF nunca é definido pelo lowering de shift/rotate
+  (`lower.rs` ramo Shl..Ror só define ZF/SF/PF/CF; ROL/ROR não
+  define flag nenhuma). Arquiteturalmente OF é definido p/ shift/
+  rotate de 1 bit: `shl eax,1` com a=0x40000000 deveria dar OF=1,
+  deu OF=0 (stale); `rol eax,1` com a=0x80000000 deveria dar CF=1,
+  deu CF=0 (stale).
+- SAR com count > bits: CF sai 0 em vez do bit de sinal
+  (`sar al,20`, a=0x80 → resultado 0xff correto, CF=0, deveria 1).
+- Extra, fora do item: POPCNT define SF/PF a partir da **fonte**
+  (`set_logic_flags(v, w)`), quando o arquitetural é SF=PF=CF=OF=AF=0
+  e ZF=(fonte==0): `popcnt eax,ebx` com ebx=0x80000000 deu
+  resultado 1 correto mas SF=1/PF=1. Mesmo tratamento: candidato a
+  um pacote único de correção de flags + bump de `CACHE_VERSION`
+  (v8→v9, recompilação completa no aparelho) decidido pelo dono/
+  revisor, não embutido silenciosamente num item "seguro".
+
+### 2. Precompile — auditoria de núcleos + partição gated (commit `460e522`)
+Estado auditado (sem defeito que justificasse mudar default):
+base fixa de 2 workers little nice+10 (`W64_JIT_PRECOMPILE=N`
+clamp 1–4 existe mas o Launcher sempre manda "1"), boost só no
+wait explícito até total 6 e ≤ núcleos−1, todos os núcleos
+nice+5, duty por fase + backpressure já limitam competição com
+gameplay. Mudar contagem default seria chute sem medição no
+aparelho — não feito.
+- **Partição de afinidade opt-in** `HP_PRECOMPILE_PIN_PARTITION=1`
+  (default off = pin compartilhado atual, idêntico): base divide
+  o cluster little em subconjuntos disjuntos round-robin (G99:
+  6 little/2 workers → {0,2,4}+{1,3,5}, cada um com ≥2 núcleos p/
+  fugir de thread do jogo com prioridade maior) e boost divide
+  todos os núcleos ({0,4},{1,5},{2,6},{3,7} em 8/4). Menos núcleos
+  que workers, 1 worker ou índice fora → pin compartilhado.
+  Log mostra `little-part([...])`/`all-part([...])` quando ativo.
+  Hipótese (não provada, sem promessa): menos migração/contenção
+  entre os dois compiladores; medir pelo `queue entries/s` do log
+  `[jit-pre]` com/sem a env num sweep wait.
+- **`cpu_capacity` cacheado** (`OnceLock`): spawner +
+  `online_cores()` + até 6 workers rescaneavam até 64 arquivos
+  sysfs cada; capacity é estático por boot, agora 1 scan total.
+  Único efeito no default, sem mudança de comportamento.
+- Teste novo `pin_partition_opt_in_and_disjoint_subsets` (default
+  off, disjunção/cobertura, fallbacks). Suíte final: **45/45 OK**,
+  `audit_clean_tree.py` PASS, warnings pré-existentes inalterados.
+
+Regras mantidas: ResizeBuffers/swapchain/GPL intocados, sem
+religar jit-deep/direct-link, sem bump, sem push — commits locais
+`fe671c4` (JIT testes), `460e522` (precompile) + este relatório.

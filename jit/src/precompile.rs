@@ -46,7 +46,15 @@
 //!   so gameplay keeps the exact base footprint. A ready cache still
 //!   spawns zero workers (fast path below) -- boost never recompiles
 //!   what is already cached. `HP_PRECOMPILE_WAIT_BOOST=0` restores
-//!   the base-only wait sweep.
+//!   the base-only wait sweep. Opt-in affinity partitioning
+//!   (`HP_PRECOMPILE_PIN_PARTITION=1`, default off = the shared pin
+//!   above, unchanged): base workers split the little cluster into
+//!   disjoint round-robin subsets and boost workers split all cores
+//!   the same way, so two compilers cannot migrate onto / contend for
+//!   the same core while a sibling core idles. Each subset keeps
+//!   >=2 cores whenever the pool allows it (a worker whose core is
+//!   taken by a higher-priority game thread still has somewhere to
+//!   run); fewer cores than workers falls back to the shared pin.
 //! - Ready-cache fast path: full mode first measures actual coverage of
 //!   the .pdata set in the loaded cache (`contains_quiet` per entry, on
 //!   the spawner thread). A complete embedded/imported cache therefore
@@ -1076,16 +1084,50 @@ impl Run {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_cpu_caps() -> Vec<(usize, u64)> {
-    let mut caps: Vec<(usize, u64)> = Vec::new();
-    for cpu in 0..64usize {
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-        if let Ok(txt) = std::fs::read_to_string(&path) {
-            if let Ok(v) = txt.trim().parse::<u64>() {
-                caps.push((cpu, v));
+    // cpu_capacity is static per boot; the spawner, online_cores()
+    // and every worker (base + boost, up to 8 threads) each used to
+    // rescan up to 64 sysfs files. Scan once, clone the small vec.
+    static CAPS: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
+    CAPS.get_or_init(|| {
+        let mut caps: Vec<(usize, u64)> = Vec::new();
+        for cpu in 0..64usize {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+            if let Ok(txt) = std::fs::read_to_string(&path) {
+                if let Ok(v) = txt.trim().parse::<u64>() {
+                    caps.push((cpu, v));
+                }
             }
         }
+        caps
+    })
+    .clone()
+}
+
+/// Opt-in affinity partitioning (see module doc). Pure env parse so
+/// the default is unit-testable: only an explicit `=1` enables it.
+fn pin_partition_enabled_from(raw: Option<&str>) -> bool {
+    matches!(raw, Some(v) if v.trim() == "1")
+}
+
+fn pin_partition_enabled() -> bool {
+    pin_partition_enabled_from(std::env::var("HP_PRECOMPILE_PIN_PARTITION").ok().as_deref())
+}
+
+/// Disjoint round-robin subset of `cores` for worker `idx` of
+/// `workers`. Falls back to the full shared set when partitioning
+/// cannot help: a single worker, an out-of-range index, or fewer
+/// cores than workers (some worker would get an empty mask, which
+/// sched_setaffinity rejects). Pure decision, unit-tested.
+fn partition_cores(cores: &[usize], workers: usize, idx: usize) -> Vec<usize> {
+    if workers <= 1 || idx >= workers || cores.len() < workers {
+        return cores.to_vec();
     }
-    caps
+    cores
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % workers == idx)
+        .map(|(_, &c)| c)
+        .collect()
 }
 
 /// Online core count for the wait-boost sizing: cpu_capacity entries
@@ -1124,6 +1166,14 @@ fn set_nice(nice: i32) -> bool {
 }
 
 fn pin_little_and_nice() -> String {
+    pin_little_partition(None)
+}
+
+/// `partition` = Some((workers, idx)) under
+/// HP_PRECOMPILE_PIN_PARTITION=1: this base worker pins to its
+/// disjoint subset of the little cluster instead of the whole
+/// cluster. None (the default) is the exact previous shared pin.
+fn pin_little_partition(partition: Option<(usize, usize)>) -> String {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let caps = read_cpu_caps();
@@ -1134,8 +1184,20 @@ fn pin_little_and_nice() -> String {
             if min < max {
                 let little: Vec<usize> =
                     caps.iter().filter(|&&(_, v)| v == min).map(|&(c, _)| c).collect();
-                if set_affinity(&little) {
-                    affinity = format!("little({little:?})");
+                let (set, label) = match partition {
+                    Some((workers, idx)) => {
+                        let sub = partition_cores(&little, workers, idx);
+                        let label = if sub.len() < little.len() {
+                            "little-part"
+                        } else {
+                            "little"
+                        };
+                        (sub, label)
+                    }
+                    None => (little, "little"),
+                };
+                if set_affinity(&set) {
+                    affinity = format!("{label}({set:?})");
                 } else {
                     affinity = "pin_failed".to_string();
                 }
@@ -1150,6 +1212,7 @@ fn pin_little_and_nice() -> String {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
+        let _ = partition;
         "affinity=none nice=none".to_string()
     }
 }
@@ -1159,7 +1222,7 @@ fn pin_little_and_nice() -> String {
 /// and the menu behind it still preempt compilation. Boost workers
 /// park as soon as the hold is released, so this placement never
 /// competes with actual gameplay.
-fn pin_all_and_nice() -> String {
+fn pin_all_and_nice(partition: Option<(usize, usize)>) -> String {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let caps = read_cpu_caps();
@@ -1167,8 +1230,16 @@ fn pin_all_and_nice() -> String {
             "none".to_string()
         } else {
             let all: Vec<usize> = caps.iter().map(|&(c, _)| c).collect();
-            if set_affinity(&all) {
-                format!("all({all:?})")
+            let (set, label) = match partition {
+                Some((workers, idx)) => {
+                    let sub = partition_cores(&all, workers, idx);
+                    let label = if sub.len() < all.len() { "all-part" } else { "all" };
+                    (sub, label)
+                }
+                None => (all, "all"),
+            };
+            if set_affinity(&set) {
+                format!("{label}({set:?})")
             } else {
                 "pin_failed".to_string()
             }
@@ -1180,6 +1251,7 @@ fn pin_all_and_nice() -> String {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
+        let _ = partition;
         "affinity=none nice=none".to_string()
     }
 }
@@ -1196,10 +1268,19 @@ fn worker(
     gen: u64,
 ) {
     let is_boost = thread_idx >= run.base_workers;
-    let placement = if is_boost {
-        pin_all_and_nice()
+    let partition = if pin_partition_enabled() {
+        Some(if is_boost {
+            (run.boost_workers, thread_idx - run.base_workers)
+        } else {
+            (run.base_workers, thread_idx)
+        })
     } else {
-        pin_little_and_nice()
+        None
+    };
+    let placement = if is_boost {
+        pin_all_and_nice(partition)
+    } else {
+        pin_little_partition(partition)
     };
     if thread_idx == 0 {
         eprintln!(
@@ -2352,5 +2433,42 @@ mod tests {
         assert!(boost_should_park(true, false, 0, 0));
         // Base workers never park on hold release.
         assert!(!boost_should_park(false, false, 64, 64));
+    }
+
+    #[test]
+    fn pin_partition_opt_in_and_disjoint_subsets() {
+        // Default off: only an explicit =1 enables partitioning.
+        assert!(!pin_partition_enabled_from(None));
+        assert!(!pin_partition_enabled_from(Some("")));
+        assert!(!pin_partition_enabled_from(Some("0")));
+        assert!(!pin_partition_enabled_from(Some("true")));
+        assert!(pin_partition_enabled_from(Some("1")));
+        assert!(pin_partition_enabled_from(Some(" 1 ")));
+        // Helio G99 shape: 6 little cores, 2 base workers ->
+        // disjoint 3-core subsets covering the cluster exactly.
+        let little: Vec<usize> = (0..6).collect();
+        let a = partition_cores(&little, 2, 0);
+        let b = partition_cores(&little, 2, 1);
+        assert_eq!(a, vec![0, 2, 4]);
+        assert_eq!(b, vec![1, 3, 5]);
+        assert!(a.iter().all(|c| !b.contains(c)));
+        // Wait-boost shape: 8 cores, 4 boost workers -> pairs, and
+        // every worker still reaches a big core (6/7) or two littles.
+        let all: Vec<usize> = (0..8).collect();
+        let parts: Vec<Vec<usize>> = (0..4).map(|i| partition_cores(&all, 4, i)).collect();
+        assert_eq!(parts, vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]]);
+        // Fallbacks keep the exact previous shared pin: single
+        // worker, fewer cores than workers, out-of-range index.
+        assert_eq!(partition_cores(&little, 1, 0), little);
+        assert_eq!(partition_cores(&[0, 1], 4, 0), vec![0, 1]);
+        assert_eq!(partition_cores(&little, 2, 2), little);
+        assert_eq!(partition_cores(&[], 2, 0), Vec::<usize>::new());
+        // Uneven split stays disjoint and complete.
+        let five: Vec<usize> = (0..5).collect();
+        let mut union: Vec<usize> = (0..2)
+            .flat_map(|i| partition_cores(&five, 2, i))
+            .collect();
+        union.sort_unstable();
+        assert_eq!(union, five);
     }
 }
