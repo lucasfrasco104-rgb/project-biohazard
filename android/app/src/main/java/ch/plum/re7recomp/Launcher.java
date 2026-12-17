@@ -5338,11 +5338,18 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
-        /* Defensive: a result Intent without extras has been seen to
-           NPE in framework result delivery (Bundle.getString on null).
-           Normalize to an empty extras Bundle; reads below already
-           null-check data/getData. */
-        if (data != null && data.getExtras() == null) data.putExtras(new Bundle());
+        /* Defensive: a null result Intent, or one without extras, has
+           been seen to NPE in framework result delivery on this Xiaomi
+           build (ActivityThread deliverResultsIfNeeded,
+           Bundle.getString on null; still logged on 0.5.17 return to
+           the Launcher). The framework may log before this callback
+           runs, so this cannot promise to silence that line; it does
+           guarantee super and every read below see a non-null Intent
+           with a non-null extras Bundle. Cancel paths are unchanged:
+           a normalized empty Intent has getData() == null, exactly
+           like the null data it replaces. */
+        if (data == null) data = new Intent();
+        if (data.getExtras() == null) data.putExtras(new Bundle());
         super.onActivityResult(req, res, data);
         if (req == EXPORT_LOG && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();

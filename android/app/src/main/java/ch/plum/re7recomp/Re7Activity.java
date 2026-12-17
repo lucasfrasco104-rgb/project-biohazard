@@ -299,7 +299,15 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("W64_GFX_PRESET", preset);
         nativeSetenv("W64_FPS_CAP", String.valueOf(fpsCap));
         initThermal(fpsCap, thermalAdaptive);
-        nativeSetenv("DXVK_HUD", fpsHud ? "fps" : "");
+        /* One FPS counter only: PadView already draws the Android HUD
+         * from this same preference (and can toggle it live in the
+         * Quick Menu), so DXVK's own HUD stays off -- with both on,
+         * 0.5.17 showed the DXVK counter under the Android pill.
+         * HP_FPS_HUD_ANDROID only feeds the [diag] log line.
+         * debug.re7recomp.env DXVK_HUD=fps still re-enables the DXVK
+         * counter for bisect (env_from_property runs after this). */
+        nativeSetenv("DXVK_HUD", "");
+        nativeSetenv("HP_FPS_HUD_ANDROID", fpsHud ? "1" : "0");
         nativeSetenv("RE2_ADRENO_TURBO", adrenoTurbo ? "1" : "0");
         nativeSetenv("W64_PROF", perfLog ? "1" : "0");
         // 0.4.4 JIT kill-switches: compat mode restores pre-0.4.4 behavior
@@ -924,13 +932,18 @@ public class Re7Activity extends SDLActivity {
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        /* Same guard as Launcher: the document picker returns an Intent
-         * with null extras, which NPEs inside framework result delivery
-         * on this Xiaomi build (ActivityThread deliverResultsIfNeeded,
-         * Bundle.getString on null, seen in the 2026-12-16 log). The
-         * framework catches and logs it, but normalize before super so
-         * SDLActivity/our reads never see a null-extras Intent. */
-        if (data != null && data.getExtras() == null) {
+        /* Same guard as Launcher: the document picker can return a
+         * null Intent or one with null extras, which NPEs inside
+         * framework result delivery on this Xiaomi build
+         * (ActivityThread deliverResultsIfNeeded, Bundle.getString on
+         * null, seen in the 2026-12-16 logs). The framework catches
+         * and logs it and may do so before this callback, so this
+         * cannot promise to silence that line; normalize before super
+         * so SDLActivity/our reads never see null data/extras. A
+         * normalized empty Intent has getData() == null, so the
+         * cancel path below is unchanged. */
+        if (data == null) data = new Intent();
+        if (data.getExtras() == null) {
             data.putExtras(new android.os.Bundle());
         }
         super.onActivityResult(requestCode, resultCode, data);

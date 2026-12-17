@@ -461,6 +461,15 @@ static void resume_with_surface(void)
     hp_wsi_pause(0, 0);
     if (g_astream) SDL_ResumeAudioStreamDevice(g_astream);
     w64_user32_post_input(WM_ACTIVATEAPP, 1, 0);
+    /* Phase consumers learn "unpaused" only here, after a live
+     * surface is attached. DID_ENTER_FOREGROUND used to notify
+     * before attach_surface(): with the surface still null the game
+     * stayed paused (g_w64_paused=1) while dynprio/precompile had
+     * already been told paused=0, and the late-surface window-event
+     * path never notified at all (only the ~2 s periodic feed
+     * self-healed it). Same notes, correct moment, both paths. */
+    if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 0);
+    if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 0);
 }
 
 static void heap_trim(void)
@@ -491,11 +500,10 @@ static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
         heap_trim();
         w64_log("[android] paused (surface detached, heap purged)");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-        if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 0);
-        if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 0);
         /* Surface may still be null here: stay paused (g_w64_paused
-         * included) and let the WINDOW_RESTORED/SHOWN/EXPOSED handler
-         * run the same resume sequence once the surface exists. */
+         * and the dynprio/precompile phase notes included) and let
+         * the WINDOW_RESTORED/SHOWN/EXPOSED handler run the same
+         * resume sequence once the surface exists. */
         if (attach_surface()) resume_with_surface();
     }
     return true;
@@ -1302,9 +1310,21 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int is_mali_gpu = (vendor_pre && strtol(vendor_pre, NULL, 0) == 0x13B5)
         || (gpu_name && strstr(gpu_name, "Mali") != NULL);
     int mali_269_no_gpl = is_dxvk_269 && is_mali_gpu;
+    /* White/blown foliage on 0.5.17 (visual report, no texture/shader
+     * error in log): dxvk.useEarlyDiscard=True and
+     * d3d11.floatControls=False are both emitted today, neither is
+     * proven guilty, and the graphics default must not change without
+     * proof. A/B kill-switch only: HP_DXVK_USE_EARLY_DISCARD=0 emits
+     * False (Mali 2.6.9 + 1.10.3 blocks below); unset/empty/anything
+     * else keeps today's True exactly. floatControls stays False
+     * unconditionally -- it is the proven PanVK/Adreno guard in
+     * prepare.py, not an A/B candidate without new evidence. */
+    const char *ued_env = getenv("HP_DXVK_USE_EARLY_DISCARD");
+    int use_early_discard = !(ued_env && *ued_env && atoi(ued_env) == 0);
     if (mali_269_no_gpl && gpl_on) {
         gpl_on = 0;
-        w64_log("[dxvk] Mali 2.6.9: GPL off (enableGraphicsPipelineLibrary=False, gplAsyncCache=False, dxvk.useEarlyDiscard=True, enableAsync=%s)",
+        w64_log("[dxvk] Mali 2.6.9: GPL off (enableGraphicsPipelineLibrary=False, gplAsyncCache=False, dxvk.useEarlyDiscard=%s, enableAsync=%s)",
+                use_early_discard ? "True" : "False",
                 async_on ? "True" : "False");
     }
     setenv("DXVK_ASYNC", async_on ? "1" : "0", 1);
@@ -1471,13 +1491,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                         if (lod_bias > 1.0) lod_bias = 1.0;
                     }
                     fprintf(cf,
-                        "dxvk.useEarlyDiscard = True\n"
+                        "dxvk.useEarlyDiscard = %s\n"
                         "d3d11.zeroWorkgroupMemory = False\n"
                         "d3d11.forceSampleRateShading = False\n"
                         "d3d11.samplerAnisotropy = 2\n"
                         "d3d11.samplerLodBias = %.2f\n",
+                        use_early_discard ? "True" : "False",
                         lod_bias);
-                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=True zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0 samplerAnisotropy=2 samplerLodBias=%.2f", lod_bias);
+                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=%s zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0 samplerAnisotropy=2 samplerLodBias=%.2f",
+                            use_early_discard ? "True" : "False", lod_bias);
                 }
                 /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
                  * cap reported device/shared memory so texture streaming
@@ -1522,10 +1544,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * on a device already dying of low memory in Winlator is
                  * the wrong direction. */
                 fprintf(cf,
-                    "dxvk.useEarlyDiscard = True\n"
+                    "dxvk.useEarlyDiscard = %s\n"
                     "dxvk.shrinkBindingSlots = True\n"
                     "d3d11.maxQueuedFrames = 1\n"
-                    "d3d11.allowMapFlagNoWait = True\n");
+                    "d3d11.allowMapFlagNoWait = True\n",
+                    use_early_discard ? "True" : "False");
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -1590,7 +1613,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             (getenv("HP_RE2_INTERLACED") && *getenv("HP_RE2_INTERLACED")) ? (atoi(getenv("HP_RE2_INTERLACED")) ? "on" : "off") : "auto",
             (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) ? "on" : "off",
             (getenv("HP_GPU_PROF") && atoi(getenv("HP_GPU_PROF")) != 0) ? "on" : "off",
-            (getenv("DXVK_HUD") && *getenv("DXVK_HUD")) ? getenv("DXVK_HUD") : "off",
+            /* Android PadView HUD is the only FPS counter by default;
+             * DXVK_HUD is forced empty in Re7Activity and only a
+             * debug.re7recomp.env override brings it back (bisect). */
+            (getenv("DXVK_HUD") && *getenv("DXVK_HUD")) ? getenv("DXVK_HUD")
+                : (getenv("HP_FPS_HUD_ANDROID") && atoi(getenv("HP_FPS_HUD_ANDROID")) != 0)
+                    ? "android" : "off",
             (getenv("RE2_ADRENO_TURBO") && atoi(getenv("RE2_ADRENO_TURBO")) != 0) ? "on" : "off");
     w64_log("[diag] Game: %s | User: %s | Saves: %s", w64_gamedir, w64_userdir,
             getenv("W64_SAVEDIR") ? getenv("W64_SAVEDIR") : "(default)");
