@@ -1,9 +1,11 @@
 /*
  * hp_sched.h - pure policy for the scheduling/parallelism experiments
- * (2026-12-17 queue). Every experiment is OPT-IN via env (exact "1"):
- * unset/anything else reproduces the 0.5.24 behaviour byte-for-byte, so
- * the phone A/B is one variable at a time and a bad experiment is
- * removed by unsetting one env, never by a rebuild.
+ * (2026-12-17 queue). Each experiment is gated by env (exact "1"):
+ * unset/anything else reproduces the 0.5.24 behaviour. Since 6.0.0
+ * (owner order 2026-12-17 night) android_main.c defaults_on_600()
+ * sets HP_TOPO/HP_SPIN32/HP_ADPF_MULTI/HP_UCLAMP/HP_SWAPCHAIN_MAX3
+ * to "1" unless debug.re7recomp.env already set them -- NAME=0 there
+ * is the per-gate kill-switch, no rebuild needed to bisect.
  *
  * Item 1 (HP_ADPF_MULTI=1): the ADPF hint session today is keyed to the
  * single present-submit tid (native_call.c) and already reports

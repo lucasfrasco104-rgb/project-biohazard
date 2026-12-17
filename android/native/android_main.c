@@ -471,7 +471,14 @@ static void env_from_property(void)
  * arrives truncated at exactly 8 chars ("./win64_") where 0.5.13 had
  * the full "./win64_save/data00-128.bin". Only integration items with
  * a direct mechanism to corrupt guest memory/strings or feed the
- * guest wrong data/metadata before that point are OFF by default:
+ * guest wrong data/metadata before that point were OFF by default
+ * (0.5.17-0.5.25). 6.0.0 owner order 2026-12-17 night ("ativar os
+ * outros, JIT deep FORA"): NEON/IO/DIRCACHE now default ON via
+ * defaults_on_600() below -- defects found in the 0.5.24 audit were
+ * fixed there, but they have NEVER run on the phone since, the
+ * black-screen culprit was never isolated, and turning all three on
+ * in one build forfeits the one-at-a-time bisect. Kill-switch per
+ * suspect: debug.re7recomp.env NAME=0. Still OFF:
  *   - jit-deep codegen (fusion/DFE/direct-link) + cache v8, gated in
  *     the JIT itself (W64_JIT_DEEP=1 re-enables; v6/v7 never load);
  *   - HP_NEON_COPY: HLE memcpy/memset/memmove write guest buffers
@@ -489,19 +496,37 @@ static void env_from_property(void)
  * pools, compile backpressure, log early-out, MF release, profiler,
  * launcher features): audit + log timing give them no mechanism to
  * truncate a guest string or stall the guest before save-read (see
- * report, item by item). Each suspect keeps its kill-switch and can
- * be re-enabled ONE at a time for bisect via debug.re7recomp.env
- * (NAME=1), which env_from_property() applies first -- setenv(...,0)
- * below never overrides an explicit value. */
+ * report, item by item). env_from_property() applies first, so an
+ * explicit NAME=0 there always wins over the 6.0.0 defaults. */
 static void black_screen_suspects_defaults(void)
 {
-    static const char *const off_by_default[] = {
-        "HP_NEON_COPY", /* wave13 NEON memcpy/memset/memmove (guest buffers) */
-        "HP_DIRCACHE",  /* wave13 stat/list metadata cache (guest-visible) */
-        "HP_IO_CACHE",  /* .pak block LRU (fills guest buffers) */
+    /* 6.0.0: nothing forced off here anymore. JIT-deep/direct-link
+     * stay off by their own JIT-side gate (unset = off, owner order);
+     * NEON/IO/DIRCACHE defaults live in defaults_on_600(). */
+}
+
+/* 6.0.0 (owner order 2026-12-17 night: "ativar os outros, JIT deep
+ * FORA", one build): the gated experiments below now default ON.
+ * setenv(...,0) after env_from_property() means an explicit
+ * debug.re7recomp.env NAME=0 always wins -- that is the per-gate
+ * kill-switch, no rebuild needed to bisect. W64_JIT_DEEP /
+ * direct-link are deliberately NOT in this list (owner: JIT deep
+ * stays out) and cache stays v8 (no v9, v5/v8 untouched). No FPS
+ * gain is claimed for any of these; the phone test decides. */
+static void defaults_on_600(void)
+{
+    static const char *const on_by_default[] = {
+        "HP_TOPO", /* disjoint masks big 0xc0/workers 0x3c/audio-io 0x03 */
+        "HP_SPIN32", /* CS/SRW/event spin cap 32 before futex */
+        "HP_ADPF_MULTI", /* ADPF setThreads protected+workers */
+        "HP_UCLAMP", /* sched_util_min 768 workers, best-effort */
+        "HP_SWAPCHAIN_MAX3", /* swapchain cap 3, MAILBOX intacto */
+        "HP_NEON_COPY", /* suspeita tela-preta: defeitos corrigidos 0.5.24, nunca rodou no celular; kill-switch =0 */
+        "HP_IO_CACHE", /* suspeita tela-preta: pak LRU+save memcache; kill-switch =0 */
+        "HP_DIRCACHE", /* suspeita tela-preta: stat/list TTL 250ms; kill-switch =0 */
     };
-    for (size_t i = 0; i < sizeof off_by_default / sizeof *off_by_default; i++)
-        setenv(off_by_default[i], "0", 0);
+    for (size_t i = 0; i < sizeof on_by_default / sizeof *on_by_default; i++)
+        setenv(on_by_default[i], "1", 0);
 }
 
 static int g_rc = -1;
@@ -1332,6 +1357,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 {
     env_from_property();
     black_screen_suspects_defaults();
+    defaults_on_600();
     snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.re7recomp/files/game");
     snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.re7recomp/files/user");
     mkdir(w64_userdir, 0777);
@@ -1404,12 +1430,18 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * "off by default" line, so its log could not prove which suspect
      * was actually re-enabled. Values are post env_from_property() +
      * black_screen_suspects_defaults(); unset jit-deep = off. */
-    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s W64_JIT_DIRECT_LINK=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (defaults all off, cache v8; bisect re-enables ONE via debug.re7recomp.env NAME=1)",
+    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s W64_JIT_DIRECT_LINK=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (6.0.0: JIT-deep OFF por ordem do dono, NEON/IO/DIRCACHE ON por padrao, cache v8; kill-switch debug.re7recomp.env NAME=0)",
             getenv("W64_JIT_DEEP") ? getenv("W64_JIT_DEEP") : "0(unset)",
             getenv("W64_JIT_DIRECT_LINK") ? getenv("W64_JIT_DIRECT_LINK") : "0(unset,deep-gated)",
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
+    w64_log("[6.0.0] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s (ON por padrao; kill-switch debug.re7recomp.env NAME=0; JIT-deep fora)",
+            getenv("HP_TOPO") ? getenv("HP_TOPO") : "?",
+            getenv("HP_SPIN32") ? getenv("HP_SPIN32") : "?",
+            getenv("HP_ADPF_MULTI") ? getenv("HP_ADPF_MULTI") : "?",
+            getenv("HP_UCLAMP") ? getenv("HP_UCLAMP") : "?",
+            getenv("HP_SWAPCHAIN_MAX3") ? getenv("HP_SWAPCHAIN_MAX3") : "?");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
