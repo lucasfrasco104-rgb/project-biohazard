@@ -169,6 +169,34 @@ static void test_listing_cache(void)
     CHECK(snap == NULL, "oversized dir snapshot NULL (streaming fallback)");
 }
 
+/* memshed: shed drops every cached entry + listing allocation,
+ * returns real heap bytes freed, next lookups are fresh. */
+static void test_memshed_shed(void)
+{
+    char d[512], p[600];
+    snprintf(d, sizeof d, "%s/listdir", g_dir);
+    snprintf(p, sizeof p, "%s/one.pak", d);
+    struct stat st;
+    setenv("HP_DIRCACHE", "1", 1);
+    setenv("HP_DIRCACHE_TTL_MS", "2000", 1);
+    hp_w13_flags_reset();
+    int n = -1;
+    hp_w13_dirent_t *snap = hp_w13_list_snapshot(d, &n);
+    CHECK(snap && n == 5, "pre-shed listing cached (got %d)", n);
+    free(snap);
+    CHECK(hp_w13_stat(p, &st) == 0 && st.st_size == 4, "pre-shed stat cached");
+    write_file(p, "1234567");            /* external, no invalidation */
+    unsigned long freed = hp_dircache_shed();
+    CHECK(freed > 0, "shed freed listing heap bytes (got %lu)", freed);
+    CHECK(hp_w13_stat(p, &st) == 0 && st.st_size == 7,
+          "post-shed stat fresh size 7 (got %lld)", (long long)st.st_size);
+    snap = hp_w13_list_snapshot(d, &n);
+    CHECK(snap && n == 5, "post-shed listing rebuilt (got %d)", n);
+    free(snap);
+    CHECK(hp_dircache_shed() > 0, "second shed frees rebuilt listing");
+    CHECK(hp_dircache_shed() == 0, "third shed: nothing left, honest 0");
+}
+
 static void *hammer(void *arg)
 {
     char p[512];
@@ -275,6 +303,13 @@ static void test_copies(void)
     for (int i = 0; i < 1000; i++) if (dst_buf[i] != 0x77) { CHECK(0, "HP_NEON_COPY=0 memset"); break; }
     unsetenv("HP_NEON_COPY");
     hp_w13_flags_reset();
+
+    /* range-overlap wrap: pointer within n of UINTPTR_MAX counts as
+     * overlap (libc path), never a wrapped NEON range. */
+    CHECK(hp_w13_range_overlap((uintptr_t)-16, 0x1000, 64) == 1, "overlap wrap dst");
+    CHECK(hp_w13_range_overlap(0x1000, (uintptr_t)-16, 64) == 1, "overlap wrap src");
+    CHECK(hp_w13_range_overlap(0x1000, 0x2000, 64) == 0, "disjoint");
+    CHECK(hp_w13_range_overlap(0x1000, 0x1020, 64) == 1, "overlap normal");
 }
 
 int main(void)
@@ -286,6 +321,7 @@ int main(void)
 
     test_stat_cache();
     test_listing_cache();
+    test_memshed_shed();
     test_threads();
     test_copies();
 

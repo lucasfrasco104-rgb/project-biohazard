@@ -604,6 +604,33 @@ if _unwired:
 else:
     print("[dxvk-269] pipeline-cache call-site check: all vkCreate*Pipelines wired")
 
+# FP16 / RelaxedPrecision audit (Mali item, 2026-12-17): forcing
+# RelaxedPrecision on every float op needs a patch inside the DXBC->
+# SPIR-V compiler, whose source is external to this repo (fetched by
+# CI; no local copy to verify a pattern against). A blind replace()
+# here would either break the single final build or silently no-op.
+# So this step only REPORTS where the fetched source handles
+# min-precision/RelaxedPrecision, giving the next round exact
+# file:line evidence to write a verified, gated patch against.
+# It changes no source and cannot fail the build.
+try:
+    _fp16_hits = []
+    for _f in sorted((dst / "src").rglob("*")):
+        if _f.suffix not in (".cpp", ".h", ".hpp"):
+            continue
+        for _ln, _line in enumerate(_f.read_text(errors="ignore").splitlines(), 1):
+            if "RelaxedPrecision" in _line or "minPrecision" in _line or "MinPrecision" in _line:
+                _fp16_hits.append(f"{_f.relative_to(dst)}:{_ln}: {_line.strip()[:160]}")
+    if _fp16_hits:
+        print(f"[dxvk-269] FP16 audit: {len(_fp16_hits)} RelaxedPrecision/minPrecision site(s):")
+        for _h in _fp16_hits[:40]:
+            print(f"[dxvk-269] FP16 audit:   {_h}")
+    else:
+        print("[dxvk-269] FP16 audit: no RelaxedPrecision/minPrecision sites found "
+              "in fetched source (forced-FP16 patch has no anchor here)")
+except Exception as _e:  # audit must never break the build
+    print(f"[dxvk-269] FP16 audit skipped: {_e}")
+
 # Record SHA256 of prepare_269.py for incremental builds
 sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
 (dst / "PREPARE_269_SHA256").write_text(sha + "\n")

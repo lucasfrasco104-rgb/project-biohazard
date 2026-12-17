@@ -1501,3 +1501,178 @@ SurfaceView/`re7.exe` intocados; `samplerLodBias=0.00` e
 `useEarlyDiscard=False` intactos; 4 suspeitas desligadas por default
 intactas; VRAM 1800, `gplAsyncCache=False`,
 `minSwapchainLatency=False`, ADPF e `mali_crash_log.txt` intactos.
+
+## Fila faltantes 0.5.23+ (2026-12-17, build única final, sem push/bump)
+
+Commits locais separados por item (bisect/auditoria), entrega acumulada
+para UMA build final quando o Eai mandar subir. Swapchain 3
+buffers/FIFO: RECUSADO pela regra permanente (ResizeBuffers/swapchain/
+resolução nunca sem ordem explícita nomeando isso) — não implementado.
+
+### Item 1 — NPE Launcher (varredura completa, 2ª passada)
+
+A 1ª passada (38428e1) já normalizava Intent/extras em
+Launcher/Re7Activity onCreate/onNewIntent/onActivityResult e guardava
+ClipData/metaData/messagebox. Varredura nova de todas as Activities
+(Launcher, Re7Activity, SDLActivity) + receivers achou buracos reais
+restantes, corrigidos:
+
+- `HIDDeviceManager`: receivers USB/Bluetooth faziam
+  `intent.getAction()` + `action.equals(...)` sem guard — Intent/action
+  nulos = NPE. Agora guard + `CONSTANTE.equals(action)`.
+- `SDLActivity.messageboxShowMessageBox`: arrays nulos vindos do JNI
+  NPEavam em `buttonFlags.length`; a checagem de tamanho usava `&&`
+  (mismatch parcial passava). Agora null/mismatch = -1.
+- `messageboxCreateAndShow`: `colors` com 1-4 elementos = AIOOBE
+  (só null era guardado). Agora `<5` vira default.
+- `getManifestEnvironmentVariables`: `applicationInfo` nulo / chave
+  nula no metaData NPEavam. Guardados.
+- `Launcher.normalizeIntent`: extras não-desparceláveis
+  (BadParcelableException) agora são substituídos via
+  `replaceExtras(new Bundle())` (não `putExtras`, que faz putAll
+  sobre o Bundle ruim e pode re-disparar unparcel — correção do
+  revisor) com log `[npe-guard]`; a linha de evidência usa
+  `extrasState()` guardado, que reporta `extras=bad(...)` sem
+  re-lançar nem mascarar.
+- `onRestoreInstanceState` explícito null-safe em Launcher e
+  Re7Activity (+ `onSaveInstanceState` no Re7Activity); não existia
+  nenhum no app. Restore real continua no onCreate guardado.
+- Evidência p/ o próximo log: `[npe-guard] Launcher.onActivityResult
+  req=.. res=.. data=uri|empty extras=present` (idem Re7Activity).
+  Se `fail in deliverResultsIfNeeded ... Bundle.getString on null`
+  aparecer ANTES dessa linha, disparou dentro da entrega do framework
+  (HyperOS), antes do nosso callback — nenhum código do app chama
+  `Bundle.getString` (grep: só comentários). Não promete silenciar
+  essa linha; garante que nosso lado nunca é o null.
+
+Testes: parse-check JavacTask dos 4 Java tocados OK; grep
+Bundle.getString vazio; audit PASS; diff-check limpo. Sem SDK Android
+local: compilação completa é CI da build única.
+
+### Item 2 — memshed wave3 real (<12% MemAvailable, 2ª passada)
+
+A 1ª passada (9f1f64e) já liberava steam-rs/fileobj/prefetch-cut/
+io-shrink25/purge medido/rearm60s. Auditoria dos buffers próprios
+restantes: pools audio/MF/WASAPI, steam RS, io_cache e fileobj já
+eram alcançados; JIT `kept_raw` é transitório do load (dropado ao
+fim, não retido); arena JIT/DXVK/guest são ativos — intocados.
+Faltavam dois caminhos, implementados:
+
+- **Dircache shed** (`hp_dircache_shed()`, hp_wave13.h): passo 2 do
+  memshed agora também derruba stat/listings e libera o heap das
+  listings (bytes reais contados; tabela stat é BSS, não conta).
+  Dircache continua OFF por padrão (suspeita tela-preta) — shed só
+  libera se um bisect religou; nunca religa nada. Log do passo vira
+  `parts a+b+c+d+e`.
+- **Trim-trigger**: `onTrimMemory` era só telemetria. Agora
+  `nativeMemoryEvent` com trim>=15 (RUNNING_CRITICAL), >=40 ou
+  low_memory roda os mesmos 3 passos na hora (não espera o tick de
+  2 s nem o limiar de 12%), rate-limit 60 s, kill-switches
+  `HP_MEMSHED=0` / `HP_MEMSHED_TRIM=0` / `HP_MEMSHED_REAL=0`
+  (passos antigos). Linha: `[wave3] memshed trim-trigger level=..`.
+
+Recusado com evidência: `posix_fadvise(DONTNEED)`/`MADV_DONTNEED`
+sobre arquivos do prefetch/pak — page cache limpo já conta como
+reclaimable no MemAvailable, forçar drop não sobe o número e ainda
+cobra re-leitura via FUSE no caminho do pak (piora IO). Madvise só
+em páginas próprias já é o purge do allocator (passo 3 medido).
+
+Testes: test_wave13 novo `test_memshed_shed` falha-antes (link
+error) → passa (ASan/UBSan; freed>0, stat fresco pós-shed, 0 honesto
+quando vazio); test_wave3 e test_io_cache regressão OK;
+syntax-check k32_file.c OK; audit PASS. Sem promessa de FPS: no
+cenário padrão (pak/dircache off) o ganho é shed mais cedo no sinal
+do sistema + os ~5,5 MiB do steam-rs da 1ª passada.
+
+### Item 3 — 4 suspeitas tela-preta: auditoria uma por vez, defaults NÃO religados
+
+Veredito: **nenhuma religada por padrão** (sem bisect no celular,
+religar = repetir o erro 0.5.15/0.5.16). Defaults conferidos:
+`env_from_property()` → `black_screen_suspects_defaults()` no início
+do SDL_main, antes de qualquer uso (flags cacheadas leem depois);
+JIT-deep unset=off (OnceLock), direct-link exige deep E
+`W64_JIT_DIRECT_LINK!=0`. Linha `[tela-preta] suspects effective:`
+agora inclui `W64_JIT_DIRECT_LINK=`.
+
+Auditoria + defeitos corrigidos (gated continua gated):
+- **W64_JIT_DEEP/DFE**: `compute_live_flags` parava o fixpoint em
+  32 passes — subestimar liveness = flag viva tratada como morta e
+  producer gated fora (mecanismo plausível p/ corrupção guest em
+  mega-função). Agora itera até convergir (monótono) e, se não
+  convergir, tudo vivo. CALL/RET/barreiras, ADC/SBB (CF lido via
+  rflags_read, OF/AF conferidos), shift CL=0 (select preserva
+  ZF/SF/PF/CF), fusão arith+Jcc (cc 0-15 conferidos p/ logic;
+  Add/Inc/Dec só ZF/SF) — sem defeito achado nesses. ROL/ROR não
+  setam CF/OF e shift count=1 não seta OF: pré-existente (0.5.13
+  também), fora do escopo da suspeita, registrado.
+- **Direct-link/arena**: validação (resume_pc+target+gen), tag
+  has_eh no bit0 (alinhamento 16), flush icache dc cvau→dsb ish→
+  ic ivau→dsb ish+isb corretos. Defeito: `WxArena::emit()` morto
+  mas armado — flip RW na página da cauda, que pode conter código
+  publicado executando em outra thread. Agora delega p/ emit_live
+  (página nova). Callee-saved host X19-X28/D8-D15: backend
+  Cranelift AAPCS, sem asm manual além do clear_icache
+  (preserves_flags, sem clobber).
+- **HP_NEON_COPY**: blocos 64B leem tudo antes de gravar, tail
+  sobreposto, overlap próximo (<64) cai p/ libc, n<64 carrega os
+  dois 16B antes de gravar. Defeito de borda: `range_overlap` com
+  wrap perto de UINTPTR_MAX classificava errado — agora wrap =
+  overlap = libc (teste novo). Host x86 testa fallback, NÃO o
+  caminho NEON aarch64: continua gated.
+- **HP_IO_CACHE/HP_DIRCACHE**: offsets uint64/block 256KiB, hit
+  copia sob mutex, fill com gen-check (invalidação em escrita de
+  save/pak derruba e impede ressurreição), dircache TTL+gen+
+  invalidação nas mutações próprias. Defeito de borda:
+  `off+want` podia wrap com want gigante do guest — agora
+  `want > file_size-off` (overflow-safe). Save memcache do
+  io_cache continua master-off junto; steam RS é outro cache,
+  ligado e já auditado.
+- **Cache v9: NÃO.** v8 + arquivo `d1` separado p/ deep já isolam
+  registros suspeitos; v5 migra e v6/v7 nunca carregam. v9
+  apagando v5/v8 destruiria o cache quente provado sem ganho —
+  recusado, nada apagado automaticamente.
+
+Bisect (quando o Eai mandar, um por vez, nesta ordem):
+`HP_NEON_COPY=1` → `HP_IO_CACHE=1` → `HP_DIRCACHE=1` →
+`W64_JIT_DEEP=1` (direct-link junto; `W64_JIT_DIRECT_LINK=0`
+isola). Prova por sessão: imagem + RemoteStorage #13 completo +
+linha suspects effective com só aquela =1.
+
+Testes: `cargo test` jit 46/46; test_wave13 (overlap wrap novo) e
+test_io_cache OK ASan/UBSan; audit PASS.
+
+### Item 4 — GPU Mali: shadow/volumetric 0.5x + FP16 RelaxedPrecision
+
+Feito (seguro/testável):
+- **Shadow**: seed `mali_defaults` (low-RAM, não-high) agora força
+  `ShadowQuality=LOW` também no balanced (antes MIDDLE; preset low
+  do Eai já era LOW, com DynamicShadowEnable=false +
+  ShadowCacheEnable=true). É a forma segura de "shadow downscale":
+  a engine dimensiona os próprios alvos. Sem bump de assinatura —
+  config existente preservada, vale em seed novo/troca de preset.
+  Log do seed agora mostra `shadow=LOW`.
+- **FP16 auditoria no prepare_269.py**: passo final que varre a
+  fonte DXVK buscada pelo CI e imprime file:line de todo site
+  RelaxedPrecision/minPrecision (ou a ausência). Não altera fonte,
+  não quebra build. Testado localmente com árvore fake (2 hits
+  reportados) + py_compile.
+
+Recusado/gated com evidência:
+- **Downscale 0.5x de render target shadow/volumetric via
+  intercept D3D11/DXVK**: hp_d3d11.cpp é dispatch de thunks, não
+  wrapper de device; encolher textura guest por trás dessincroniza
+  GetDesc/viewport/scissor/mips e não há como identificar o passe
+  volumétrico sem heurística frágil. Mesma classe de risco de
+  mexer em resolução. Não implementado.
+- **Volumetric**: sem chave INI verificada no seed (EffectVolume
+  0.3 é o que existe; semântica não provada) — inventar chave é
+  proibido pela regra do seed. Não mexido.
+- **FP16 forçado**: sem chave dxvk.conf evidenciada neste backend
+  (busca na referência não achou `d3d11.relaxedPrecision`; casa só
+  emite chave com evidência) e a fonte DXVK é externa (third_party
+  é symlink pendurado neste clone, CI busca) — patch cego no
+  compilador DXBC→SPIR-V quebraria a build única ou viraria no-op
+  silencioso. Caminho: log do CI com os sites da auditoria →
+  patch verificado e gated numa próxima rodada.
+- `samplerLodBias=0.00` / `useEarlyDiscard=False` intactos; nenhum
+  mip-bias novo.

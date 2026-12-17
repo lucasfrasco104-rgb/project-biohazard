@@ -1370,6 +1370,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             }
 
             ApplicationInfo applicationInfo = getContext().getPackageManager().getApplicationInfo(getContext().getPackageName(), PackageManager.GET_META_DATA);
+            if (applicationInfo == null) {
+                return false;
+            }
             Bundle bundle = applicationInfo.metaData;
             if (bundle == null) {
                 return false;
@@ -1377,7 +1380,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             String prefix = "SDL_ENV.";
             final int trimLength = prefix.length();
             for (String key : bundle.keySet()) {
-                if (key.startsWith(prefix)) {
+                if (key != null && key.startsWith(prefix)) {
                     String name = key.substring(trimLength);
                     Object raw = bundle.get(key);
                     if (raw == null) continue;
@@ -1598,8 +1601,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         // sanity checks
 
-        if ((buttonFlags.length != buttonIds.length) && (buttonIds.length != buttonTexts.length)) {
-            return -1; // implementation broken
+        if (buttonFlags == null || buttonIds == null || buttonTexts == null
+                || buttonFlags.length != buttonIds.length
+                || buttonIds.length != buttonTexts.length) {
+            return -1; // implementation broken / null arrays from JNI
         }
 
         // collect arguments for Dialog
@@ -1646,6 +1651,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         // get colors
 
         int[] colors = args.getIntArray("colors");
+        if (colors != null && colors.length < 5) colors = null;
         int backgroundColor;
         int textColor;
         int buttonBorderColor;

@@ -181,6 +181,7 @@ unsigned long hp_wasapi_stage_shed(void) __attribute__((weak));
 unsigned long hp_steam_rs_shed(void) __attribute__((weak));
 unsigned long hp_fileobj_pool_shed(void) __attribute__((weak));
 unsigned long hp_io_cache_shed(unsigned pct) __attribute__((weak));
+unsigned long hp_dircache_shed(void) __attribute__((weak));
 void hp_io_cache_shed_restore(void) __attribute__((weak));
 /* bionic/Scudo does not export malloc_trim (re2_compat.c precedent):
  * weak ref is NULL there, mallopt(M_PURGE) is the Android purge. */
@@ -241,7 +242,7 @@ static long wave3_self_rss_kb(void)
 static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb,
                             int real)
 {
-    unsigned long freed = 0, a = 0, b = 0, c = 0, d = 0;
+    unsigned long freed = 0, a = 0, b = 0, c = 0, d = 0, e = 0;
     const char *what = "?";
     long rss0 = wave3_self_rss_kb();
     switch (step) {
@@ -253,13 +254,17 @@ static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb,
         freed = a + b + c;
         break;
     case 2:
-        what = real ? "mf+wasapi-stage+steam-rs+io-cache-shrink25"
+        what = real ? "mf+wasapi-stage+steam-rs+io-cache-shrink25+dircache"
                     : "mf-fbuf-pool+wasapi-stage";
         if (hp_mf_pool_shed) a = hp_mf_pool_shed();
         if (hp_wasapi_stage_shed) b = hp_wasapi_stage_shed();
         if (real && hp_steam_rs_shed) c = hp_steam_rs_shed();
         if (real && hp_io_cache_shed) d = hp_io_cache_shed(25);
-        freed = a + b + c + d;
+        /* Dircache is OFF by default (black-screen suspect); this
+         * only frees its listing heap if a bisect re-enabled it.
+         * Shedding never re-enables anything. */
+        if (real && hp_dircache_shed) e = hp_dircache_shed();
+        freed = a + b + c + d + e;
         break;
     case 3: {
         what = "heap-purge-measured";
@@ -280,8 +285,8 @@ static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb,
     }
     long rss1 = wave3_self_rss_kb();
     w64_log("[wave3] memshed step %u (%s): freed %lu bytes "
-            "(parts %lu+%lu+%lu+%lu) rss %ld->%ld kB, MemAvailable %u%% (%ld MB)",
-            step, what, freed, a, b, c, d, rss0, rss1, avail_pct, avail_mb);
+            "(parts %lu+%lu+%lu+%lu+%lu) rss %ld->%ld kB, MemAvailable %u%% (%ld MB)",
+            step, what, freed, a, b, c, d, e, rss0, rss1, avail_pct, avail_mb);
 }
 
 static void *cache_save_thread(void *arg)
@@ -974,6 +979,29 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeMemoryEvent(JNIE
     w64_log("[memory] trim_level=%d avail=%lld MiB threshold=%lld MiB low_memory=%s",
             (int)trim_level, (long long)avail_mb, (long long)threshold_mb,
             low_memory ? "yes" : "no");
+    /* Memshed on the system's own critical signal, not only on the
+     * 2 s MemAvailable tick: TRIM_MEMORY_RUNNING_CRITICAL (15) /
+     * BACKGROUND+ (>=40) / low_memory runs the same 3 own-buffer
+     * steps immediately, rate-limited to once per 60 s so a trim
+     * storm cannot stall the UI thread shedding empty pools.
+     * Kill-switches: HP_MEMSHED=0 (all) / HP_MEMSHED_TRIM=0 (this
+     * trigger only, tick path unchanged). Never guest/DXVK/JIT. */
+    if ((trim_level >= 15 || low_memory) &&
+        wave3_env_on("HP_MEMSHED") && wave3_env_on("HP_MEMSHED_TRIM")) {
+        static volatile uint64_t last_trim_shed_ms;
+        uint64_t now = wave3_now_ms();
+        uint64_t last = __atomic_load_n(&last_trim_shed_ms, __ATOMIC_RELAXED);
+        if (!last || now - last >= 60000ull) {
+            __atomic_store_n(&last_trim_shed_ms, now, __ATOMIC_RELAXED);
+            long avail_mb2 = -1;
+            unsigned pct = wave3_mem_avail_pct(&avail_mb2);
+            int real = wave3_env_on("HP_MEMSHED_REAL");
+            w64_log("[wave3] memshed trim-trigger level=%d low=%d MemAvailable %u%%: shedding own buffers now",
+                    (int)trim_level, low_memory ? 1 : 0, pct);
+            for (unsigned step = 1; step <= 3; step++)
+                wave3_shed_step(step, pct, avail_mb2, real);
+        }
+    }
 }
 
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSyncCaches(JNIEnv *env, jclass cls)
@@ -1197,6 +1225,16 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
          * the RE7 adaptation (50178d4) -- do not re-add them here.
          * AntiAliasing is deliberately untouched: Interlaced needs TAA. */
         ao = "NONE"; ssss = "OFF"; bloom = "false"; flare = "false"; dof = "false";
+        /* Shadow map cost on Mali: LOW is the game's own smallest
+         * shadow quality (the low preset already seeds it; balanced
+         * on low-RAM seeded MIDDLE). This is the safe form of
+         * "shadow downscale": the engine sizes its own shadow
+         * targets, viewport/UV stay consistent. Halving guest
+         * depth textures behind its back (DXVK/D3D11 intercept)
+         * would desync GetDesc/viewport/scissor and is refused.
+         * No signature bump: existing configs are preserved, this
+         * lands on fresh seed / preset change only. */
+        shd = "LOW";
     }
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
@@ -1243,8 +1281,8 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     fclose(f);
     mf = fopen(mp, "wb");
     if (mf) { fputs(want_sig, mf); fclose(mf); }
-    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
-            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, mali_defaults, tex, low_ram, res_idx, n_modes);
+    w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, shadow=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
+            sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, shd, mali_defaults, tex, low_ram, res_idx, n_modes);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
@@ -1366,8 +1404,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * "off by default" line, so its log could not prove which suspect
      * was actually re-enabled. Values are post env_from_property() +
      * black_screen_suspects_defaults(); unset jit-deep = off. */
-    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (defaults all off, cache v8; bisect re-enables ONE via debug.re7recomp.env NAME=1)",
+    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s W64_JIT_DIRECT_LINK=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (defaults all off, cache v8; bisect re-enables ONE via debug.re7recomp.env NAME=1)",
             getenv("W64_JIT_DEEP") ? getenv("W64_JIT_DEEP") : "0(unset)",
+            getenv("W64_JIT_DIRECT_LINK") ? getenv("W64_JIT_DIRECT_LINK") : "0(unset,deep-gated)",
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");

@@ -20,6 +20,7 @@ import android.os.StatFs;
 import android.provider.OpenableColumns;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -88,8 +89,30 @@ public class Launcher extends Activity {
      *  boundary is never the null. */
     static Intent normalizeIntent(Intent i) {
         if (i == null) return new Intent();
-        if (i.getExtras() == null) i.putExtras(new Bundle());
+        try {
+            if (i.getExtras() == null) i.putExtras(new Bundle());
+        } catch (RuntimeException e) {
+            /* Unparcelable extras (BadParcelableException from a
+             * picker/framework Intent): downstream get*Extra would
+             * throw the same way. replaceExtras (NOT putExtras,
+             * which putAll()s over the bad Bundle and can
+             * re-trigger unparcel) swaps in an empty Bundle so our
+             * boundary is safe; data/action are untouched. */
+            Log.w("RE7Recomp", "[npe-guard] normalizeIntent: extras unparcelable, replaced with empty: " + e);
+            try { i.replaceExtras(new Bundle()); } catch (RuntimeException ignored) { }
+        }
         return i;
+    }
+
+    /** Log-safe extras state: never re-throws on bad extras, and
+     *  reports them as "bad" instead of masking the error. */
+    static String extrasState(Intent i) {
+        if (i == null) return "null-intent";
+        try {
+            return i.getExtras() != null ? "present" : "null";
+        } catch (RuntimeException e) {
+            return "bad(" + e.getClass().getSimpleName() + ")";
+        }
     }
 
     private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6;
@@ -5006,6 +5029,14 @@ public class Launcher extends Activity {
         setIntent(normalized);
     }
 
+    @Override protected void onRestoreInstanceState(Bundle savedInstanceState) {
+        /* Framework contract is non-null here; guard anyway. The
+         * actual panel/tab restore happens in onCreate from the
+         * same Bundle (null-guarded there). */
+        if (savedInstanceState == null) return;
+        super.onRestoreInstanceState(savedInstanceState);
+    }
+
     @Override protected void onSaveInstanceState(Bundle outState) {
         /* The framework never passes null here; guard anyway so
          * this callback can never be an NPE source. */
@@ -5431,6 +5462,13 @@ public class Launcher extends Activity {
            like the null data it replaces. */
         data = normalizeIntent(data);
         super.onActivityResult(req, res, data);
+        /* Evidence line: if the HyperOS deliverResultsIfNeeded NPE
+         * appears in logcat BEFORE this line, it fired inside the
+         * framework's own delivery, before our callback -- not in
+         * app code (which never calls Bundle.getString). */
+        Log.i("RE7Recomp", "[npe-guard] Launcher.onActivityResult req=" + req
+                + " res=" + res + " data=" + (data.getData() != null ? "uri" : "empty")
+                + " extras=" + extrasState(data));
         if (req == EXPORT_LOG && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             new Thread(() -> {

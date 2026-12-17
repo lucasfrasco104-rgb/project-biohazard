@@ -1104,6 +1104,9 @@ public class Re7Activity extends SDLActivity {
          * cancel path below is unchanged. */
         data = Launcher.normalizeIntent(data);
         super.onActivityResult(requestCode, resultCode, data);
+        Log.i("RE7Recomp", "[npe-guard] Re7Activity.onActivityResult req=" + requestCode
+                + " res=" + resultCode + " data=" + (data.getData() != null ? "uri" : "empty")
+                + " extras=" + Launcher.extrasState(data));
         if (requestCode != EXPORT_LOG_REQ || resultCode != RESULT_OK
                 || data == null || data.getData() == null) return;
         final android.net.Uri uri = data.getData();
@@ -1127,6 +1130,16 @@ public class Re7Activity extends SDLActivity {
                 Log.w("RE7Recomp", "quick menu log export failed: " + t);
             }
         }, "quick-log-export").start();
+    }
+
+    @Override protected void onRestoreInstanceState(Bundle savedInstanceState) {
+        if (savedInstanceState == null) return;
+        super.onRestoreInstanceState(savedInstanceState);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        if (outState == null) return;
+        super.onSaveInstanceState(outState);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -1417,11 +1430,11 @@ public class Re7Activity extends SDLActivity {
         scheduleThermalTick();
     }
 
-    /* Memory-pressure telemetry only: log the trim level + system
-     * memory state to runtime.log so a future log can prove/disprove
-     * memory pressure as a stutter cause. Deliberately no action --
-     * the JIT/DXVK caches are on disk and dropping in-memory state
-     * mid-game is unproven and risky. */
+    /* Memory-pressure signal: log the trim level + system memory
+     * state to runtime.log, and nativeMemoryEvent now also runs
+     * the memshed own-buffer shed on critical levels (trim>=15 /
+     * low_memory, rate-limited 60 s, HP_MEMSHED_TRIM=0 kills that
+     * trigger). Guest/DXVK/JIT state is never dropped here. */
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         try {

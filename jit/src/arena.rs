@@ -585,47 +585,13 @@ impl WxArena {
         })
     }
 
-    /// Emit machine code bytes aligned to 16 bytes into an executable W^X page.
+    /// Emit one function. Delegates to emit_live: the historical
+    /// packed emit flipped the tail page (which can hold already
+    /// published, executing code) RW->RX, so a concurrent thread
+    /// could fetch from a non-executable page. No caller remains,
+    /// but the API must not keep that hazard armed.
     pub fn emit(&self, code: &[u8]) -> Result<*const u8, String> {
-        if code.is_empty() {
-            return Err("empty machine code".into());
-        }
-        let mut slabs = self.slabs.lock().unwrap();
-        let need = entry_need(code.len());
-        let has_room = slabs
-            .last()
-            .map(|s| aligned_offset(s.used, code.len()) + need <= s.len)
-            .unwrap_or(false);
-        if !has_room {
-            let slab = self.alloc_slab(need)?;
-            slabs.push(slab);
-        }
-        let slab = slabs.last_mut().unwrap();
-        let start_off = aligned_offset(slab.used, code.len());
-        let end_off = start_off + need;
-        let page_start = start_off & !(self.page_size - 1);
-        let page_end = (end_off + self.page_size - 1) & !(self.page_size - 1);
-        let prot_ptr = unsafe { slab.base.add(page_start) };
-        let prot_len = page_end - page_start;
-
-        // W^X transition: RX -> RW -> copy -> RX -> clear icache.
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-            return Err("mprotect RW failed".into());
-        }
-        let dst = unsafe { slab.base.add(start_off) };
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            // Pad remaining alignment bytes with safe traps/nops
-            if need > code.len() {
-                ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
-            }
-        }
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
-            return Err("mprotect RX failed".into());
-        }
-        clear_icache(dst, code.len());
-        slab.used = end_off;
-        Ok(dst)
+        self.emit_live(code)
     }
 
     /// Batch-emit many compiled functions packed back-to-back (single

@@ -70,6 +70,14 @@
  * with NULL/empty; no-op when HP_DIRCACHE=0. */
 void hp_w13_invalidate_path(const char *host_path);
 
+/* Memshed: drop every cached stat/listing entry and free the listing
+ * heap allocations. Returns real heap bytes freed (the stat table is
+ * static BSS -- clearing it frees no RSS and is not counted).
+ * Defined in the HP_W13_CACHE_IMPL TU (k32_file.c). Safe when the
+ * cache is off/empty: returns 0. Bumps the generation so an in-flight
+ * stat/listing cannot re-insert pre-shed metadata. */
+unsigned long hp_dircache_shed(void);
+
 /* Test/flag plumbing: forget cached getenv() results. */
 static inline void hp_w13_flags_reset(void);
 
@@ -152,6 +160,10 @@ static inline void hp_w13_copy_bwd(uint8_t *d, const uint8_t *s, size_t n)
 
 static inline int hp_w13_range_overlap(uintptr_t d, uintptr_t s, size_t n)
 {
+    /* Wrap (guest pointer within n of UINTPTR_MAX) counts as overlap:
+     * the caller then takes the libc path instead of a NEON copy
+     * whose range arithmetic wrapped. */
+    if (s + n < s || d + n < d) return 1;
     return d < s + n && s < d + n;
 }
 
@@ -578,5 +590,26 @@ void hp_w13_invalidate_path(const char *host_path)
         }
     }
     pthread_mutex_unlock(&hp_w13_mu);
+}
+
+unsigned long hp_dircache_shed(void)
+{
+    unsigned long freed = 0;
+    pthread_mutex_lock(&hp_w13_mu);
+    hp_w13_gen++;
+    for (int i = 0; i < HP_W13_STAT_CAP; i++)
+        hp_w13_stat_tab[i].valid = 0;
+    for (int i = 0; i < HP_W13_LIST_DIRS; i++) {
+        hp_w13_list_slot_t *s = &hp_w13_list_tab[i];
+        if (s->valid && s->ents)
+            freed += (unsigned long)(sizeof(hp_w13_dirent_t) *
+                                     (size_t)(s->count ? s->count : 1));
+        s->valid = 0;
+        free(s->ents);
+        s->ents = NULL;
+        s->count = 0;
+    }
+    pthread_mutex_unlock(&hp_w13_mu);
+    return freed;
 }
 #endif /* HP_W13_CACHE_IMPL */

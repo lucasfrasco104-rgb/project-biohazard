@@ -683,10 +683,18 @@ fn compute_live_flags(
         blks.push(BlkInfo { pcs, succ, exits_conservatively, gen, kill });
     }
 
-    // Fixpoint dataflow iteration (converges in 2-4 passes for typical functions).
+    // Fixpoint dataflow iteration. Bits only ever get set (gen/kill
+    // are fixed), so this is monotone and must run to convergence:
+    // stopping early under-approximates liveness, i.e. a flag a later
+    // block reads could be treated as dead and its producer gated
+    // away. The old fixed 32-pass cap could do exactly that on a
+    // function whose back-edge chain needs more passes (mega-
+    // functions reach 4096 insns). Cap is now far past any real
+    // convergence point, and hitting it falls back to "all live".
     let mut live_in = vec![0u32; blks.len()];
     let mut live_out = vec![0u32; blks.len()];
-    for _ in 0..32 {
+    let mut converged = false;
+    for _ in 0..(64 + blks.len() * 8) {
         let mut changed = false;
         for i in (0..blks.len()).rev() {
             let mut out = if blks[i].exits_conservatively { ALL_ARITH_FLAGS } else { 0 };
@@ -705,7 +713,15 @@ fn compute_live_flags(
             }
         }
         if !changed {
+            converged = true;
             break;
+        }
+    }
+    if !converged {
+        // Never ship an under-approximation: every flag live at every
+        // block exit (the pre-DFE behaviour) for this function.
+        for v in live_out.iter_mut() {
+            *v = ALL_ARITH_FLAGS;
         }
     }
 

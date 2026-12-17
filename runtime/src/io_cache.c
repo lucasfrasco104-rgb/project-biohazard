@@ -424,7 +424,7 @@ ssize_t hp_pakcache_read(int fd, uint64_t dev, uint64_t ino,
     /* Disabled, unknown size, or a read reaching past the size seen at
      * open (EOF probe / file grew): plain pread, exact old semantics. */
     if (!cfg->pak_enabled || !file_size || off >= file_size ||
-        off + want > file_size) {
+        (uint64_t)want > file_size - off) {
         pthread_mutex_lock(&g_pak_mu);
         g_pak_st.bypass++;
         pthread_mutex_unlock(&g_pak_mu);
