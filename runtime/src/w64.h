@@ -119,6 +119,14 @@ enum {
     W64_HLE_FAST_TLS_SET,       /* TlsSetValue */
     W64_HLE_FAST_GET_LAST_ERROR,
     W64_HLE_FAST_SET_LAST_ERROR,
+    /* HLE extra (2026-12-17 queue): semantics mirror the existing
+     * k32_sync.c HLE exactly; HP_HLE_EXTRA=0 unclassifies them. */
+    W64_HLE_FAST_GET_PID,       /* GetCurrentProcessId -> 0x100 */
+    W64_HLE_FAST_GET_PROCESS,   /* GetCurrentProcess -> -1 */
+    W64_HLE_FAST_GET_THREAD,    /* GetCurrentThread -> -2 */
+    W64_HLE_FAST_FLS_GET,       /* FlsGetValue */
+    W64_HLE_FAST_FLS_SET,       /* FlsSetValue */
+    W64_HLE_FAST_TRY_ENTER_CS,  /* TryEnterCriticalSection */
 };
 extern uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 void w64_reset_prof_slot(void);
@@ -250,6 +258,9 @@ void w64_thread_affinity_pref(int big_pref, const char *role);
  * this first: placing game-main/present must not trap the game's job
  * workers (children of those threads) on the preferred mask. */
 void w64_thread_affinity_reset(void);
+/* HP_TOPO=1 only (core.c/hp_sched.h): place a guest worker on the
+ * worker mask; no-op otherwise (workers stay unrestricted). */
+void w64_thread_affinity_topo_worker(const char *role);
 
 /* Wave2 item 6 (k32_sync.c): dynamic guest-worker priority. Demotion
  * is OFF by default (0.5.22 log: 25 workers demoted, fps 20 -> ~6-8,
@@ -261,6 +272,10 @@ void w64_thread_affinity_reset(void);
  * SetThreadPriority-only behaviour). */
 void w64_dynprio_note(unsigned long long presents, int paused);
 void w64_dynprio_protect_self(const char *role);
+/* HP_ADPF_MULTI=1 (hp_sched.h, k32_sync.c): snapshot protected
+ * (game-main/present-submit) + active guest-worker ktids for
+ * APerformanceHint_setThreads. Returns count written (<= cap). */
+int w64_adpf_tids_snapshot(int32_t *tids, int cap);
 /* Wave9 item 6 (hp_wave9.c): adaptive spacing of secondary telemetry
  * collectors under thermal pressure. android_main feeds the Android
  * thermal status; profiler/memreport read the multiplier (1 = normal,

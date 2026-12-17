@@ -1184,6 +1184,18 @@ fn pin_little_partition(partition: Option<(usize, usize)>) -> String {
             if min < max {
                 let little: Vec<usize> =
                     caps.iter().filter(|&&(_, v)| v == min).map(|&(c, _)| c).collect();
+                // HP_TOPO=1 (hp_sched.h item 2): JIT-bg base workers
+                // take the worker mask (little minus the first two
+                // audio/IO cores, {2..5} on the G99). Boost workers
+                // (pin_all_and_nice, loading wait) are unchanged.
+                let little: Vec<usize> =
+                    if std::env::var("HP_TOPO").map(|v| v.trim() == "1").unwrap_or(false)
+                        && little.len() > 2
+                    {
+                        little[2..].to_vec()
+                    } else {
+                        little
+                    };
                 let (set, label) = match partition {
                     Some((workers, idx)) => {
                         let sub = partition_cores(&little, workers, idx);

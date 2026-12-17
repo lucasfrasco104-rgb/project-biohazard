@@ -213,7 +213,8 @@ replace(
 replace(
     "src/dxvk/dxvk_presenter.cpp",
     '#include "dxvk_presenter.h"',
-    '#include "dxvk_presenter.h"\n\n'
+    '#include "dxvk_presenter.h"\n'
+    '#include <cstdlib>\n\n'
     'extern "C" uint64_t hp_wsi_surface_gen(void);',
 )
 replace(
@@ -279,7 +280,25 @@ replace(
 replace(
     "src/dxvk/dxvk_presenter.cpp",
     "    uint32_t count = options.minSwapchainLatency ? minImageCount : (minImageCount + 1);",
-    "    uint32_t count = (options.minSwapchainLatency || minImageCount >= 3u) ? minImageCount : (minImageCount + 1);",
+    "    uint32_t count = (options.minSwapchainLatency || minImageCount >= 3u) ? minImageCount : (minImageCount + 1);\n"
+    "    {\n"
+    "      // HP_SWAPCHAIN_MAX3=1 (owner-authorized 2026-12-17, this point\n"
+    "      // only): cap image count at 3, present mode (MAILBOX)\n"
+    "      // selection untouched, ResizeBuffers/resolution untouched.\n"
+    "      // Vulkan floor: count must stay >= minImageCount, so the cap\n"
+    "      // is skipped+logged when minImageCount > 3 (old log: 7/8/8).\n"
+    "      // Default off = previous count. Mirror: hp_sched.h\n"
+    "      // hp_swapchain_count(), host-tested in tools/test_sched.c.\n"
+    "      const char* hp_sc = std::getenv(\"HP_SWAPCHAIN_MAX3\");\n"
+    "      bool hp_max3 = hp_sc && hp_sc[0] == '1' && hp_sc[1] == '\\0';\n"
+    "      uint32_t hp_before = count;\n"
+    "      if (hp_max3 && count > 3u && minImageCount <= 3u)\n"
+    "        count = 3u;\n"
+    "      Logger::info(str::format(\"Presenter: swapchain image count min=\", minImageCount,\n"
+    "        \" requested=\", hp_before, \" final=\", count,\n"
+    "        \" max3=\", hp_max3 ? \"on(HP_SWAPCHAIN_MAX3=1)\" : \"off\",\n"
+    "        (hp_max3 && minImageCount > 3u) ? \" cap_skipped=minImageCount>3\" : \"\"));\n"
+    "    }",
 )
 
 # 10. Android/ARM64: portable prefetch shim, 32 MiB chunk cap, AND thread-safety lock in import*Resource()

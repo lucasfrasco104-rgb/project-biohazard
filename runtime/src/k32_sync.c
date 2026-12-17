@@ -7,6 +7,7 @@
 #include "w64.h"
 #include "hp_wave2.h"
 #include "hp_wave12.h"
+#include "hp_sched.h"
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -474,6 +475,26 @@ static inline void spin_backoff(int spin)
     int n = spin < 32 ? 1 : 4;
     while (n--) w64_cpu_relax();
 }
+/* HP_SPIN32=1 (hp_sched.h item 3): cap contended spin at 32 retries
+ * before the existing futex fallback. Parsed once; legacy limits are
+ * passed in so default behaviour is exactly the old constants. */
+static int spin_limit(int legacy)
+{
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        v = hp_sched_env_on(getenv("HP_SPIN32"));
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&on, &expected, v,
+                                                    memory_order_relaxed,
+                                                    memory_order_relaxed))
+            w64_log("[spin] cap=%s (HP_SPIN32=1 caps CS/SRW/event spin at 32 before futex; legacy CS/SRW=64 event=256/32)",
+                    v ? "32" : "legacy");
+        else
+            v = expected;
+    }
+    return v ? 32 : legacy;
+}
 /* wave12 item 4: one counter per cache line. These are incremented by
  * contended threads on different cores/clusters (CS vs SRW vs event,
  * acquire vs futex fallback); packed 8-byte neighbours false-shared
@@ -535,7 +556,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
         m->rec = 1;
         return;
     }
-    for (int spin = 0; spin < 64; spin++) {
+    for (int spin = 0, lim = spin_limit(64); spin < lim; spin++) {
         if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
             zero = 0;
             if (atomic_compare_exchange_weak_explicit(
@@ -601,6 +622,17 @@ void w64_cs_leave_fast(uint64_t cs)
     wr32(cs + 0xC, r > 0 ? r - 1 : 0);
     if (r <= 1) wr64(cs + 0x10, 0);
     cs_leave(m);
+}
+/* HLE extra fast path: mirrors TryEnterCriticalSection_ exactly
+ * (guest-visible RecursionCount/OwningThread mirrors included). */
+int w64_cs_tryenter_fast(uint64_t cs)
+{
+    uint64_t me = w64_thread_id();
+    cs_lock_t *m = cs_lock_of(cs);
+    if (!cs_tryenter(m, me)) return 0;
+    wr32(cs + 0xC, m->rec);
+    wr64(cs + 0x10, me);
+    return 1;
 }
 static void EnterCriticalSection_(CPU *c)
 {
@@ -680,7 +712,7 @@ static void srw_lock_x(srw_t *s)
             &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
         return;
     atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
-    for (int spin = 0; spin < 64; spin++) {
+    for (int spin = 0, lim = spin_limit(64); spin < lim; spin++) {
         /* Load first: CASing a held lock every retry just bounces the
          * cache line between contenders and delays the holder's release. */
         if (atomic_load_explicit(&s->state, memory_order_relaxed) == 0) {
@@ -719,7 +751,7 @@ static void srw_lock_s(srw_t *s)
                 &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
             return;
     }
-    for (int spin = 0; spin < 64; spin++) {
+    for (int spin = 0, lim = spin_limit(64); spin < lim; spin++) {
         cur = atomic_load_explicit(&s->state, memory_order_relaxed);
         if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
             if (atomic_compare_exchange_weak_explicit(
@@ -1165,7 +1197,7 @@ static inline void event_reset_fast(wobj_t *o)
 }
 static inline uint32_t event_wait_fast(wobj_t *x, uint32_t ms)
 {
-    int max_spin = (atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0) ? 256 : 32;
+    int max_spin = spin_limit((atomic_load_explicit(&x->waiters, memory_order_relaxed) == 0) ? 256 : 32);
     for (int spin = 0; ; spin++) {
         /* After the first try, load before the auto-reset CAS take so a
          * crowd of spinners polls a shared line instead of CAS-hammering it. */
@@ -1643,6 +1675,41 @@ static void dynp_register_and_apply(pid_t ktid, int base_nice)
     } else {
         setpriority(PRIO_PROCESS, (id_t)ktid, base_nice);
     }
+    /* HP_UCLAMP=1 (hp_sched.h item 3): sched_util_min on the worker,
+     * applied under g_dynp_mu with the nice apply above so it cannot
+     * race a restore. Best-effort: Android may deny uclamp to apps. */
+    {
+        static int uclamp_logged;
+        int umin = hp_sched_uclamp_min(getenv("HP_UCLAMP"),
+                                       getenv("HP_UCLAMP_MIN"));
+        if (umin >= 0) {
+            struct hp_sched_attr {
+                uint32_t size, policy;
+                uint64_t flags;
+                int32_t nice;
+                uint32_t priority;
+                uint64_t runtime, deadline, period;
+                uint32_t util_min, util_max;
+            } attr;
+            memset(&attr, 0, sizeof attr);
+            attr.size = sizeof attr;
+            attr.policy = 0; /* SCHED_OTHER */
+            attr.flags = 0x20; /* SCHED_FLAG_UTIL_CLAMP_MIN */
+            attr.nice = base_nice;
+            attr.util_min = (uint32_t)umin;
+            attr.util_max = 1024;
+#ifdef SYS_sched_setattr
+            long rc = syscall(SYS_sched_setattr, ktid, &attr, 0u);
+#else
+            long rc = -1; errno = ENOSYS;
+#endif
+            if (!uclamp_logged) {
+                uclamp_logged = 1;
+                w64_log("[uclamp] workers util_min=%d first_apply rc=%ld errno=%d (HP_UCLAMP=1; failure = unclamped, execution continues)",
+                        umin, rc, rc ? errno : 0);
+            }
+        }
+    }
     pthread_mutex_unlock(&g_dynp_mu);
     if (!slot) {
         static int warned;
@@ -1705,6 +1772,25 @@ void w64_dynprio_protect_self(const char *role)
     w64_log("[dynprio] protected role=%s ktid=%d demote=%s", role,
             (int)ktid, dynp_demote_enabled() ? "on(bisect)" : "off");
 }
+/* HP_ADPF_MULTI=1 snapshot (hp_sched.h): protected threads first
+ * (game-main/present-submit), then active guest workers, deduped and
+ * capped. Taken under g_dynp_mu; a worker may still exit before the
+ * caller hands the list to setThreads -- that call then fails, is
+ * logged, and the next 2 s refresh retries with a fresh snapshot. */
+int w64_adpf_tids_snapshot(int32_t *tids, int cap)
+{
+    int n = 0;
+    if (!tids || cap <= 0) return 0;
+    pthread_mutex_lock(&g_dynp_mu);
+    for (int i = 0; i < 8; i++)
+        n = hp_sched_tid_add(tids, n, cap, (int32_t)g_dynp_protected[i]);
+    for (int i = 0; i < DYNP_MAX && n < cap; i++)
+        if (g_dynp[i].active)
+            n = hp_sched_tid_add(tids, n, cap, (int32_t)g_dynp[i].ktid);
+    pthread_mutex_unlock(&g_dynp_mu);
+    return n;
+}
+
 /* Phase feed from cache_save_thread (~2 s) and lifecycle events.
  * Protect-only (default): no state machine, no demotion; each note
  * sweeps the registry and immediately restores any entry whose
@@ -1805,6 +1891,7 @@ void w64_dynprio_note(unsigned long long presents, int paused)
 static void *thread_main(void *arg)
 {
     w64_thread_affinity_reset();   /* do not inherit game-main/present placement */
+    w64_thread_affinity_topo_worker("guest-worker"); /* HP_TOPO=1 only */
     thr_t *t = arg;
     pid_t ktid = (pid_t)syscall(SYS_gettid);
     char tname[16];
@@ -2238,6 +2325,14 @@ static void FlsAlloc_(CPU *c)
 static void FlsFree_(CPU *c) { uint32_t i = AU(0); if (i < FLS_MAX) { g_fls_used[i] = 0; g_fls_cb[i] = 0; } RET(1); }
 static void FlsGetValue_(CPU *c) { uint32_t i = AU(0); RET(i < FLS_MAX ? t_fls[i] : 0); }
 static void FlsSetValue_(CPU *c) { uint32_t i = AU(0); if (i >= FLS_MAX) RET(0); t_fls[i] = A(1); RET(1); }
+/* HLE extra fast paths: mirror FlsGetValue_/FlsSetValue_ exactly. */
+uint64_t w64_fls_get_fast(uint32_t i) { return i < FLS_MAX ? t_fls[i] : 0; }
+int w64_fls_set_fast(uint32_t i, uint64_t v)
+{
+    if (i >= FLS_MAX) return 0;
+    t_fls[i] = v;
+    return 1;
+}
 
 /* ------------------------------------------------------------------ SList (global lock is enough) */
 static pthread_mutex_t g_sl_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2511,6 +2606,7 @@ typedef struct { uint64_t cb, ctx; int pending; pthread_mutex_t m; pthread_cond_
 static void *tp_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_thread_affinity_topo_worker("tp-worker"); /* HP_TOPO=1 only */
     tpw_t *w = arg;
     CPU *c = w64_cpu();
     w64_call(c, w->cb, 3, 0ull, w->ctx, (uint64_t)(uintptr_t)w);

@@ -1557,9 +1557,18 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 vram_manual ? vram_manual_env : "1800", tbdr_safe ? "on" : "off");
     }
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
-    int compiler_threads = system_mali ? 2 : ((sh_env && *sh_env) ? atoi(sh_env) : 2); /* Mali default: 2 compiler threads leave big cores to the game/JIT; launcher choice still wins */
+    /* Default 2 (leave big cores to game/JIT). HP_DXVK_ASYNC_THREADS=3
+     * is the gated A/B for the "3 compiler threads in loading" idea:
+     * dxvk.conf is read once at device creation, so a loading-only
+     * count cannot be switched mid-session from here, and 3 by
+     * default would also compete during gameplay pipeline compiles.
+     * The env now wins in system_mali mode too (it was silently
+     * ignored there); unset keeps the exact previous default. */
+    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 2;
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
+    w64_log("[dxvk] numCompilerThreads=%d source=%s (default 2; =3 via HP_DXVK_ASYNC_THREADS, conf is boot-time only)",
+            compiler_threads, (sh_env && *sh_env) ? "HP_DXVK_ASYNC_THREADS" : "default");
 
     if (!getenv("DXVK_CONFIG_FILE")) {
         char confp[1200];

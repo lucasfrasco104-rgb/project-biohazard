@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_wave7.h"
+#include "hp_sched.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -386,6 +387,29 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
             escape = cpu;
     }
     if (escape >= 0) CPU_SET(escape, &want);
+    /* HP_TOPO=1 (hp_sched.h item 2): disjoint masks instead of the
+     * escape-core legacy above. Class by role: big roles keep only
+     * the big cluster, audio/IO host threads take the first two
+     * little cores, everything else little (guest workers, JIT-bg
+     * host side) takes the remaining little cores. */
+    int topo = hp_sched_env_on(getenv("HP_TOPO"));
+    if (topo) {
+        uint64_t allowed_bits0 = 0;
+        for (int cpu = 0; cpu < 64; cpu++)
+            if (CPU_ISSET(cpu, &allowed)) allowed_bits0 |= 1ull << cpu;
+        int cls = big_pref ? HP_TOPO_BIG
+            : (strstr(role, "audio") || strstr(role, "xaudio") ||
+               strstr(role, "wasapi") || strstr(role, "prefetch") ||
+               strstr(role, "cache-save") || strstr(role, "memreport") ||
+               strstr(role, "profiler")) ? HP_TOPO_AUDIO_IO
+            : HP_TOPO_WORKER;
+        uint64_t tm = hp_topo_mask(cap, 64, allowed_bits0, cls);
+        if (tm) {
+            CPU_ZERO(&want);
+            for (int cpu = 0; cpu < 64; cpu++)
+                if (tm & (1ull << cpu)) CPU_SET(cpu, &want);
+        }
+    }
     uint64_t want_bits = 0, allowed_bits = 0;
     for (int cpu = 0; cpu < 64; cpu++) {
         if (CPU_ISSET(cpu, &want)) want_bits |= 1ull << cpu;
@@ -403,9 +427,19 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
                 (unsigned long long)want_bits, errno);
         return;
     }
-    w64_log("[affinity] role=%s pref=%s mask=%#llx (was %#llx) result=ok",
+    w64_log("[affinity] role=%s pref=%s mask=%#llx (was %#llx) topo=%s result=ok",
             role, big_pref ? "big" : "little",
-            (unsigned long long)want_bits, (unsigned long long)allowed_bits);
+            (unsigned long long)want_bits, (unsigned long long)allowed_bits,
+            topo ? "on(HP_TOPO=1)" : "off(legacy-escape)");
+}
+
+/* Guest workers are unrestricted by default (legacy). Only under
+ * HP_TOPO=1 do they take the worker mask {2..5} on the G99; the
+ * caller has just restored the original mask via _reset. */
+void w64_thread_affinity_topo_worker(const char *role)
+{
+    if (hp_sched_env_on(getenv("HP_TOPO")))
+        w64_thread_affinity_pref(0, role);
 }
 
 /* ------------------------------------------------------------------ registry */
@@ -471,6 +505,15 @@ uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 static uint8_t classify_hle_fast(const char *name)
 {
     if (!name) return W64_HLE_FAST_NONE;
+    /* HLE extra kinds below: kill-switch HP_HLE_EXTRA=0 restores the
+     * plain HLE dispatch for exactly those names. */
+    static int hle_extra = -1;
+    if (hle_extra < 0) {
+        const char *e = getenv("HP_HLE_EXTRA");
+        hle_extra = !(e && *e && atoi(e) == 0);
+        w64_log("[hle] extra fast-paths %s (GetCurrentProcessId/Process/Thread, FlsGet/SetValue, TryEnterCriticalSection; HP_HLE_EXTRA=0 disables)",
+                hle_extra ? "on" : "off");
+    }
     switch (name[0]) {
     case 'm':
         if (!strcmp(name, "memset"))  return W64_HLE_FAST_MEMSET;
@@ -527,6 +570,9 @@ static uint8_t classify_hle_fast(const char *name)
         break;
     case 'G':
         if (!strcmp(name, "GetCurrentThreadId")) return W64_HLE_FAST_GET_TID;
+        if (hle_extra && !strcmp(name, "GetCurrentProcessId")) return W64_HLE_FAST_GET_PID;
+        if (hle_extra && !strcmp(name, "GetCurrentProcess")) return W64_HLE_FAST_GET_PROCESS;
+        if (hle_extra && !strcmp(name, "GetCurrentThread")) return W64_HLE_FAST_GET_THREAD;
         if (!strcmp(name, "GetTickCount")) return W64_HLE_FAST_GET_TICK;
         if (!strcmp(name, "GetTickCount64")) return W64_HLE_FAST_GET_TICK64;
         if (!strcmp(name, "GetLastError")) return W64_HLE_FAST_GET_LAST_ERROR;
@@ -556,6 +602,11 @@ static uint8_t classify_hle_fast(const char *name)
     case 'T':
         if (!strcmp(name, "TlsGetValue")) return W64_HLE_FAST_TLS_GET;
         if (!strcmp(name, "TlsSetValue")) return W64_HLE_FAST_TLS_SET;
+        if (hle_extra && !strcmp(name, "TryEnterCriticalSection")) return W64_HLE_FAST_TRY_ENTER_CS;
+        break;
+    case 'F':
+        if (hle_extra && !strcmp(name, "FlsGetValue")) return W64_HLE_FAST_FLS_GET;
+        if (hle_extra && !strcmp(name, "FlsSetValue")) return W64_HLE_FAST_FLS_SET;
         break;
     case 'W':
         if (!strcmp(name, "WakeConditionVariable"))    return W64_HLE_FAST_WAKE_CV;

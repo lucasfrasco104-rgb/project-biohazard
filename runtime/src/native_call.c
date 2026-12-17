@@ -16,6 +16,7 @@
 #include "w64.h"
 #include "hp_spike_prof.h"
 #include "hp_wave10.h" /* wave10 item 6: frame-pressure signal for worker batch sizing */
+#include "hp_sched.h" /* HP_ADPF_MULTI opt-in multi-thread hint session */
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -54,12 +55,17 @@ typedef APerformanceHintManager *(*pfn_adpf_get_mgr)(void);
 typedef APerformanceHintSession *(*pfn_adpf_create)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
 typedef int (*pfn_adpf_update)(APerformanceHintSession *, int64_t);
 typedef int (*pfn_adpf_report)(APerformanceHintSession *, int64_t);
+typedef int (*pfn_adpf_set_threads)(APerformanceHintSession *, const int32_t *, size_t);
 
 static int g_adpf_init = 0;
 static APerformanceHintSession *g_adpf_sess = NULL;
 static pfn_adpf_update g_adpf_update = NULL;
 static pfn_adpf_report g_adpf_report = NULL;
 static int64_t g_adpf_target_ns = 0;
+static pfn_adpf_set_threads g_adpf_set_threads = NULL;
+static int g_adpf_multi = 0;          /* HP_ADPF_MULTI=1, parsed at init */
+static uint64_t g_adpf_multi_last_ns = 0;
+static int g_adpf_multi_logged = 0;
 
 static void host_adpf_report_frame(int64_t actual_ns, int64_t target_ns)
 {
@@ -81,13 +87,20 @@ static void host_adpf_report_frame(int64_t actual_ns, int64_t target_ns)
         pfn_adpf_create create_s = lib ? (pfn_adpf_create)dlsym(lib, "APerformanceHint_createSession") : NULL;
         g_adpf_update = lib ? (pfn_adpf_update)dlsym(lib, "APerformanceHint_updateTargetWorkDuration") : NULL;
         g_adpf_report = lib ? (pfn_adpf_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration") : NULL;
+        /* API 33+; absent on older ROMs -> multi mode logs and keeps
+         * the single-tid session exactly as before. */
+        g_adpf_set_threads = lib ? (pfn_adpf_set_threads)dlsym(lib, "APerformanceHint_setThreads") : NULL;
+        g_adpf_multi = hp_sched_env_on(getenv("HP_ADPF_MULTI"));
         APerformanceHintManager *mgr = get_mgr ? get_mgr() : NULL;
         if (mgr && create_s && g_adpf_report) {
             int32_t tid = (int32_t)syscall(SYS_gettid);
             g_adpf_sess = create_s(mgr, &tid, 1, target_ns);
             if (g_adpf_sess) {
                 g_adpf_target_ns = target_ns;
-                w64_log("[adpf] session active (tid=%d, target=%.2f ms)", tid, target_ns / 1e6);
+                w64_log("[adpf] session active (tid=%d, target=%.2f ms, multi=%s setThreads=%s)",
+                        tid, target_ns / 1e6,
+                        g_adpf_multi ? "on(HP_ADPF_MULTI=1)" : "off",
+                        g_adpf_set_threads ? "available" : "unavailable");
             } else {
                 w64_log("[adpf] createSession returned NULL (device/ROM unsupported)");
             }
@@ -99,6 +112,26 @@ static void host_adpf_report_frame(int64_t actual_ns, int64_t target_ns)
     if (__builtin_expect(target_ns != g_adpf_target_ns && g_adpf_update, 0)) {
         g_adpf_update(g_adpf_sess, target_ns);
         g_adpf_target_ns = target_ns;
+    }
+    if (g_adpf_multi && g_adpf_set_threads) {
+        uint64_t now_ns = w64_now_ns();
+        if (hp_sched_refresh_due(now_ns, g_adpf_multi_last_ns,
+                                 HP_SCHED_ADPF_REFRESH_NS)) {
+            int32_t tids[HP_SCHED_ADPF_MAX_TIDS];
+            int n = w64_adpf_tids_snapshot(tids, HP_SCHED_ADPF_MAX_TIDS);
+            g_adpf_multi_last_ns = now_ns;
+            if (n > 0) {
+                int rc = g_adpf_set_threads(g_adpf_sess, tids, (size_t)n);
+                if (!g_adpf_multi_logged || rc != 0) {
+                    g_adpf_multi_logged = 1;
+                    w64_log("[adpf] multi setThreads n=%d rc=%d (protected+workers, cap=%d, refresh=2s; DXVK compiler tids not exposed)",
+                            n, rc, HP_SCHED_ADPF_MAX_TIDS);
+                }
+            }
+        }
+    } else if (g_adpf_multi && !g_adpf_multi_logged) {
+        g_adpf_multi_logged = 1;
+        w64_log("[adpf] multi requested (HP_ADPF_MULTI=1) but APerformanceHint_setThreads unavailable; single-tid session kept");
     }
     /* Clamp extreme spikes (e.g., pause/resume) to avoid misleading scheduler boosts. */
     if (actual_ns > 150000000LL) actual_ns = 150000000LL;
