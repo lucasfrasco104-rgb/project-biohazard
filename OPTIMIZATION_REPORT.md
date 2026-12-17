@@ -184,3 +184,42 @@ jogo normal, e no log `[diag] HUD: android` +
 `useEarlyDiscard=True` (default). Se a folhagem continuar branca,
 repetir a mesma cena com `debug.re7recomp.env`
 `HP_DXVK_USE_EARLY_DISCARD=0` e comparar foto/log — esse A/B decide.
+
+## Fila 2026-12-17 (commits locais, sem push/bump; revisão depois)
+
+Base `b0cc4cb` (já com bump 0.5.18-exp/code 59 e
+`floatControls=True` no Mali, preservados). Um item por commit:
+
+1. `ef7a20e` dynprio histerese: crédito do intervalo da amostra
+   (cap 2 s) nos timers de sustain — engage <20 fps/3 s e release
+   >=23 fps/2 s sem o período de feed extra; banda 20–23 e relief
+   12 s/4 s intactos. `test_wave2` OK.
+2. `621c727` surface lost/memshed: `WINDOW_HIDDEN/MINIMIZED` após
+   o 1º present reusam a sequência única idempotente de
+   pause+detach (antes, surface morta sem background seguia alvo
+   de present); memshed reseta streak/episódio no pause e re-prova
+   pressão com amostras frescas. Cache v5 **não** apagado (é
+   fallback/migração, sem prova). `test_wave3` OK.
+3. `5b6454d` auditoria 4 suspeitas (`AUDITORIA_4_SUSPEITAS_REPORT.md`):
+   nenhuma religada — inocência só prova bisect no celular, um por
+   vez; log `[tela-preta]` agora mostra o estado efetivo de cada
+   suspeita. `test_wave13` + `test_io_cache` OK (host; NEON aarch64
+   não coberto no host).
+4. `c50e027` JIT CPU/boot seguro: precompile reseta fps/timers de
+   fase no pause e no reset do contador de presents (sem Parked
+   imediato pós-background nem amostra 0 fps fabricada).
+   `cargo test` 41 passed.
+5. `a78334c` screenshot no Quick Menu: PixelCopy só da SurfaceView
+   (overlay/HUD fora), MediaStore `Pictures/RE7Recomp`, toast
+   sucesso/falha, strings nos 5 locales (paridade 374/374).
+
+Regras mantidas: zero toque em ResizeBuffers/swapchain/resolução/
+GPL/`re7.exe`; VRAM 1800, `gplAsyncCache=False`,
+`minSwapchainLatency=False`, ADPF, MP4 e `mali_crash_log.txt`
+intactos; versão continua 0.5.18-exp/code 59 (sem bump novo).
+Sem SDK Android local: compile Java/C é CI após revisão; nenhum
+ganho de FPS prometido. Teste essencial no celular (um só, após
+CI): gameplay com imagem, abrir Quick Menu, tocar Captura de tela,
+confirmar toast + PNG em `Pictures/RE7Recomp` sem HUD/overlay; no
+log, `[tela-preta] suspects effective:` tudo 0 e
+`floatControls=True`.

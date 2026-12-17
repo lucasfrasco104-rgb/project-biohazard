@@ -61,20 +61,25 @@ static void test_engage_and_release(void)
     /* 30 fps: never engages. */
     feed(&m, &now, &presents, 30, 20, 0, &dem, &res);
     CHECK(dem == 0 && m.state == HP_DYNP_OFF);
-    /* 12 fps for 2 s: not yet sustained (needs >= 3 s). */
+    /* 12 fps for 2 s: not yet sustained (needs >= 3 s observed; the
+     * first slow sample credits its own 2 s interval, no more). */
     feed(&m, &now, &presents, 12, 2, 0, &dem, &res);
     CHECK(dem == 0);
-    /* Sustained slow: engages exactly once. */
-    feed(&m, &now, &presents, 12, 4, 0, &dem, &res);
+    /* 4 s observed slow total: engages exactly once (not after the
+     * old extra feed period, which needed 6 s observed). */
+    feed(&m, &now, &presents, 12, 2, 0, &dem, &res);
+    CHECK(dem == 1 && m.state == HP_DYNP_DEMOTED);
+    feed(&m, &now, &presents, 12, 2, 0, &dem, &res);
     CHECK(dem == 1 && m.state == HP_DYNP_DEMOTED);
     CHECK(m.fps_x10 == 120);
     /* Hysteresis band 21 fps: stays demoted, no flapping. */
     feed(&m, &now, &presents, 21, 6, 0, &dem, &res);
     CHECK(dem == 1 && res == 0 && m.state == HP_DYNP_DEMOTED);
-    /* Recovery 30 fps sustained: restores exactly once. Note the
-     * demote ceiling (12 s) may fire a relief first depending on
-     * timing; either way we must end OFF with base priorities. */
-    feed(&m, &now, &presents, 30, 10, 0, &dem, &res);
+    /* Recovery: one 2 s sample at 30 fps already proves >= 2 s fast
+     * (interval credit), so it restores without an extra feed period. */
+    feed(&m, &now, &presents, 30, 2, 0, &dem, &res);
+    CHECK(res == 1 && m.state == HP_DYNP_OFF);
+    feed(&m, &now, &presents, 30, 8, 0, &dem, &res);
     CHECK(m.state == HP_DYNP_OFF);
     CHECK(res >= 1);
     CHECK(m.demoted_total_ms > 0);

@@ -94,6 +94,15 @@ static void test_memshed(void)
     CHECK(s.episodes == 2);
     /* Unknown input never sheds and does not break state. */
     CHECK(hp_memshed_feed(&s, 24000, 101, lo, hi) == 0);
+    /* Pause reset: stale streak/episode must not shed (or block
+     * shedding) after resume; pressure re-proves from fresh samples
+     * and sheds gradually from step 1, telemetry preserved. */
+    hp_memshed_reset(&s);
+    CHECK(s.in_pressure == 0 && s.low_streak == 0 && s.steps_done == 0);
+    CHECK(s.episodes == 2 && s.steps_total > 0);
+    CHECK(hp_memshed_feed(&s, 26000, 5, lo, hi) == 0);  /* 1st fresh low */
+    CHECK(hp_memshed_feed(&s, 28000, 5, lo, hi) == 1);  /* 2nd: step 1 */
+    CHECK(s.episodes == 3);
     /* Degenerate thresholds are repaired (high = low+1). */
     hp_memshed_t s2;
     hp_memshed_init(&s2);

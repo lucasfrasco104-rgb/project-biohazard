@@ -187,16 +187,45 @@ fn phase() -> &'static PhaseState {
     })
 }
 
+/// Drop every rate/timer derived from samples: after a pause (or a
+/// present-counter reset) the pre-pause fps and high/low timers are
+/// stale evidence. Without this, a long background stay kept
+/// `high_since` from before the pause, so the first duty check after
+/// resume saw ">=25 fps for >=10 s" and parked precompilation
+/// instantly; symmetrically the frozen present counter during pause
+/// manufactured a 0 fps sample that poisoned `low_since`/backpressure
+/// on resume. `ever_parked` is session history, not a timer: kept.
+fn phase_reset_rate(ph: &PhaseState) {
+    ph.fps_x10.store(u64::MAX, Ordering::Relaxed);
+    *ph.sample.lock().unwrap() = None;
+    *ph.high_since.lock().unwrap() = None;
+    *ph.low_since.lock().unwrap() = None;
+}
+
 pub fn note(presents: u64, paused: bool) {
-    let ph = phase();
+    note_on(phase(), presents, paused, Instant::now());
+}
+
+fn note_on(ph: &PhaseState, presents: u64, paused: bool, now: Instant) {
     ph.presents.store(presents, Ordering::Relaxed);
     ph.paused.store(paused, Ordering::Relaxed);
-    let now = Instant::now();
+    if paused {
+        phase_reset_rate(ph);
+        return;
+    }
     let mut sample = ph.sample.lock().unwrap();
     if let Some((t0, p0)) = *sample {
+        if presents < p0 {
+            // Counter reset (new session/run): the interval spanning
+            // the reset proves nothing about frame rate.
+            drop(sample);
+            phase_reset_rate(ph);
+            *ph.sample.lock().unwrap() = Some((now, presents));
+            return;
+        }
         let dt = now.duration_since(t0).as_secs_f64();
         if dt >= 0.5 {
-            let fps = (presents.saturating_sub(p0) as f64) / dt;
+            let fps = ((presents - p0) as f64) / dt;
             ph.fps_x10.store((fps * 10.0) as u64, Ordering::Relaxed);
             *sample = Some((now, presents));
             let mut high = ph.high_since.lock().unwrap();
@@ -221,7 +250,7 @@ pub fn note(presents: u64, paused: bool) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Duty {
     Full,       // before first present: game is in I/O/init
     Half,       // presents crawling: loading window
@@ -231,7 +260,10 @@ enum Duty {
 }
 
 fn current_duty() -> Duty {
-    let ph = phase();
+    duty_of(phase(), Instant::now())
+}
+
+fn duty_of(ph: &PhaseState, now: Instant) -> Duty {
     if ph.paused.load(Ordering::Relaxed) {
         return Duty::Paused;
     }
@@ -245,18 +277,15 @@ fn current_duty() -> Duty {
     if fps_x10 >= 250 {
         let high = ph.high_since.lock().unwrap();
         if let Some(t) = *high {
-            if t.elapsed() >= Duration::from_secs(10) {
+            if now.duration_since(t) >= Duration::from_secs(10) {
                 ph.ever_parked.store(true, Ordering::Relaxed);
                 return Duty::Parked;
             }
         }
         return Duty::Half;
     }
-    if fps_x10 < 150 {
-        // Crawling. If we had parked and fps collapsed again, the caller
-        // restricts resumption to one thread; duty itself is Half either way.
-        return Duty::Half;
-    }
+    // Crawling or mid-band: Half either way (if we had parked and fps
+    // collapsed again, the caller restricts resumption to one thread).
     Duty::Half
 }
 
@@ -1888,6 +1917,36 @@ fn maybe_spawn_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_pause_and_counter_reset_drop_stale_rate() {
+        let ph = PhaseState {
+            presents: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            fps_x10: AtomicU64::new(u64::MAX),
+            sample: Mutex::new(None),
+            high_since: Mutex::new(None),
+            low_since: Mutex::new(None),
+            ever_parked: AtomicBool::new(false),
+        };
+        let t0 = Instant::now();
+        // Healthy 30 fps: high timer arms, duty parks after 10 s.
+        note_on(&ph, 5000, false, t0);
+        note_on(&ph, 5060, false, t0 + Duration::from_secs(2));
+        assert_eq!(duty_of(&ph, t0 + Duration::from_secs(2)), Duty::Half);
+        assert_eq!(duty_of(&ph, t0 + Duration::from_secs(12)), Duty::Parked);
+        // Long pause: stale high timer/fps must not park on resume.
+        note_on(&ph, 5060, true, t0 + Duration::from_secs(13));
+        assert_eq!(duty_of(&ph, t0 + Duration::from_secs(13)), Duty::Paused);
+        note_on(&ph, 5060, false, t0 + Duration::from_secs(600));
+        assert_eq!(duty_of(&ph, t0 + Duration::from_secs(600)), Duty::Half);
+        assert_eq!(ph.fps_x10.load(Ordering::Relaxed), u64::MAX);
+        // Counter reset: no manufactured 0 fps sample.
+        note_on(&ph, 5120, false, t0 + Duration::from_secs(602));
+        note_on(&ph, 10, false, t0 + Duration::from_secs(604));
+        assert_eq!(ph.fps_x10.load(Ordering::Relaxed), u64::MAX);
+        assert!(ph.low_since.lock().unwrap().is_none());
+    }
 
     #[test]
     fn pdata_vas_dedupes_and_filters_code_range() {

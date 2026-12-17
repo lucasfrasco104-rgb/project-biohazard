@@ -295,6 +295,9 @@
     <string name="quick_save_cache">JIT-Cache jetzt speichern</string>
     <string name="quick_cache_saved">Gespeichert!</string>
     <string name="quick_export_log">Log exportieren</string>
+    <string name="quick_screenshot">Screenshot</string>
+    <string name="quick_screenshot_saved">Screenshot gespeichert: %1$s</string>
+    <string name="quick_screenshot_failed">Screenshot fehlgeschlagen: %1$s</string>
     <string name="quick_resume">▶  WEITERSPIELEN</string>
     <string name="quick_on">AN</string>
     <string name="quick_off">AUS</string>

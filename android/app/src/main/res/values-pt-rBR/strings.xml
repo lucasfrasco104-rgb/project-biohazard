@@ -295,6 +295,9 @@
     <string name="quick_save_cache">Salvar cache JIT agora</string>
     <string name="quick_cache_saved">Salvo!</string>
     <string name="quick_export_log">Exportar log</string>
+    <string name="quick_screenshot">Captura de tela</string>
+    <string name="quick_screenshot_saved">Captura salva: %1$s</string>
+    <string name="quick_screenshot_failed">Falha na captura: %1$s</string>
     <string name="quick_resume">▶  VOLTAR AO JOGO</string>
     <string name="quick_on">LIGADO</string>
     <string name="quick_off">DESLIGADO</string>

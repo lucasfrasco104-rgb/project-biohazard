@@ -193,6 +193,22 @@ static inline void hp_memshed_init(hp_memshed_t *s)
     s->steps_total = 0;
 }
 
+/* Pause/background reset: samples stop while paused, so a low streak
+ * or an exhausted episode from before the pause is stale evidence on
+ * resume -- it could shed on the first post-resume sample without the
+ * two fresh low samples, or never shed again because steps_done was
+ * already maxed in a previous pressure episode. Telemetry survives;
+ * the next episode must re-prove pressure from fresh samples and then
+ * sheds gradually from step 1 again (re-shedding an already-empty
+ * pool frees 0 and is harmless). */
+static inline void hp_memshed_reset(hp_memshed_t *s)
+{
+    s->in_pressure = 0;
+    s->low_streak = 0;
+    s->steps_done = 0;
+    s->last_step_ms = 0;
+}
+
 /* Feed one sample (avail_pct = MemAvailable*100/MemTotal, 0..100).
  * Returns the step to shed now (1..HP_MEMSHED_STEPS) or 0 for none.
  * Gradual by construction: at most one step per HP_MEMSHED_STEP_MIN_MS

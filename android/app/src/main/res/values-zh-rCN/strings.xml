@@ -295,6 +295,9 @@
     <string name="quick_save_cache">立即保存 JIT 缓存</string>
     <string name="quick_cache_saved">已保存!</string>
     <string name="quick_export_log">导出日志</string>
+    <string name="quick_screenshot">截图</string>
+    <string name="quick_screenshot_saved">截图已保存: %1$s</string>
+    <string name="quick_screenshot_failed">截图失败: %1$s</string>
     <string name="quick_resume">▶  返回游戏</string>
     <string name="quick_on">开</string>
     <string name="quick_off">关</string>

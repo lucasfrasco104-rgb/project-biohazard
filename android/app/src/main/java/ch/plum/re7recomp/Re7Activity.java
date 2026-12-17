@@ -931,6 +931,96 @@ public class Re7Activity extends SDLActivity {
         }
     }
 
+    private boolean screenshotInFlight;
+
+    /* Quick Menu screenshot: PixelCopy of the SDL SurfaceView only --
+     * the PadView overlay/HUD are separate Views and never enter the
+     * bitmap, and the surface/swapchain are not resized or touched.
+     * Saved via MediaStore to Pictures/RE7Recomp (minSdk 29, so
+     * RELATIVE_PATH/IS_PENDING need no storage permission). PNG
+     * encode + insert run off the UI thread; toast reports the
+     * result either way. One capture at a time (double-tap guard). */
+    void captureScreenshot() {
+        if (screenshotInFlight) return;
+        if (mSurface == null || mSurface.getWidth() <= 0 || mSurface.getHeight() <= 0) {
+            Toast.makeText(this, getString(R.string.quick_screenshot_failed,
+                    "surface"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        screenshotInFlight = true;
+        final android.graphics.Bitmap bmp;
+        try {
+            bmp = android.graphics.Bitmap.createBitmap(
+                    mSurface.getWidth(), mSurface.getHeight(),
+                    android.graphics.Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            screenshotInFlight = false;
+            Toast.makeText(this, getString(R.string.quick_screenshot_failed,
+                    String.valueOf(t.getMessage())), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            android.view.PixelCopy.request(mSurface, bmp, result -> {
+                if (result != android.view.PixelCopy.SUCCESS) {
+                    screenshotInFlight = false;
+                    bmp.recycle();
+                    Toast.makeText(this, getString(
+                            R.string.quick_screenshot_failed,
+                            "PixelCopy " + result), Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                new Thread(() -> saveScreenshot(bmp), "quick-screenshot").start();
+            }, new android.os.Handler(android.os.Looper.getMainLooper()));
+        } catch (Throwable t) {
+            screenshotInFlight = false;
+            bmp.recycle();
+            Toast.makeText(this, getString(R.string.quick_screenshot_failed,
+                    String.valueOf(t.getMessage())), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveScreenshot(android.graphics.Bitmap bmp) {
+        String name = "re7-" + new java.text.SimpleDateFormat(
+                "yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date())
+                + ".png";
+        android.net.Uri uri = null;
+        try {
+            android.content.ContentValues cv = new android.content.ContentValues();
+            cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name);
+            cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
+            cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                    "Pictures/RE7Recomp");
+            cv.put(android.provider.MediaStore.Images.Media.IS_PENDING, 1);
+            uri = getContentResolver().insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new java.io.IOException("MediaStore insert null");
+            try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null || !bmp.compress(
+                        android.graphics.Bitmap.CompressFormat.PNG, 100, os)) {
+                    throw new java.io.IOException("PNG encode failed");
+                }
+            }
+            cv.clear();
+            cv.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0);
+            getContentResolver().update(uri, cv, null, null);
+            runOnUiThread(() -> Toast.makeText(this, getString(
+                    R.string.quick_screenshot_saved,
+                    "Pictures/RE7Recomp/" + name), Toast.LENGTH_LONG).show());
+        } catch (Throwable t) {
+            if (uri != null) {
+                try { getContentResolver().delete(uri, null, null); }
+                catch (Throwable ignored) { }
+            }
+            Log.w("RE7Recomp", "screenshot save failed: " + t);
+            runOnUiThread(() -> Toast.makeText(this, getString(
+                    R.string.quick_screenshot_failed,
+                    String.valueOf(t.getMessage())), Toast.LENGTH_SHORT).show());
+        } finally {
+            bmp.recycle();
+            runOnUiThread(() -> screenshotInFlight = false);
+        }
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         /* Same guard as Launcher: the document picker can return a
          * null Intent or one with null extras, which NPEs inside

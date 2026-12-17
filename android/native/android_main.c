@@ -308,6 +308,12 @@ static void *cache_save_thread(void *arg)
             unsigned pct = wave3_mem_avail_pct(&avail_mb);
             unsigned step = hp_memshed_feed(&memshed, now_ms, pct, low_pct, high_pct);
             if (step) wave3_shed_step(step, pct, avail_mb);
+        } else if (memshed_on) {
+            /* No samples while paused: drop the pre-pause streak/
+             * episode so resume re-proves pressure from fresh samples
+             * instead of shedding (or never shedding) on stale state.
+             * The background path already purged the heap. */
+            hp_memshed_reset(&memshed);
         }
         sleep(2);
         int t = elapsed + 2;
@@ -479,26 +485,53 @@ static void heap_trim(void)
 #endif
 }
 
+/* Single pause sequence for "the surface is going away": phase notes,
+ * audio pause, guest deactivation, WSI pause+detach (present gate
+ * waits instead of presenting into a dead surface -- the
+ * VK_ERROR_SURFACE_LOST_KHR path), cache sync, heap purge. Idempotent:
+ * HIDDEN/MINIMIZED and WILL_ENTER_BACKGROUND can both fire for one
+ * backgrounding, and the second must not re-sync/re-purge. Resume is
+ * the existing attach_surface()+resume_with_surface() pair. Nothing
+ * here touches swapchain/resolution/buffer count: detach only drops
+ * our ANativeWindow reference, DXVK recreates its surface on the next
+ * attach exactly as it already did after backgrounding. */
+static void pause_for_surface_loss(const char *reason)
+{
+    if (g_w64_paused) return;
+    g_w64_paused = 1;
+    if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 1);
+    if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 1);   /* restore workers at once */
+    if (g_astream) {
+        SDL_PauseAudioStreamDevice(g_astream);
+        SDL_ClearAudioStream(g_astream);
+    }
+    w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
+    hp_wsi_pause(1, 2000);
+    hp_wsi_set_window(NULL);
+    if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
+    if (w64_jit_cache_sync) w64_jit_cache_sync();
+    void w64_rumble_set(uint16_t left, uint16_t right);
+    w64_rumble_set(0, 0);
+    heap_trim();
+    w64_log("[android] paused (%s, surface detached, heap purged)", reason);
+}
+
 static bool SDLCALL app_lifecycle_watch(void *userdata, SDL_Event *e)
 {
     (void)userdata;
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
-        g_w64_paused = 1;
-        if (w64_jit_precompile_note) w64_jit_precompile_note((unsigned long long)hp_present_count(), 1);
-        if (w64_dynprio_note) w64_dynprio_note((unsigned long long)hp_present_count(), 1);   /* restore workers at once */
-        if (g_astream) {
-            SDL_PauseAudioStreamDevice(g_astream);
-            SDL_ClearAudioStream(g_astream);
-        }
-        w64_user32_post_input(WM_ACTIVATEAPP, 0, 0);
-        hp_wsi_pause(1, 2000);
-        hp_wsi_set_window(NULL);
-        if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
-        if (w64_jit_cache_sync) w64_jit_cache_sync();
-        void w64_rumble_set(uint16_t left, uint16_t right);
-        w64_rumble_set(0, 0);
-        heap_trim();
-        w64_log("[android] paused (surface detached, heap purged)");
+        pause_for_surface_loss("background");
+    } else if (e->type == SDL_EVENT_WINDOW_HIDDEN ||
+               e->type == SDL_EVENT_WINDOW_MINIMIZED) {
+        /* Surface lost without a background transition (split-screen,
+         * surface teardown): previously nothing detached/paused, so
+         * presents kept targeting the dead surface. Only after the
+         * first present -- before that, boot still needs the surface
+         * for Vulkan device creation and a stray HIDDEN must not
+         * detach it. SHOWN/RESTORED/EXPOSED reattaches + resumes. */
+        if (hp_present_count() > 0)
+            pause_for_surface_loss(e->type == SDL_EVENT_WINDOW_HIDDEN
+                                       ? "window-hidden" : "window-minimized");
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         /* Surface may still be null here: stay paused (g_w64_paused
          * and the dynprio/precompile phase notes included) and let
@@ -1239,7 +1272,16 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     archive_prev_log(w64_userdir, logp);
     unlink(logp);
     setenv("W64_LOGFILE", logp, 0);
-    w64_log("[tela-preta] only black-screen suspects off by default (jit-deep+cache-v8, neon-copy, dircache, io-cache; all other integration optimizations ON; re-enable one suspect via debug.re7recomp.env NAME=1, jit-deep via W64_JIT_DEEP=1)");
+    /* Log the EFFECTIVE suspect state, not just the default: a bisect
+     * session (debug.re7recomp.env NAME=1) used to print the same
+     * "off by default" line, so its log could not prove which suspect
+     * was actually re-enabled. Values are post env_from_property() +
+     * black_screen_suspects_defaults(); unset jit-deep = off. */
+    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (defaults all off, cache v8; bisect re-enables ONE via debug.re7recomp.env NAME=1)",
+            getenv("W64_JIT_DEEP") ? getenv("W64_JIT_DEEP") : "0(unset)",
+            getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
+            getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
+            getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}
@@ -1312,15 +1354,36 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int mali_269_no_gpl = is_dxvk_269 && is_mali_gpu;
     /* White/blown foliage on 0.5.17 (visual report, no texture/shader
      * error in log): dxvk.useEarlyDiscard=True and
-     * d3d11.floatControls=False are both emitted today, neither is
-     * proven guilty, and the graphics default must not change without
-     * proof. A/B kill-switch only: HP_DXVK_USE_EARLY_DISCARD=0 emits
-     * False (Mali 2.6.9 + 1.10.3 blocks below); unset/empty/anything
-     * else keeps today's True exactly. floatControls stays False
-     * unconditionally -- it is the proven PanVK/Adreno guard in
-     * prepare.py, not an A/B candidate without new evidence. */
+     * d3d11.floatControls=False were both emitted, neither proven
+     * guilty. One default at a time (owner request 2026-12-17):
+     * floatControls flips first, useEarlyDiscard stays A/B only
+     * (HP_DXVK_USE_EARLY_DISCARD=0 emits False in the Mali 2.6.9 +
+     * 1.10.3 blocks below; unset/empty/anything else keeps True).
+     *
+     * floatControls evidence: the proven guard is Qualcomm-proprietary
+     * only -- prepare.py/prepare_1103.py patch DXVK so floatControls
+     * defaults off solely when driverID == VK_DRIVER_ID_QUALCOMM_
+     * PROPRIETARY_KHR (Adreno 830: SignedZeroInfNanPreserve makes
+     * gl_FragCoord read (0,0), collapsing the post chain to one
+     * texel); on every other driver DXVK's own default is True.
+     * PanVK is Mesa, not Qualcomm proprietary, so that bug class does
+     * not apply here; the unconditional False in the common conf
+     * block came from the Adreno-oriented base fork and was never
+     * validated as needed on Mali -- it only overrode DXVK's True
+     * default. Without float controls the driver is free to flush /
+     * fast-math NaN/Inf in lighting/bloom, a plausible (unproven)
+     * mechanism for blown-white foliage. So: Mali defaults to True
+     * (DXVK's intended default), non-Mali keeps False exactly (the
+     * proven Adreno guard cannot be overridden by env), and
+     * HP_DXVK_FLOAT_CONTROLS=0 is the kill-switch back to False on
+     * Mali if the post chain breaks. prepare_269.py has no
+     * floatControls patch at all, so on the 2.6.9 play backend the
+     * conf value below is the only control. */
     const char *ued_env = getenv("HP_DXVK_USE_EARLY_DISCARD");
     int use_early_discard = !(ued_env && *ued_env && atoi(ued_env) == 0);
+    const char *fc_env = getenv("HP_DXVK_FLOAT_CONTROLS");
+    int float_controls = is_mali_gpu
+        && !(fc_env && *fc_env && atoi(fc_env) == 0);
     if (mali_269_no_gpl && gpl_on) {
         gpl_on = 0;
         w64_log("[dxvk] Mali 2.6.9: GPL off (enableGraphicsPipelineLibrary=False, gplAsyncCache=False, dxvk.useEarlyDiscard=%s, enableAsync=%s)",
@@ -1385,9 +1448,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.maxFeatureLevel = 11_0\n"
                 "d3d11.maxTessFactor = 8\n"
                 "d3d11.relaxedBarriers = %s\n"
-                "d3d11.floatControls = False\n"
+                "d3d11.floatControls = %s\n"
                 "dxgi.maxFrameLatency = %d\n",
                 relaxed_barriers ? "True" : "False",
+                float_controls ? "True" : "False",
                 frame_q);
             /* System (stock) driver mode, marked by vk_driver.cpp preflight
              * (RE2_VK_SYSTEM=1): hideNvidiaGpu is a real dxvk.conf key
@@ -1552,10 +1616,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
-            w64_log("[dxvk] conf: backend=%s frameQ=%d framePace=%s minSwapchainLatency=%s",
+            w64_log("[dxvk] conf: backend=%s frameQ=%d framePace=%s minSwapchainLatency=%s floatControls=%s useEarlyDiscard=%s",
                     hp_dxvk_backend_name(), frame_q,
                     is_dxvk_269 ? (is_mali_gpu ? "low-latency" : "max-frame-latency") : "(not emitted)",
-                    is_dxvk_269 ? ((!is_mali_gpu && frame_q == 1) ? "True" : "False") : "(not emitted)");
+                    is_dxvk_269 ? ((!is_mali_gpu && frame_q == 1) ? "True" : "False") : "(not emitted)",
+                    float_controls ? "True" : "False",
+                    use_early_discard ? "True" : "False");
         }
     }
 

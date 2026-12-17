@@ -31,6 +31,14 @@
 #define HP_DYNP_FAST_FPS_X10   230   /* >= 23.0 fps: recovered (hyst.)  */
 #define HP_DYNP_SLOW_MS        3000  /* slow must sustain this long     */
 #define HP_DYNP_FAST_MS        2000  /* recovery must sustain this long */
+/* fps is measured over the interval ENDING at a sample, so the first
+ * slow/fast sample already proves that interval was slow/fast: credit
+ * it to the sustain timer instead of starting the timer at the sample
+ * (which silently added one whole feed period, ~2 s, to both the
+ * engage and the release delay). Credit is capped at the nominal feed
+ * period so a stalled feed cannot manufacture a long sustain out of
+ * one averaged sample. */
+#define HP_DYNP_SAMPLE_CREDIT_MS 2000
 #define HP_DYNP_MAX_DEMOTE_MS  12000 /* anti-starvation: relief after   */
 #define HP_DYNP_RELIEF_MS      4000  /* relief window at base priority  */
 #define HP_DYNP_NICE_CAP       12    /* never demote past this nice     */
@@ -161,9 +169,12 @@ static inline int hp_dynp_note(hp_dynp_t *m, uint64_t now_ms,
 
     int slow = m->fps_x10 < HP_DYNP_SLOW_FPS_X10;
     int fast = m->fps_x10 >= HP_DYNP_FAST_FPS_X10;
-    if (slow) { if (!m->slow_since_ms) m->slow_since_ms = now_ms; }
+    uint64_t credit = dt < HP_DYNP_SAMPLE_CREDIT_MS
+                          ? dt : HP_DYNP_SAMPLE_CREDIT_MS;
+    uint64_t since = now_ms > credit ? now_ms - credit : 1;
+    if (slow) { if (!m->slow_since_ms) m->slow_since_ms = since; }
     else m->slow_since_ms = 0;
-    if (fast) { if (!m->fast_since_ms) m->fast_since_ms = now_ms; }
+    if (fast) { if (!m->fast_since_ms) m->fast_since_ms = since; }
     else m->fast_since_ms = 0;
 
     switch (m->state) {

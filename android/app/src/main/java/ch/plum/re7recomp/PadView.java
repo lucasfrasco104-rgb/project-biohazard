@@ -69,7 +69,7 @@ public class PadView extends View {
     private final RectF editDoneBtn = new RectF();
     private final RectF drawerRect = new RectF();
     private final RectF drawerClose = new RectF();
-    private final RectF[] drawerRows = new RectF[14];
+    private final RectF[] drawerRows = new RectF[15];
     private int fpsCap = 30;
     private boolean precompileAll;
     private long cacheSavedMs = 0;
@@ -496,6 +496,7 @@ public class PadView extends View {
             getContext().getString(R.string.quick_sens,
                     String.format(Locale.US, "%.2f", mouseSens)),
             getContext().getString(R.string.quick_rumble, rumbleLabel()),
+            getContext().getString(R.string.quick_screenshot),
             getContext().getString(exitConfirmArmed()
                     ? R.string.quick_exit_confirm : R.string.quick_exit_to_launcher),
             getContext().getString(R.string.quick_resume),
@@ -504,15 +505,15 @@ public class PadView extends View {
             RectF rr = drawerRows[i];
             boolean toggleOn = (i == 0 && shown) || (i == 1 && showFpsOverlay)
                     || (i == 2 && precompileAll);
-            fill.setColor(i == 12 ? Color.argb(225, 150, 32, 22)
-                    : i == 13 ? Color.argb(220, 52, 48, 54)
+            fill.setColor(i == 13 ? Color.argb(225, 150, 32, 22)
+                    : i == 14 ? Color.argb(220, 52, 48, 54)
                     : toggleOn ? Color.argb(190, 96, 36, 28)
                     : Color.argb(165, 42, 38, 44));
-            stroke.setColor(i == 13 ? Color.argb(220, 255, 177, 153)
+            stroke.setColor(i == 14 ? Color.argb(220, 255, 177, 153)
                     : Color.argb(110, 255, 255, 255));
             cv.drawRoundRect(rr, 12, 12, fill);
             cv.drawRoundRect(rr, 12, 12, stroke);
-            if (i >= 12) {
+            if (i >= 13) {
                 smallText.setColor(Color.WHITE);
                 cv.drawText(labels[i], rr.centerX(),
                         rr.centerY() + smallText.getTextSize() / 3f, smallText);
@@ -627,7 +628,16 @@ public class PadView extends View {
                 prefs.edit().putInt(Launcher.PREF_RUMBLE, rumbleMode).apply();
                 try { Re7Activity.nativeSetRumbleMode(rumbleMode); } catch (Throwable ignored) { }
                 break;
-            case 12: /* Exit to Launcher: first tap arms, second within 3 s
+            case 12: /* Screenshot: PixelCopy of the game surface only
+                      * (this overlay is not in it); close first so the
+                      * toast/scene are visible. Saves to
+                      * Pictures/RE7Recomp via MediaStore. */
+                closeDrawer();
+                if (getContext() instanceof Re7Activity) {
+                    ((Re7Activity) getContext()).captureScreenshot();
+                }
+                return;
+            case 13: /* Exit to Launcher: first tap arms, second within 3 s
                       * exits; onDestroy syncs caches before the kill. */
                 if (exitConfirmArmed()) {
                     exitConfirmArmedMs = 0;
@@ -640,7 +650,7 @@ public class PadView extends View {
                     exitConfirmArmedMs = android.os.SystemClock.uptimeMillis();
                 }
                 break;
-            case 13: /* Resume game */
+            case 14: /* Resume game */
                 closeDrawer();
                 return;
             }
