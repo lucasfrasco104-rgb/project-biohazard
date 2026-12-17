@@ -29,6 +29,7 @@
     <string name="res_native">Nativa (tela cheia)</string>
     <string name="setting_fps">Taxa de quadros: %1$s</string>
     <string name="fps_30">30 FPS (mais frio / bateria)</string>
+    <string name="fps_40">40 FPS (equilibrado)</string>
     <string name="fps_48">48 FPS (fluidez equilibrada)</string>
     <string name="fps_60">60 FPS (fluido)</string>
     <string name="setting_driver">Driver Vulkan: %1$s</string>

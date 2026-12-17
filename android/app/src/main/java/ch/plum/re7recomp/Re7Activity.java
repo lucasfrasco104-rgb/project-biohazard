@@ -261,7 +261,8 @@ public class Re7Activity extends SDLActivity {
 
         /* Graphics preset, FPS cap, and performance tuning switches */
         String preset = (in != null && in.hasExtra("gfx_preset")) ? in.getStringExtra("gfx_preset") : prefs.getString(Launcher.PREF_PRESET, "balanced");
-        int fpsCap = (in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60);
+        int fpsCap = FpsCap.normalize((in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60));
+        if (padView != null) padView.setFpsCap(fpsCap);
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);

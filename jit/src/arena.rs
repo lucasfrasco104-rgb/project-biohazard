@@ -535,6 +535,20 @@ impl WxArena {
         self.page_size
     }
 
+    /// Read-only size telemetry (slab count, total mmap'd bytes, bytes
+    /// consumed incl. alignment padding and sealed tail pages). The
+    /// arena is append-only and never frees slabs, so mapped-used is
+    /// the only reclaimable-in-theory figure -- and even that is the
+    /// live slab's tail, not purgeable under memory pressure. Exists
+    /// so boot logs can state the JIT's real RAM footprint next to the
+    /// disk-cache size instead of guessing it during memshed episodes.
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let slabs = self.slabs.lock().unwrap();
+        let mapped: usize = slabs.iter().map(|s| s.len).sum();
+        let used: usize = slabs.iter().map(|s| s.used).sum();
+        (slabs.len(), mapped, used)
+    }
+
     fn alloc_slab(&self, min_size: usize) -> Result<Slab, String> {
         let size = (min_size.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
         let p = unsafe {
@@ -809,6 +823,22 @@ mod tests {
         assert_eq!(ptrs[1] as usize % 64, 0, "large entry at {:p}", ptrs[1]);
         let live = arena.emit_live(&large).unwrap();
         assert_eq!(live as usize % 64, 0);
+    }
+
+    #[test]
+    fn arena_stats_report_mapped_and_used() {
+        let arena = WxArena::new();
+        assert_eq!(arena.stats(), (0, 0, 0));
+        let code = vec![0xC3u8; 2048];
+        arena.emit_batch(&[&code, &code]).unwrap();
+        let (slabs, mapped, used) = arena.stats();
+        assert_eq!(slabs, 1);
+        assert!(mapped >= CHUNK_SIZE, "mapped={mapped}");
+        // Two 2048-byte entries plus sealed tail page, never past mapped.
+        assert!(used >= 4096 && used <= mapped, "used={used} mapped={mapped}");
+        arena.emit_live(&code).unwrap();
+        let (slabs2, mapped2, used2) = arena.stats();
+        assert!(slabs2 >= slabs && mapped2 >= mapped && used2 > used);
     }
 
     #[test]

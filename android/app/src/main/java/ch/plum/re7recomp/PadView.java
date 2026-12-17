@@ -112,6 +112,12 @@ public class PadView extends View {
     };
 
     void setGameSurface(View v) { this.gameSurface = v; }
+
+    /* Sync the Quick Menu row with the cap Re7Activity actually
+     * launched with (intent extra / launcher default), which can
+     * differ from the stored pref on a fresh install. Display
+     * only; the pref is written when the user taps the row. */
+    void setFpsCap(int cap) { fpsCap = FpsCap.normalize(cap); }
     static final float LOOK_GAIN = 1.0f;
 
     private static boolean hasHardwareGamepad() {
@@ -175,8 +181,7 @@ public class PadView extends View {
         mouseSens = prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
         rumbleMode = prefs.getInt(Launcher.PREF_RUMBLE, 3);
         showFpsOverlay = prefs.getBoolean(PREF_FPS_OVERLAY, prefs.getBoolean(Launcher.PREF_FPS_HUD, false));
-        fpsCap = prefs.getInt(Launcher.PREF_FPS, 30);
-        if (fpsCap != 30 && fpsCap != 40 && fpsCap != 60) fpsCap = (fpsCap <= 30) ? 30 : 60;
+        fpsCap = FpsCap.normalize(prefs.getInt(Launcher.PREF_FPS, 30));
         precompileAll = prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, false);
         loadLayout();
 
@@ -485,6 +490,7 @@ public class PadView extends View {
             getContext().getString(R.string.quick_fps_cap) + "        "
                     + (fpsCap == 30 ? "[ 30 ]" : "30") + "  |  "
                     + (fpsCap == 40 ? "[ 40 ]" : "40") + "  |  "
+                    + (fpsCap == 48 ? "[ 48 ]" : "48") + "  |  "
                     + (fpsCap == 60 ? "[ 60 ]" : "60"),
             getContext().getString(saved ? R.string.quick_cache_saved : R.string.quick_save_cache),
             getContext().getString(R.string.quick_export_log),
@@ -583,8 +589,8 @@ public class PadView extends View {
                     }
                 } catch (Throwable ignored) { }
                 break;
-            case 3: /* FPS cap 30 -> 40 -> 60, applied live to the pacer */
-                fpsCap = (fpsCap == 30) ? 40 : (fpsCap == 40) ? 60 : 30;
+            case 3: /* FPS cap 30 -> 40 -> 48 -> 60, applied live to the pacer */
+                fpsCap = FpsCap.next(fpsCap);
                 prefs.edit().putInt(Launcher.PREF_FPS, fpsCap).apply();
                 /* Route through the activity so an opt-in thermal
                  * ceiling (A2) still bounds a live cap raise. */
@@ -825,6 +831,8 @@ public class PadView extends View {
                     drawerOpen = true;
                     dragTarget = -99;
                     saveLayout();
+                    removeCallbacks(fpsTicker);
+                    postDelayed(fpsTicker, 250);
                     invalidate();
                     return true;
                 }

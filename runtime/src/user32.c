@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_wave2.h"
+#include "hp_hotpath.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <strings.h>
@@ -297,6 +298,37 @@ static int g_quit = -1;
 static uint32_t g_quit_tid;
 typedef struct { uint64_t hwnd, id, proc; uint32_t ms; uint64_t next_ns; int used; } wtimer_t;
 static wtimer_t g_timers[32];
+/* Live-timer count for the pump fast path (hp_hotpath.h): written only
+ * under g_qmu by SetTimer/KillTimer, read relaxed by the pump so an
+ * empty table costs one atomic load instead of lock+clock+32-scan. */
+static _Atomic int g_timers_used;
+static _Atomic uint64_t g_pump_calls, g_pump_skipped; /* HP_HOTPATH_STAT=1 only */
+static int pump_timer_fast(void)
+{
+    static int cfg = -1;
+    if (cfg < 0) {
+        const char *e = getenv("HP_PUMP_TIMER_FAST");
+        cfg = (!e || !*e || atoi(e) != 0) ? 1 : 0;
+    }
+    return cfg;
+}
+static int hotpath_stat(void)
+{
+    static int cfg = -1;
+    if (cfg < 0) {
+        const char *e = getenv("HP_HOTPATH_STAT");
+        cfg = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    return cfg;
+}
+/* [hotpath] telemetry: pump calls / skipped-empty (counted only under
+ * HP_HOTPATH_STAT=1, zero otherwise) + live timers right now. */
+void w64_hotpath_user32_stats(uint64_t out[3])
+{
+    out[0] = atomic_load_explicit(&g_pump_calls, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_pump_skipped, memory_order_relaxed);
+    out[2] = (uint64_t)atomic_load_explicit(&g_timers_used, memory_order_relaxed);
+}
 
 static uint32_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
 static void q_post_tid(uint32_t tid, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
@@ -370,6 +402,17 @@ static void pump_ui_if_owner(uint32_t my_tid)
 {
     if (!is_ui_thread(my_tid)) return;
     if (w64_user32_pump) w64_user32_pump();
+    /* Hotpaths: no live timers -> no lock, no clock, no 32-scan.
+     * Host pump above already ran, so input latency is unchanged;
+     * HP_PUMP_TIMER_FAST=0 restores the unconditional scan below. */
+    if (hotpath_stat())
+        atomic_fetch_add_explicit(&g_pump_calls, 1, memory_order_relaxed);
+    if (hp_hp_pump_skip(pump_timer_fast(),
+                        atomic_load_explicit(&g_timers_used, memory_order_relaxed))) {
+        if (hotpath_stat())
+            atomic_fetch_add_explicit(&g_pump_skipped, 1, memory_order_relaxed);
+        return;
+    }
     /* g_timers is guarded by g_qmu everywhere (review fix): SetTimer/
      * KillTimer may run on any guest thread while the UI thread pumps
      * or an idle waiter reads the next due time, so unlocked access
@@ -717,7 +760,12 @@ static void SetTimer_(CPU *c)
     pthread_mutex_lock(&g_qmu);
     for (int i = 0; i < 32; i++)
         if (!g_timers[i].used || (g_timers[i].hwnd == A(0) && g_timers[i].id == A(1))) {
+            int was_used = g_timers[i].used;
             g_timers[i] = (wtimer_t){ A(0), A(1) ? A(1) : (uint64_t)(i + 1), A(3), AU(2), w64_now_ns() + (uint64_t)AU(2) * 1000000ull, 1 };
+            atomic_store_explicit(&g_timers_used,
+                hp_hp_timer_count_after_set(
+                    atomic_load_explicit(&g_timers_used, memory_order_relaxed), was_used),
+                memory_order_relaxed);
             uint64_t id = g_timers[i].id;
             /* Wake idle waiters so they recompute their slice against
              * the new (possibly earlier) WM_TIMER due time. */
@@ -731,7 +779,13 @@ static void SetTimer_(CPU *c)
 static void KillTimer_(CPU *c)
 {
     pthread_mutex_lock(&g_qmu);
-    for (int i = 0; i < 32; i++) if (g_timers[i].used && g_timers[i].hwnd == A(0) && g_timers[i].id == A(1)) g_timers[i].used = 0;
+    int killed = 0;
+    for (int i = 0; i < 32; i++) if (g_timers[i].used && g_timers[i].hwnd == A(0) && g_timers[i].id == A(1)) { g_timers[i].used = 0; killed++; }
+    if (killed)
+        atomic_store_explicit(&g_timers_used,
+            hp_hp_timer_count_after_kill(
+                atomic_load_explicit(&g_timers_used, memory_order_relaxed), killed),
+            memory_order_relaxed);
     pthread_cond_broadcast(&g_qcv);
     pthread_mutex_unlock(&g_qmu);
     RET(1);

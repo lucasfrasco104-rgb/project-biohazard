@@ -98,7 +98,7 @@ public class Launcher extends Activity {
     static final String PREFS = "re7recomp";
     static final String PREF_RES = "res_mode";     // 540 | 720 | 900 | 1080 | native
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
-    static final String PREF_FPS = "fps_cap";      // 30 | 48 | 60
+    static final String PREF_FPS = "fps_cap";      // 30 | 40 | 48 | 60 (FpsCap)
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
     static final String PREF_FPS_HUD = "fps_hud";
     static final String PREF_ADRENO_TURBO = "adreno_turbo";
@@ -431,8 +431,9 @@ public class Launcher extends Activity {
         else if ("native".equals(res)) resStr = R.string.res_native;
         resBtn.setText(getString(R.string.setting_res, getString(resStr)));
 
-        int fps = p.getInt(PREF_FPS, defaultFps());
-        int fpsStr = (fps == 30) ? R.string.fps_30 : (fps == 48) ? R.string.fps_48 : R.string.fps_60;
+        int fps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
+        int fpsStr = (fps == 30) ? R.string.fps_30 : (fps == 40) ? R.string.fps_40
+                : (fps == 48) ? R.string.fps_48 : R.string.fps_60;
         fpsBtn.setText(getString(R.string.setting_fps, getString(fpsStr)));
 
         String touch = p.getString(PREF_TOUCH, "auto");
@@ -763,7 +764,7 @@ public class Launcher extends Activity {
         String summary = getString(R.string.hero_profile_summary,
                 p.getString(PREF_RES, defaultRes()),
                 "on".equals(p.getString(PREF_INTERLACED, "auto")) ? "Interlaced" : "Progressive",
-                p.getInt(PREF_FPS, defaultFps()));
+                FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())));
         heroProfileBtn.setText(twoLineText("✓  " + getString(name), summary,
                 17f, 11f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
@@ -2161,7 +2162,7 @@ public class Launcher extends Activity {
           .append(" vram=").append(p.getString(PREF_VRAM_MB, "2048"))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
-          .append(" fps=").append(p.getInt(PREF_FPS, defaultFps()))
+          .append(" fps=").append(FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())))
           .append(" driver=").append(p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"))
           .append(" touch=").append(p.getString(PREF_TOUCH, "auto"))
           .append(" hud=").append(p.getBoolean(PREF_FPS_HUD, false))
@@ -3792,7 +3793,7 @@ public class Launcher extends Activity {
         fpsBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             int cur = p.getInt(PREF_FPS, defaultFps());
-            int next = (cur == 60) ? 48 : (cur == 48) ? 30 : 60;
+            int next = FpsCap.prev(cur);
             p.edit().putInt(PREF_FPS, next).apply();
             updateSettingButtons();
         });
@@ -5268,7 +5269,7 @@ public class Launcher extends Activity {
         i.putExtra("save_dir", saveDir(this).getAbsolutePath());
         i.putExtra("res_mode", p.getString(PREF_RES, defaultRes()));
         i.putExtra("gfx_preset", p.getString(PREF_PRESET, defaultPreset()));
-        i.putExtra("fps_cap", p.getInt(PREF_FPS, defaultFps()));
+        i.putExtra("fps_cap", FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())));
         i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
         i.putExtra("fps_hud", p.getBoolean(PREF_FPS_HUD, false));
         i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));

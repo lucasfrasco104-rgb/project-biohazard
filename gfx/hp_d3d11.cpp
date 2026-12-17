@@ -24,6 +24,7 @@
 #include "hp_dxvk_api.h"
 #include "../runtime/src/hp_spike_prof.h"
 #include "../runtime/src/hp_wave10.h" /* wave10 item 7: gradual cold-entry expiry */
+#include "../runtime/src/hp_drs_shadow.h" /* DRS shadow-only telemetry, HP_DRS_SHADOW=1 */
 
 #ifdef HP_DXVK_PLUGIN
 static hp_host_api_t g_host;
@@ -799,6 +800,15 @@ static std::atomic<int> g_spk_th_status{-1}, g_spk_th_headroom{-1}, g_spk_th_cap
 static std::atomic<int> g_spk_mem_trim{-1}, g_spk_mem_low{0}, g_spk_pf_active{0};
 static std::atomic<uint64_t> g_spk_th_at_us{0}, g_spk_mem_at_us{0};
 static int spike_on() { return hp_spike_prof_on(); }
+/* DRS shadow telemetry (2026-12-17): default OFF. When on, the 150f
+ * aggregator also feeds hp_drs_shadow.h and logs what a DRS controller
+ * WOULD have done. It never touches resolution/swapchain/SurfaceView;
+ * real DRS is forbidden without Eai's explicit order for that part. */
+static int drs_shadow_on() {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("HP_DRS_SHADOW"); on = (e && atoi(e) != 0) ? 1 : 0; }
+    return on;
+}
 static float spike_threshold_ms() {
     static float thr = -1.0f;
     if (thr < 0) {
@@ -916,7 +926,7 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
 #endif
     }
     if (sync_ovr >= 0) sync = (uint32_t)sync_ovr;
-    int st = stutter_on() || spike_on();
+    int st = stutter_on() || spike_on() || drs_shadow_on();
     uint64_t pt0 = st ? mono_us() : 0;
     hp_wsi_present_begin();
     uint64_t pt_gate = st ? mono_us() : 0;
@@ -1076,6 +1086,27 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                             w_dom[6], w_dom[7], w_spikes, w_spike_hot, w_suppressed,
                             w_hot * finv, w_pf * finv, w_lowmem * finv,
                             g_spk_th_status.load(std::memory_order_relaxed));
+                }
+                if (drs_shadow_on() && w_dt_us && w_frames) {
+                    static hp_drs_shadow_t drs;
+                    static int drs_init = 0;
+                    if (!drs_init) { hp_drs_shadow_init(&drs); drs_init = 1; }
+                    int cap = effective_fps_cap();
+                    uint64_t avg_dt_us = w_dt_us / w_frames;
+                    int pres_pm = (int)(w_pres_us * 1000ull / w_dt_us);
+                    int cpu_pm = (int)(w_cpu_us * 1000ull / w_dt_us);
+                    int pace_pm = (int)(w_pace_us * 1000ull / w_dt_us);
+                    int gate_pm = (int)(w_gate_us * 1000ull / w_dt_us);
+                    int reason = hp_drs_shadow_feed(&drs, cap, avg_dt_us,
+                                                    pres_pm, cpu_pm,
+                                                    pace_pm, gate_pm);
+                    w64_log("[drs-shadow] would_scale=%d%% step=%d/%d reason=%s changes=%u cap=%d avg_dt=%.1fms target=%.1fms share%% pres=%.1f cpu=%.1f pace=%.1f gate=%.1f (SHADOW ONLY: no resolution/swapchain change, HP_DRS_SHADOW=0 off)",
+                            hp_drs_step_pct(drs.step), drs.step,
+                            HP_DRS_STEP_COUNT - 1, hp_drs_reason_str(reason),
+                            drs.changes, cap, avg_dt_us / 1000.0,
+                            cap > 0 ? 1000.0 / cap : 0.0,
+                            pres_pm / 10.0, cpu_pm / 10.0,
+                            pace_pm / 10.0, gate_pm / 10.0);
                 }
                 dti = 0; std::memset(bkt, 0, sizeof bkt);
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;

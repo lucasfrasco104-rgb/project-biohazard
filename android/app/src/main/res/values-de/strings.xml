@@ -29,6 +29,7 @@
     <string name="res_native">Nativ (Volle Auflösung)</string>
     <string name="setting_fps">Bildrate: %1$s</string>
     <string name="fps_30">30 FPS (Kühler / Akku)</string>
+    <string name="fps_40">40 FPS (Ausgewogen)</string>
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>

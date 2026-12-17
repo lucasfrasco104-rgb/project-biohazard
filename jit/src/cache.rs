@@ -1248,6 +1248,21 @@ impl DiskCache {
             res.skipped_patch,
             res.detail
         );
+        // Memory telemetry: arena footprint after AOT+mutable load, and
+        // the compaction scratch still held in RAM at this point
+        // (kept_raw only fills when an AOT bundle loaded; it can grow to
+        // the whole non-duplicate cache before being dropped -- see
+        // OPTIMIZATION_REPORT.md "Memória JIT"). Log-only, no behaviour.
+        let (arena_slabs, arena_mapped, arena_used) = arena.stats();
+        eprintln!(
+            "[jit] arena slabs={} mapped_mib={} used_mib={} tail_mib={} kept_raw_mib={} aot_loaded={}",
+            arena_slabs,
+            arena_mapped / (1024 * 1024),
+            arena_used / (1024 * 1024),
+            arena_mapped.saturating_sub(arena_used) / (1024 * 1024),
+            res.kept_raw.len() / (1024 * 1024),
+            aot_loaded
+        );
 
         (
             Some(Self {

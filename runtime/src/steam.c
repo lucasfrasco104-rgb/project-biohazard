@@ -57,7 +57,18 @@ static void steam_save_path(const char *rel, char *out, size_t cap)
  * Every invalidation therefore bumps a global generation counter, and a
  * fill only inserts if the generation is unchanged since before it
  * stat'ed/read the file; otherwise it serves its snapshot to the caller
- * (the read raced the write) but caches nothing. */
+ * (the read raced the write) but caches nothing.
+ *
+ * Kill-switch (2026-12-17 CPU/IO audit): this cache is NOT gated by
+ * HP_IO_CACHE -- that switch only controls io_cache.c (pak LRU; its
+ * hp_savecache_* API has no caller), so "[io-cache] save_memcache=off"
+ * in a log never meant save reads were uncached, and the io_cache
+ * summary reported a dead cache. This was the one guest-buffer cache
+ * serving by default with no off switch and no counters, i.e. it could
+ * not be bisected. HP_STEAM_RSCACHE=0 now bypasses it (ranged slice
+ * read, nothing cached); the default stays ON, exactly the previous
+ * behaviour. Counters + a shutdown summary line make hits provable
+ * from runtime.log instead of inferred. */
 #define RS_CACHE_SLOTS 4
 #define RS_CACHE_MAX_BYTES (16u * 1024u * 1024u)
 typedef struct {
@@ -71,11 +82,52 @@ static rs_slot_t       g_rs_cache[RS_CACHE_SLOTS];
 static uint64_t        g_rs_tick;
 static uint64_t        g_rs_gen; /* bumped by every invalidation, slot or not */
 static pthread_mutex_t g_rs_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint64_t hits, fills, bypass_off, invalidations, bytes_saved;
+} g_rs_st; /* guarded by g_rs_mu */
+
+static int g_rs_enabled = 1;
+static pthread_once_t g_rs_once = PTHREAD_ONCE_INIT;
+static void rs_cache_cfg_init(void)
+{
+    const char *e = getenv("HP_STEAM_RSCACHE");
+    g_rs_enabled = !(e && *e && atoi(e) == 0);
+    w64_log("[steam] rs_memcache=%s slots=%d max=%u MiB "
+            "(HP_STEAM_RSCACHE=0 off; HP_IO_CACHE does not gate this cache)",
+            g_rs_enabled ? "on" : "off", RS_CACHE_SLOTS,
+            RS_CACHE_MAX_BYTES >> 20);
+}
+static int rs_cache_enabled(void)
+{
+    pthread_once(&g_rs_once, rs_cache_cfg_init);
+    return g_rs_enabled;
+}
+
+static void rs_cache_log_summary(const char *why)
+{
+    pthread_mutex_lock(&g_rs_mu);
+    typeof(g_rs_st) ss = g_rs_st;
+    int entries = 0;
+    uint64_t cached = 0;
+    for (int i = 0; i < RS_CACHE_SLOTS; i++)
+        if (g_rs_cache[i].data) { entries++; cached += g_rs_cache[i].size; }
+    pthread_mutex_unlock(&g_rs_mu);
+    w64_log("[steam] rs_memcache summary why=%s enabled=%d hits=%llu "
+            "fills=%llu bypass_off=%llu invalidations=%llu "
+            "bytes_saved=%llu entries=%d cached=%llu B",
+            why ? why : "?", rs_cache_enabled(),
+            (unsigned long long)ss.hits, (unsigned long long)ss.fills,
+            (unsigned long long)ss.bypass_off,
+            (unsigned long long)ss.invalidations,
+            (unsigned long long)ss.bytes_saved, entries,
+            (unsigned long long)cached);
+}
 
 static void rs_cache_invalidate(const char *path)
 {
     pthread_mutex_lock(&g_rs_mu);
     g_rs_gen++; /* also cancels fills still in flight (no slot to drop yet) */
+    g_rs_st.invalidations++;
     for (int i = 0; i < RS_CACHE_SLOTS; i++) {
         if (g_rs_cache[i].data && !strcmp(g_rs_cache[i].path, path)) {
             free(g_rs_cache[i].data);
@@ -89,11 +141,29 @@ static void rs_cache_invalidate(const char *path)
 
 /* Serve [off, off+want) of `path` into dst. Returns bytes copied, or
  * (uint32_t)-1 when the file cannot be opened/read at all (caller keeps
- * its old failure semantics). *hit is set when served from RAM. */
+ * its old failure semantics). *hit: 1 = served from RAM, 0 = disk read
+ * (fill attempted), 2 = HP_STEAM_RSCACHE=0 bypass (disk slice read,
+ * nothing cached). */
 static uint32_t rs_cache_read(const char *path, uint32_t off, void *dst,
                               uint32_t want, int *hit)
 {
     *hit = 0;
+    if (!rs_cache_enabled()) {
+        struct stat st0;
+        if (stat(path, &st0) != 0 || !S_ISREG(st0.st_mode))
+            return (uint32_t)-1;
+        FILE *fp0 = fopen(path, "rb");
+        if (!fp0) return (uint32_t)-1;
+        uint32_t n0 = 0;
+        if (want && fseek(fp0, (long)off, SEEK_SET) == 0)
+            n0 = (uint32_t)fread(dst, 1, want, fp0);
+        fclose(fp0);
+        pthread_mutex_lock(&g_rs_mu);
+        g_rs_st.bypass_off++;
+        pthread_mutex_unlock(&g_rs_mu);
+        *hit = 2;
+        return n0;
+    }
     /* Capture the generation BEFORE stat/fopen/fread: any invalidation
      * from here on means a write/delete raced this read, and the bytes
      * below may be the pre-write snapshot. */
@@ -111,6 +181,8 @@ static uint32_t rs_cache_read(const char *path, uint32_t off, void *dst,
             uint32_t n = want < avail ? want : avail;
             if (n) memcpy(dst, sl->data + off, n);
             sl->tick = ++g_rs_tick;
+            g_rs_st.hits++;
+            g_rs_st.bytes_saved += n;
             *hit = 1;
             pthread_mutex_unlock(&g_rs_mu);
             return n;
@@ -186,6 +258,7 @@ static uint32_t rs_cache_read(const char *path, uint32_t off, void *dst,
     g_rs_cache[victim].size = fsize;
     g_rs_cache[victim].mtime = (int64_t)st.st_mtime;
     g_rs_cache[victim].tick = ++g_rs_tick;
+    g_rs_st.fills++;
     pthread_mutex_unlock(&g_rs_mu);
     return n;
 }
@@ -205,7 +278,7 @@ static void SteamInternal_SteamAPI_Init_(CPU *c)
     RET(steam_fake() ? 0 : 2);
 }
 static void SteamAPI_GetHSteamUser_(CPU *c) { RET(1); }
-static void SteamAPI_Shutdown_(CPU *c) { hp_io_cache_log_summary("steam-shutdown"); RETV(); }
+static void SteamAPI_Shutdown_(CPU *c) { rs_cache_log_summary("steam-shutdown"); hp_io_cache_log_summary("steam-shutdown"); RETV(); }
 static void SteamAPI_RegisterCallback_(CPU *c) { RETV(); }
 static void SteamAPI_UnregisterCallback_(CPU *c) { RETV(); }
 
@@ -468,7 +541,7 @@ static void method(CPU *c)
                 if (n != (uint32_t)-1) {
                     r = n;
                     w64_log("[steam] RemoteStorage FileRead(%s, %d B) -> %llu%s", fn, sz,
-                            (unsigned long long)r, hit ? " (memcache hit)" : " (memcache fill)");
+                            (unsigned long long)r, hit == 1 ? " (memcache hit)" : hit == 2 ? " (memcache off)" : " (memcache fill)");
                 }
             }
         } else if (k == 2) { /* FileWriteAsync(pchFile, pvData, cubData) -> SteamAPICall_t */

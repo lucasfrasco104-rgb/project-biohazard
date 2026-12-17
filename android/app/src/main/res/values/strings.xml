@@ -29,6 +29,7 @@
     <string name="res_native">Native (Full Screen)</string>
     <string name="setting_fps">Frame Rate: %1$s</string>
     <string name="fps_30">30 FPS (Cooler / Battery)</string>
+    <string name="fps_40">40 FPS (Balanced)</string>
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>

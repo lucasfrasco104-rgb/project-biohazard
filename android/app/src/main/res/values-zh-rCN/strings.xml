@@ -29,6 +29,7 @@
     <string name="res_native">原生 (全屏)</string>
     <string name="setting_fps">帧率: %1$s</string>
     <string name="fps_30">30 FPS (更凉 / 省电)</string>
+    <string name="fps_40">40 FPS (均衡)</string>
     <string name="fps_48">48 FPS (均衡流畅)</string>
     <string name="fps_60">60 FPS (流畅)</string>
     <string name="setting_driver">Vulkan 驱动: %1$s</string>

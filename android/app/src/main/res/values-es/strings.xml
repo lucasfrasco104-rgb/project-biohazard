@@ -29,6 +29,7 @@
     <string name="res_native">Nativa (pantalla completa)</string>
     <string name="setting_fps">Velocidad de fotogramas: %1$s</string>
     <string name="fps_30">30 FPS (más frío / batería)</string>
+    <string name="fps_40">40 FPS (equilibrado)</string>
     <string name="fps_48">48 FPS (fluidez equilibrada)</string>
     <string name="fps_60">60 FPS (fluido)</string>
     <string name="setting_driver">Controlador Vulkan: %1$s</string>

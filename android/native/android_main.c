@@ -36,6 +36,7 @@ void w64_jit_cache_sync(void) __attribute__((weak));
 void w64_jit_precompile_note(unsigned long long presents, int paused) __attribute__((weak));
 void w64_dynprio_note(unsigned long long presents, int paused) __attribute__((weak));
 void w64_idle_poll_user32_stats(uint64_t out[3]) __attribute__((weak));
+void w64_hotpath_user32_stats(uint64_t out[3]) __attribute__((weak));
 void w64_idle_poll_sync_stats(uint64_t out[2]) __attribute__((weak));
 void hp_set_fps_cap(int cap) __attribute__((weak));
 void re2LoadCustomVulkanDriver(const char *tempDir);
@@ -351,6 +352,16 @@ static void *cache_save_thread(void *arg)
                             (unsigned long long)u[0], (unsigned long long)u[1],
                             (unsigned long long)u[2], (unsigned long long)s[0],
                             (unsigned long long)s[1]);
+                }
+                /* Hotpaths telemetry, same cadence; counters only run
+                 * under HP_HOTPATH_STAT=1, so silence means stat off. */
+                if (w64_hotpath_user32_stats) {
+                    uint64_t h[3] = {0};
+                    w64_hotpath_user32_stats(h);
+                    if (h[0])
+                        w64_log("[hotpath] pump_calls=%llu pump_skipped_empty=%llu timers_used=%llu",
+                                (unsigned long long)h[0], (unsigned long long)h[1],
+                                (unsigned long long)h[2]);
                 }
             }
         }
@@ -1550,10 +1561,29 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 if (mali_269_no_gpl) {
                     /* Verified DXVK keys (dxvk.conf reference):
                      * d3d11.samplerAnisotropy caps AF for every sampler
-                     * (0 disables, -1 = game choice); 2 matches the RE7
-                     * low preset's Anisotropic2 and stops a preserved
-                     * config with Anisotropic8/16 from costing Mali
-                     * texture bandwidth. d3d11.samplerLodBias adds to the
+                     * (0 disables, -1 = game choice). The cap was 2
+                     * (matching the RE7 low preset's Anisotropic2 and
+                     * stopping a preserved Anisotropic8/16 config from
+                     * costing Mali texture bandwidth); it entered
+                     * untested in the 0.5.15 integration (2959256) and
+                     * stayed. 2026-12-17 GPU round (owner request, one
+                     * item at a time): Mali default 2 -> 1, hypothesis
+                     * only -- pres=58-62% of frame at ~20.8 FPS outdoors
+                     * suggests texture bandwidth may matter on the
+                     * Mali-G57 MC2, but no FPS gain is proven and the
+                     * phone test decides. Not a no-op: the seed presets
+                     * ask Anisotropic2 (low) / 8 (balanced) / 16 (high),
+                     * so a cap of 1 sits below every preset's request
+                     * for samplers the game creates as anisotropic.
+                     * Possible cost is visual (more blur/shimmer at
+                     * grazing angles), not the samplerLodBias white-
+                     * foliage class: LOD bias itself stays 0.00 below.
+                     * HP_DXVK_SAMPLER_ANISO overrides for A/B without a
+                     * rebuild (2 restores the previous cap, -1 = game
+                     * choice, 0 = AF off; clamped to -1..16, invalid
+                     * value keeps the default 1), following the
+                     * HP_DXVK_SAMPLER_LOD_BIAS pattern right below.
+                     * d3d11.samplerLodBias adds to the
                      * game's mip LOD bias (range -2.0..1.0; positive =
                      * coarser mips, less bandwidth, slight blur). The
                      * +0.5 Mali default entered untested in the 0.5.15
@@ -1570,16 +1600,59 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                         if (lod_bias < -2.0) lod_bias = -2.0;
                         if (lod_bias > 1.0) lod_bias = 1.0;
                     }
+                    const char *aniso_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso = 1;
+                    if (aniso_env && *aniso_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso_env, &aniso_end, 10);
+                        if (aniso_end != aniso_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso = (int)aniso_val;
+                        }
+                    }
+                    /* 2026-12-17 shaders round (one item): emit
+                     * d3d11.invariantPosition=False on Mali 2.6.9.
+                     * Evidence the key exists in this backend: the
+                     * dxvk-gplall fork's own dxvk.conf options guide
+                     * documents d3d11.invariantPosition (default True,
+                     * recommended False, per-game perf tweak: declaring
+                     * vertex positions invariant solves Z-fighting at a
+                     * small performance cost). The other two backends
+                     * already default it off on Android via patch
+                     * (prepare.py / prepare_1103.py flip the
+                     * d3d11_options.cpp default true->false under
+                     * __ANDROID__), but prepare_269.py has no such patch
+                     * and this conf never emitted the key, so the 2.6.9
+                     * play backend alone ran with invariant position on.
+                     * This aligns it; no FPS gain is claimed (hypothesis:
+                     * PanVK/Mali vertex path may pay for the Invariant
+                     * decoration, phone test decides). Risk class is
+                     * visual only: Z-fighting / position mismatch between
+                     * passes (e.g. shadow vs main) if RE7 relies on it.
+                     * Kill-switch reuses the house env from the patched
+                     * backends with identical semantics:
+                     * HP_DXVK_NO_INVPOS=0 restores True, any other set
+                     * value (incl. empty) keeps False, unset = False here.
+                     * Changing it changes the emitted SPIR-V, so the
+                     * first boot after the flip may recompile pipelines
+                     * (pipeline/state cache miss, not corruption). */
+                    const char *inv_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position = (inv_env && strcmp(inv_env, "0") == 0);
                     fprintf(cf,
                         "dxvk.useEarlyDiscard = %s\n"
                         "d3d11.zeroWorkgroupMemory = False\n"
                         "d3d11.forceSampleRateShading = False\n"
-                        "d3d11.samplerAnisotropy = 2\n"
-                        "d3d11.samplerLodBias = %.2f\n",
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.samplerLodBias = %.2f\n"
+                        "d3d11.invariantPosition = %s\n",
                         use_early_discard ? "True" : "False",
-                        lod_bias);
-                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=%s zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0 samplerAnisotropy=2 samplerLodBias=%.2f",
-                            use_early_discard ? "True" : "False", lod_bias);
+                        sampler_aniso,
+                        lod_bias,
+                        invariant_position ? "True" : "False");
+                    w64_log("[dxvk] Mali 2.6.9: useEarlyDiscard=%s zeroWorkgroupMemory=False forceSampleRateShading=False disableMsaa=True maxFeatureLevel=11_0 samplerAnisotropy=%d samplerLodBias=%.2f invariantPosition=%s",
+                            use_early_discard ? "True" : "False", sampler_aniso, lod_bias,
+                            invariant_position ? "True" : "False");
                 }
                 /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
                  * cap reported device/shared memory so texture streaming
@@ -1651,7 +1724,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (g_sw < g_sh) { int t = g_sw; g_sw = g_sh; g_sh = t; }
     const char *fps_env = getenv("W64_FPS_CAP");
     int parsed_fps = (fps_env && *fps_env) ? atoi(fps_env) : 60;
-    int fps_cap = (parsed_fps == 30 || parsed_fps == 48 || parsed_fps == 60) ? parsed_fps : 60;
+    /* Same domain as the Java FpsCap {30,40,48,60}: a Quick-Menu 40
+     * used to parse as 60 here (seed signature + diag) while the
+     * pacer ran 40. disp_hz stays 60 for 40 (only 48 gets its
+     * exact-multiple reporting below). */
+    int fps_cap = (parsed_fps == 30 || parsed_fps == 40 || parsed_fps == 48 || parsed_fps == 60) ? parsed_fps : 60;
     const char *preset = getenv("W64_GFX_PRESET");
     if (!preset || !*preset) preset = "balanced";
     w64_user32_set_screen(g_sw, g_sh);

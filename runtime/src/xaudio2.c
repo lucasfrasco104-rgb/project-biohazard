@@ -77,6 +77,22 @@ static int xa_pool_enabled(void)
     if (en < 0) { const char *e = getenv("HP_AUDIO_POOL"); en = !(e && atoi(e) == 0); }
     return en;
 }
+/* SubmitSourceBuffer on a full queue (XA_MAX_BUFS = XAUDIO2_MAX_QUEUED_
+ * BUFFERS 64): Windows returns XAUDIO2_E_INVALID_CALL, so the guest
+ * keeps ownership of the buffer/context. The old path dropped the
+ * buffer and returned S_OK, so its context never came back through
+ * OnBufferEnd (leaked Wwise buffer, possible voice stall) and only
+ * the first 8 drops ever logged. Now the overflow is counted (10 s
+ * mixer log, submit_ovf) and refused with the real error code.
+ * Kill-switch HP_AUDIO_SUBMIT_ERR=0 restores drop-and-S_OK exactly
+ * (counter still counts, so the A/B stays measurable). */
+static unsigned long g_submit_overflow;
+static int xa_submit_err_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("HP_AUDIO_SUBMIT_ERR"); en = !(e && atoi(e) == 0); }
+    return en;
+}
 /* Wave3 item 6: containment state owned by android_main.c (weak:
  * absent on host builds, where the mixer keeps its old cadence). */
 extern int hp_contain_active(void) __attribute__((weak));
@@ -506,14 +522,14 @@ static void *xa_mixer_thread(void *arg)
         if (dt >= 10.0) {
             pthread_mutex_lock(&g_xamu);
             unsigned long v_allocs = g_voice_allocs, v_reuses = g_voice_reuses,
-                          v_exh = g_voice_exhausted;
+                          v_exh = g_voice_exhausted, submit_ovf = g_submit_overflow;
             int v_free = g_voice_nfree;
             pthread_mutex_unlock(&g_xamu);
-            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu bp_ep %lu bp_supp %lu bp_cap %lu",
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu submit_ovf %lu bp_ep %lu bp_supp %lu bp_cap %lu",
                     dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
                     stat_cbs, stat_q_min, stat_q_max, target_q, stat_qlow, stat_waits, stat_underruns,
                     stat_mix_hold_max_us, stat_mix_slices,
-                    v_allocs, v_reuses, v_free, v_exh,
+                    v_allocs, v_reuses, v_free, v_exh, submit_ovf,
                     bp.episodes, bp.suppressed, bp.cap_expiries);
             last_log = now;
             peak = 0.0f;
@@ -622,6 +638,7 @@ static void xsv_SubmitSourceBuffer_(CPU *c)
     uint64_t bp = A(1);
     if (!v || !bp) RET(0x80070057u);
     /* XAUDIO2_BUFFER (Win64, #pragma pack(1)): Flags 0, AudioBytes 4, pAudioData 8, PlayBegin 16, PlayLength 20, LoopBegin 24, LoopLength 28, LoopCount 32, pContext 36 */
+    uint32_t rc = 0;
     pthread_mutex_lock(&g_xamu);
     if (v->qn < XA_MAX_BUFS) {
         int idx = (v->qh + v->qn) % XA_MAX_BUFS;
@@ -639,11 +656,15 @@ static void xsv_SubmitSourceBuffer_(CPU *c)
         v->qn++;
         xa_cv_signal_locked();
     } else {
+        g_submit_overflow++;
+        if (xa_submit_err_enabled()) rc = 0x88960001; /* XAUDIO2_E_INVALID_CALL */
         static int ovf_log = 0;
-        if (ovf_log++ < 8) w64_log("[xaudio2] SubmitSourceBuffer overflow (qn=%d)", v->qn);
+        if (ovf_log++ < 8)
+            w64_log("[xaudio2] SubmitSourceBuffer overflow (qn=%d) -> %#x submit_ovf %lu",
+                    v->qn, (unsigned)rc, g_submit_overflow);
     }
     pthread_mutex_unlock(&g_xamu);
-    RET(0);
+    RET(rc);
 }
 static void xsv_FlushSourceBuffers_(CPU *c)
 {

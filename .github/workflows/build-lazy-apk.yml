@@ -151,7 +151,30 @@ jobs:
           for part in 01 02 03 04 05; do
             unzip -l "$APK" | grep -q "assets/panvk_rc17.adpkg.zip.b64.part$part" || { echo "ERROR: APK is missing assets/panvk_rc17.adpkg.zip.b64.part$part (bundled PanVK)" >&2; exit 1; }
           done
-          echo "APK native libs + integrated cache + bundled PanVK check PASS"
+          # Launcher backdrop/music base64 assets: every runtime
+          # consumer falls back silently (photo, flat fill, silence),
+          # so a missing/truncated part would ship unnoticed and read
+          # as "the animation/music stopped working". Gate presence
+          # AND exact decoded size. Swapping the owner's video/photo/
+          # music updates these sizes together with EXPECTED_BYTES /
+          # cache names in LauncherVideoBackgroundView,
+          # HeroBackgroundView and LauncherAmbientAudio.
+          check_b64_asset() {
+            # $1 = expected decoded bytes, rest = asset paths in order
+            want=$1; shift
+            for asset in "$@"; do
+              unzip -l "$APK" | grep -q "assets/$asset" || { echo "ERROR: APK is missing assets/$asset (launcher backdrop/music)" >&2; exit 1; }
+            done
+            got=$(for asset in "$@"; do unzip -p "$APK" "assets/$asset"; done | base64 -d 2>/dev/null | wc -c)
+            if [ "$got" -ne "$want" ]; then
+              echo "ERROR: launcher asset $1 decoded to $got bytes, expected $want (truncated/corrupt base64 part)" >&2; exit 1
+            fi
+          }
+          check_b64_asset 5524453 launcher_bg.mp4.b64.part01 launcher_bg.mp4.b64.part02 launcher_bg.mp4.b64.part03 launcher_bg.mp4.b64.part04
+          check_b64_asset 896336 hero_house.webp.b64
+          check_b64_asset 138424 launcher_piano.ogg.b64
+          check_b64_asset 311708 ambient_wind.ogg.b64
+          echo "APK native libs + integrated cache + bundled PanVK + launcher assets check PASS"
 
       - name: Upload Lazy JIT APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
