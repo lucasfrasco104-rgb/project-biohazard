@@ -4274,6 +4274,158 @@ mod tests {
         cpu
     }
 
+    /// Compile a snippet once for the host and keep its arena alive, so an
+    /// equivalence sweep can execute thousands of input vectors against the
+    /// same lowering without recompiling. ARM64 legalization of these
+    /// shapes stays covered by `run_snippet` in the tests above.
+    fn compile_snippet_host(code: &[u8]) -> (WxArena, SeNtFn64) {
+        let decoded = decode_snippet(code);
+        let compiled = compile_function(&decoded, 0, true).expect("host compile failed");
+        let mut patched = compiled.bytes;
+        patch_relocs(&mut patched, &compiled.relocs).expect("patch_relocs failed");
+        let arena = WxArena::new();
+        let ptr = arena.emit_live(&patched).expect("emit_live failed");
+        let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
+        (arena, func)
+    }
+
+    fn run_compiled(func: SeNtFn64, init: impl FnOnce(&mut SeCpu)) -> SeCpu {
+        let mut stack = vec![0u64; 256];
+        let stack_top = (stack.as_mut_ptr() as u64) + 200 * 8;
+        let ret_addr = 0xDEAD_BEEF_0000_0000u64;
+        unsafe {
+            *(stack_top as *mut u64) = ret_addr;
+        }
+        let mut cpu: SeCpu = unsafe { core::mem::zeroed() };
+        cpu.r[4] = stack_top;
+        cpu.step_limit = u64::MAX;
+        init(&mut cpu);
+        let rc = func(&mut cpu);
+        assert_eq!(rc, SE_OK, "JIT returned error rc={rc} err={}", cpu.error);
+        assert_eq!(cpu.rip, ret_addr, "unexpected return RIP");
+        cpu
+    }
+
+    // ---- Independent x86-64 flag reference model (equivalence tests) ----
+    // Written from the architecture definition (signed-range overflow via
+    // i128, unsigned carry/borrow via u128), not by mirroring the
+    // lowering's bit formulas, so a formula bug cannot agree with itself.
+
+    fn ref_mask(w: u32) -> u64 {
+        if w == 8 { u64::MAX } else { (1u64 << (w * 8)) - 1 }
+    }
+
+    fn ref_zsp(res: u64, w: u32) -> u64 {
+        let mut f = 0u64;
+        if res == 0 {
+            f |= FLAG_ZF;
+        }
+        if res & (1u64 << (w * 8 - 1)) != 0 {
+            f |= FLAG_SF;
+        }
+        if (res as u8).count_ones() % 2 == 0 {
+            f |= FLAG_PF;
+        }
+        f
+    }
+
+    fn ref_sign_extend(v: u64, w: u32) -> i128 {
+        let bits = w * 8;
+        if v & (1u64 << (bits - 1)) != 0 {
+            v as i128 - (1i128 << bits)
+        } else {
+            v as i128
+        }
+    }
+
+    /// ADD/ADC reference: `a + b + cin` at width `w` (a, b pre-masked).
+    fn ref_add(a: u64, b: u64, cin: u64, w: u32) -> (u64, u64) {
+        let mask = ref_mask(w);
+        let full = a as u128 + b as u128 + cin as u128;
+        let res = (full as u64) & mask;
+        let mut f = ref_zsp(res, w);
+        if full > mask as u128 {
+            f |= FLAG_CF;
+        }
+        let bits = w * 8;
+        let signed = ref_sign_extend(a, w) + ref_sign_extend(b, w) + cin as i128;
+        if signed < -(1i128 << (bits - 1)) || signed > (1i128 << (bits - 1)) - 1 {
+            f |= FLAG_OF;
+        }
+        if (a ^ b ^ res) & 0x10 != 0 {
+            f |= FLAG_AF;
+        }
+        (res, f)
+    }
+
+    /// SUB/SBB/CMP reference: `a - b - bin` at width `w` (a, b pre-masked).
+    fn ref_sub(a: u64, b: u64, bin: u64, w: u32) -> (u64, u64) {
+        let mask = ref_mask(w);
+        let res = a.wrapping_sub(b).wrapping_sub(bin) & mask;
+        let mut f = ref_zsp(res, w);
+        if (a as u128) < b as u128 + bin as u128 {
+            f |= FLAG_CF;
+        }
+        let bits = w * 8;
+        let signed = ref_sign_extend(a, w) - ref_sign_extend(b, w) - bin as i128;
+        if signed < -(1i128 << (bits - 1)) || signed > (1i128 << (bits - 1)) - 1 {
+            f |= FLAG_OF;
+        }
+        if (a ^ b ^ res) & 0x10 != 0 {
+            f |= FLAG_AF;
+        }
+        (res, f)
+    }
+
+    /// AND/OR/XOR/TEST reference. AF is architecturally undefined for
+    /// logic ops and is returned clear; callers mask it out.
+    fn ref_logic(res: u64, w: u32) -> u64 {
+        ref_zsp(res & ref_mask(w), w)
+    }
+
+    fn ref_cc(cc: u8, f: u64) -> bool {
+        let cf = f & FLAG_CF != 0;
+        let pf = f & FLAG_PF != 0;
+        let zf = f & FLAG_ZF != 0;
+        let sf = f & FLAG_SF != 0;
+        let of = f & FLAG_OF != 0;
+        match cc {
+            0 => of,
+            1 => !of,
+            2 => cf,
+            3 => !cf,
+            4 => zf,
+            5 => !zf,
+            6 => cf || zf,
+            7 => !cf && !zf,
+            8 => sf,
+            9 => !sf,
+            10 => pf,
+            11 => !pf,
+            12 => sf != of,
+            13 => sf == of,
+            14 => zf || (sf != of),
+            15 => !zf && (sf == of),
+            _ => unreachable!(),
+        }
+    }
+
+    fn ref_edge_values(w: u32) -> Vec<u64> {
+        let mask = ref_mask(w);
+        let sign = 1u64 << (w * 8 - 1);
+        let mut vals: Vec<u64> = Vec::new();
+        for v in [
+            0, 1, 2, 3, 7, 0x0e, 0x0f, 0x10, 0x11, 0x3f, 0x40, 0x7e, 0x7f, 0x80, 0x81, 0xff,
+            sign - 1, sign, sign + 1, mask - 1, mask,
+        ] {
+            let v = v & mask;
+            if !vals.contains(&v) {
+                vals.push(v);
+            }
+        }
+        vals
+    }
+
     fn xmm_f32(cpu: &SeCpu, idx: usize) -> [f32; 4] {
         let b = cpu.xmm[idx];
         [
@@ -4759,5 +4911,337 @@ mod tests {
         let c = run_snippet(&[0x31, 0xC0, 0xC3], |c| { c.r[0] = 7; c.flags = FLAG_CF; });
         assert_ne!(c.flags & FLAG_ZF, 0, "xor eax,eax;ret must flush ZF=1 in NT mode");
         assert_eq!(c.flags & FLAG_CF, 0, "xor eax,eax;ret must flush CF=0 in NT mode");
+    }
+
+    /// Equivalence sweep for the safe (jit-deep OFF) lowering: every
+    /// arithmetic flag producer at widths 1/2/4/8 against the independent
+    /// reference model above, over edge-value pairs, with all entry flags
+    /// set so a producer that forgets to define a bit is caught by the
+    /// RET flush. ADC/SBB run with both carry-in values. This is the
+    /// gate any future jit-deep re-enable must keep passing: it pins
+    /// CF/ZF/SF/OF/PF/AF (NZCV+PF+AF) semantics of the proven path
+    /// without changing any codegen default.
+    #[test]
+    fn test_flag_equivalence_arith_adc_sbb() {
+        // (name, opcode width>=2, opcode width 1, kind)
+        // kind: 0 add, 1 adc, 2 sub, 3 sbb, 4 cmp, 5 and, 6 or, 7 xor, 8 test
+        // All forms are `op eax, ebx` (modrm 0xD8) at the given width.
+        let ops: [(&str, u8, u8, u8); 9] = [
+            ("add", 0x01, 0x00, 0),
+            ("adc", 0x11, 0x10, 1),
+            ("sub", 0x29, 0x28, 2),
+            ("sbb", 0x19, 0x18, 3),
+            ("cmp", 0x39, 0x38, 4),
+            ("and", 0x21, 0x20, 5),
+            ("or", 0x09, 0x08, 6),
+            ("xor", 0x31, 0x30, 7),
+            ("test", 0x85, 0x84, 8),
+        ];
+        let mut checked = 0u64;
+        for (name, op_wide, op_byte, kind) in ops {
+            for w in [1u32, 2, 4, 8] {
+                let mask = ref_mask(w);
+                let mut code: Vec<u8> = Vec::new();
+                match w {
+                    1 => code.extend_from_slice(&[op_byte, 0xD8]),
+                    2 => code.extend_from_slice(&[0x66, op_wide, 0xD8]),
+                    4 => code.extend_from_slice(&[op_wide, 0xD8]),
+                    _ => code.extend_from_slice(&[0x48, op_wide, 0xD8]),
+                }
+                code.push(0xC3); // ret: flags live at the boundary, flushed
+                let (_arena, func) = compile_snippet_host(&code);
+                let cins: &[u64] = if kind == 1 || kind == 3 { &[0, 1] } else { &[1] };
+                for &cin in cins {
+                    for a in ref_edge_values(w) {
+                        for b in ref_edge_values(w) {
+                            let (res, want_flags) = match kind {
+                                0 => ref_add(a, b, 0, w),
+                                1 => ref_add(a, b, cin, w),
+                                2 | 4 => ref_sub(a, b, 0, w),
+                                3 => ref_sub(a, b, cin, w),
+                                5 | 8 => (a & b, ref_logic(a & b, w)),
+                                6 => (a | b, ref_logic(a | b, w)),
+                                _ => (a ^ b, ref_logic(a ^ b, w)),
+                            };
+                            // AF is undefined after logic ops: mask it out.
+                            let cmp_mask = if kind >= 5 {
+                                FLAG_ARITH & !FLAG_AF
+                            } else {
+                                FLAG_ARITH
+                            };
+                            let sentinel = 0xA5A5_A5A5_A5A5_A5A5u64 & !mask;
+                            let init_r0 = sentinel | a;
+                            let init_r3 = (0x5A5A_5A5A_5A5A_5A5Au64 & !mask) | b;
+                            let entry_flags = if cin != 0 {
+                                FLAG_ARITH
+                            } else {
+                                FLAG_ARITH & !FLAG_CF
+                            };
+                            let c = run_compiled(func, |c| {
+                                c.r[0] = init_r0;
+                                c.r[3] = init_r3;
+                                c.flags = entry_flags;
+                            });
+                            let want_r0 = match kind {
+                                4 | 8 => init_r0, // cmp/test: no writeback
+                                _ if w == 4 => res, // 32-bit write zero-extends
+                                _ if w == 8 => res,
+                                _ => sentinel | res, // 8/16-bit preserve upper
+                            };
+                            assert_eq!(
+                                c.r[0], want_r0,
+                                "{name} w{w} a={a:#x} b={b:#x} cin={cin}: result"
+                            );
+                            assert_eq!(c.r[3], init_r3, "{name} w{w}: source clobbered");
+                            assert_eq!(
+                                c.flags & cmp_mask,
+                                want_flags & cmp_mask,
+                                "{name} w{w} a={a:#x} b={b:#x} cin={cin}: flags \
+                                 got {:#x} want {:#x}",
+                                c.flags & FLAG_ARITH,
+                                want_flags
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // INC/DEC preserve CF; NEG is 0 - a. Entry flags all set, CF both ways.
+        // (name, bytes per width [1,2,4,8], kind: 0 inc, 1 dec, 2 neg)
+        let unary: [(&str, [&[u8]; 4], u8); 3] = [
+            ("inc", [&[0xFE, 0xC0], &[0x66, 0xFF, 0xC0], &[0xFF, 0xC0], &[0x48, 0xFF, 0xC0]], 0),
+            ("dec", [&[0xFE, 0xC8], &[0x66, 0xFF, 0xC8], &[0xFF, 0xC8], &[0x48, 0xFF, 0xC8]], 1),
+            ("neg", [&[0xF6, 0xD8], &[0x66, 0xF7, 0xD8], &[0xF7, 0xD8], &[0x48, 0xF7, 0xD8]], 2),
+        ];
+        for (name, encodings, kind) in unary {
+            for (i, w) in [1u32, 2, 4, 8].into_iter().enumerate() {
+                let mask = ref_mask(w);
+                let mut code = encodings[i].to_vec();
+                code.push(0xC3);
+                let (_arena, func) = compile_snippet_host(&code);
+                for entry_cf in [0u64, 1] {
+                    for a in ref_edge_values(w) {
+                        let (res, mut want_flags) = match kind {
+                            0 => ref_add(a, 1, 0, w),
+                            1 => ref_sub(a, 1, 0, w),
+                            _ => ref_sub(0, a, 0, w),
+                        };
+                        if kind != 2 {
+                            want_flags = (want_flags & !FLAG_CF)
+                                | if entry_cf != 0 { FLAG_CF } else { 0 };
+                        }
+                        let sentinel = 0xA5A5_A5A5_A5A5_A5A5u64 & !mask;
+                        let c = run_compiled(func, |c| {
+                            c.r[0] = sentinel | a;
+                            c.flags = if entry_cf != 0 {
+                                FLAG_ARITH
+                            } else {
+                                FLAG_ARITH & !FLAG_CF
+                            };
+                        });
+                        let want_r0 = match w {
+                            4 | 8 => res,
+                            _ => sentinel | res,
+                        };
+                        assert_eq!(c.r[0], want_r0, "{name} w{w} a={a:#x}: result");
+                        assert_eq!(
+                            c.flags & FLAG_ARITH,
+                            want_flags,
+                            "{name} w{w} a={a:#x} entry_cf={entry_cf}: flags"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        // Multi-precision chains: CF must stay exact between ADC/SBB
+        // (dead-flag gating may kill ZF/SF/OF/PF/AF after the low half,
+        // never CF), and the final flags are the high half's.
+        // adc eax, ebx; adc ecx, edx; ret  /  sbb eax, ebx; sbb ecx, edx; ret
+        for (name, code) in [
+            ("adc-chain", &[0x11, 0xD8, 0x11, 0xD1, 0xC3][..]),
+            ("sbb-chain", &[0x19, 0xD8, 0x19, 0xD1, 0xC3][..]),
+        ] {
+            let (_arena, func) = compile_snippet_host(code);
+            let mut state = 0x1234_5678_9ABC_DEF0u64;
+            let mut next = move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 32) as u32
+            };
+            for i in 0..512u32 {
+                let (a, b) = if i < 16 {
+                    let e = ref_edge_values(4);
+                    let lo = e[(i as usize) % e.len()] as u32;
+                    let hi = e[((i as usize) * 7 + 3) % e.len()] as u32;
+                    (
+                        ((hi as u64) << 32) | lo as u64,
+                        ((lo as u64) << 32) | hi as u64,
+                    )
+                } else {
+                    (
+                        ((next() as u64) << 32) | next() as u64,
+                        ((next() as u64) << 32) | next() as u64,
+                    )
+                };
+                let cin = (i & 1) as u64;
+                let (want, want_flags) = if name == "adc-chain" {
+                    let full = a as u128 + b as u128 + cin as u128;
+                    let carry_lo = ((a as u32 as u64) + (b as u32 as u64) + cin) >> 32;
+                    let (_, f) = ref_add(a >> 32, b >> 32, carry_lo, 4);
+                    (full as u64, f)
+                } else {
+                    let full = (a as u128).wrapping_sub(b as u128).wrapping_sub(cin as u128);
+                    let borrow_lo = u64::from((a as u32 as u64) < (b as u32 as u64) + cin);
+                    let (_, f) = ref_sub(a >> 32, b >> 32, borrow_lo, 4);
+                    (full as u64, f)
+                };
+                let c = run_compiled(func, |c| {
+                    c.r[0] = a as u32 as u64;
+                    c.r[3] = b as u32 as u64;
+                    c.r[1] = a >> 32;
+                    c.r[2] = b >> 32;
+                    c.flags = if cin != 0 { FLAG_ARITH } else { FLAG_ARITH & !FLAG_CF };
+                });
+                assert_eq!(
+                    (c.r[1] << 32) | c.r[0],
+                    want,
+                    "{name} a={a:#x} b={b:#x} cin={cin}: result"
+                );
+                assert_eq!(
+                    c.flags & FLAG_ARITH,
+                    want_flags,
+                    "{name} a={a:#x} b={b:#x} cin={cin}: final flags"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "equivalence sweep too small: {checked}");
+    }
+
+    /// Equivalence sweep for all 16 condition codes through SETcc,
+    /// CMOVcc and Jcc, on both lowering paths: fused (flags proven dead
+    /// after the consumer -- for Jcc both successors kill flags first)
+    /// and unfused (flags live into RET, materialized flag vars +
+    /// `eval_cc`). Producers: CMP, TEST, ADC, SBB (both carry-ins).
+    /// Unsupported fused cc (e.g. PF after CMP) must fall back to the
+    /// unfused path with identical semantics -- also covered here.
+    #[test]
+    fn test_flag_equivalence_cc_setcc_cmov_jcc() {
+        // (name, producer bytes, kind: 0 cmp, 1 test, 2 adc, 3 sbb)
+        let producers: [(&str, &[u8], u8); 4] = [
+            ("cmp", &[0x39, 0xD8], 0),
+            ("test", &[0x85, 0xD8], 1),
+            ("adc", &[0x11, 0xD8], 2),
+            ("sbb", &[0x19, 0xD8], 3),
+        ];
+        let vals: [u64; 16] = [
+            0, 1, 2, 3, 7, 0x0f, 0x10, 0x7f, 0x80, 0xff, 0x100, 0x7fff_ffff, 0x8000_0000,
+            0x8000_0001, 0xffff_fffe, 0xffff_ffff,
+        ];
+        let mut checked = 0u64;
+        for (pname, pbytes, kind) in producers {
+            let cins: &[u64] = if kind >= 2 { &[0, 1] } else { &[1] };
+            for &cin in cins {
+                for cc in 0u8..16 {
+                    // Consumer shapes; `fused` variants kill flags right
+                    // after the consumer so fusion may fire.
+                    for fused in [true, false] {
+                        // SETcc cl; movzx ecx, cl; [xor edx, edx]; ret
+                        let mut set_code = pbytes.to_vec();
+                        set_code.extend_from_slice(&[0x0F, 0x90 + cc, 0xC1, 0x0F, 0xB6, 0xC9]);
+                        if fused {
+                            set_code.extend_from_slice(&[0x31, 0xD2]);
+                        }
+                        set_code.push(0xC3);
+                        // CMOVcc ecx, edx; [xor esi, esi]; ret
+                        let mut cmov_code = pbytes.to_vec();
+                        cmov_code.extend_from_slice(&[0x0F, 0x40 + cc, 0xCA]);
+                        if fused {
+                            cmov_code.extend_from_slice(&[0x31, 0xF6]);
+                        }
+                        cmov_code.push(0xC3);
+                        // Jcc taken; fall: [xor ecx,ecx;] mov ecx,10; ret
+                        //              taken: [xor edx,edx;] mov ecx,20; ret
+                        let fall: &[u8] = if fused {
+                            &[0x31, 0xC9, 0xB9, 10, 0, 0, 0, 0xC3]
+                        } else {
+                            &[0xB9, 10, 0, 0, 0, 0xC3]
+                        };
+                        let taken: &[u8] = if fused {
+                            &[0x31, 0xD2, 0xB9, 20, 0, 0, 0, 0xC3]
+                        } else {
+                            &[0xB9, 20, 0, 0, 0, 0xC3]
+                        };
+                        let mut jcc_code = pbytes.to_vec();
+                        jcc_code.extend_from_slice(&[0x70 + cc, fall.len() as u8]);
+                        jcc_code.extend_from_slice(fall);
+                        jcc_code.extend_from_slice(taken);
+
+                        let (_a1, set_fn) = compile_snippet_host(&set_code);
+                        let (_a2, cmov_fn) = compile_snippet_host(&cmov_code);
+                        let (_a3, jcc_fn) = compile_snippet_host(&jcc_code);
+
+                        for &a in &vals {
+                            for &b in &[0u64, 1, 0x10, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, a] {
+                                let (res, flags) = match kind {
+                                    0 => ref_sub(a, b, 0, 4),
+                                    1 => (a & b, ref_logic(a & b, 4)),
+                                    2 => ref_add(a, b, cin, 4),
+                                    _ => ref_sub(a, b, cin, 4),
+                                };
+                                let want = ref_cc(cc, flags);
+                                let entry = if cin != 0 {
+                                    FLAG_ARITH
+                                } else {
+                                    FLAG_ARITH & !FLAG_CF
+                                };
+                                let ctx = format!(
+                                    "{pname} cc{cc} fused={fused} a={a:#x} b={b:#x} cin={cin}"
+                                );
+                                let c = run_compiled(set_fn, |c| {
+                                    c.r[0] = a;
+                                    c.r[3] = b;
+                                    c.r[1] = 0xFFFF_FFFF_FFFF_FFFF;
+                                    c.flags = entry;
+                                });
+                                assert_eq!(c.r[1], u64::from(want), "setcc {ctx}");
+                                if kind >= 2 {
+                                    assert_eq!(c.r[0], res, "setcc {ctx}: producer result");
+                                }
+                                let c = run_compiled(cmov_fn, |c| {
+                                    c.r[0] = a;
+                                    c.r[3] = b;
+                                    c.r[1] = 111;
+                                    c.r[2] = 222;
+                                    c.flags = entry;
+                                });
+                                assert_eq!(
+                                    c.r[1],
+                                    if want { 222 } else { 111 },
+                                    "cmovcc {ctx}"
+                                );
+                                if kind >= 2 {
+                                    assert_eq!(c.r[0], res, "cmovcc {ctx}: producer result");
+                                }
+                                let c = run_compiled(jcc_fn, |c| {
+                                    c.r[0] = a;
+                                    c.r[3] = b;
+                                    c.r[1] = 999;
+                                    c.flags = entry;
+                                });
+                                assert_eq!(
+                                    c.r[1],
+                                    if want { 20 } else { 10 },
+                                    "jcc {ctx}"
+                                );
+                                checked += 3;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 20_000, "cc equivalence sweep too small: {checked}");
     }
 }

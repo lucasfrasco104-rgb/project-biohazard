@@ -230,10 +230,19 @@ void hp_savecache_fill(const char *key, const uint8_t *data, size_t len,
     if (!drop) {
         /* Evict LRU entries until the new one fits budget + slot count. */
         for (;;) {
+            /* Scan ALL slots: stopping at the first free slot left
+             * lru=-1 when the hole sat before every occupied slot
+             * (e.g. slot 0 invalidated), so a fill that only needed
+             * one eviction to fit the budget was dropped as "no
+             * slot" -- and the LRU victim was only the oldest among
+             * the slots before the hole, not the true LRU. */
             int free_slot = -1, lru = -1;
             for (int i = 0; i < SAVE_SLOTS; i++) {
-                if (!g_save[i].key) { free_slot = i; break; }
-                if (lru < 0 || g_save[i].tick < g_save[lru].tick) lru = i;
+                if (!g_save[i].key) {
+                    if (free_slot < 0) free_slot = i;
+                } else if (lru < 0 || g_save[i].tick < g_save[lru].tick) {
+                    lru = i;
+                }
             }
             if (free_slot >= 0 && g_save_bytes + len <= cfg->save_budget) {
                 g_save[free_slot].key = kcopy;

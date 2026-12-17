@@ -1356,9 +1356,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * error in log): dxvk.useEarlyDiscard=True and
      * d3d11.floatControls=False were both emitted, neither proven
      * guilty. One default at a time (owner request 2026-12-17):
-     * floatControls flips first, useEarlyDiscard stays A/B only
-     * (HP_DXVK_USE_EARLY_DISCARD=0 emits False in the Mali 2.6.9 +
-     * 1.10.3 blocks below; unset/empty/anything else keeps True).
+     * floatControls flipped first (True on Mali, below) and the
+     * on-phone test still showed blown-white foliage/sky with
+     * floatControls=True confirmed in the log, so that hypothesis
+     * alone did not resolve it. Next single step: the Mali default
+     * for useEarlyDiscard flips to False. Hypothesis only, unproven:
+     * the early-discard path may interact badly with PanVK/TBDR in
+     * the foliage/sky passes; only the same-scene phone test decides. Explicit env still wins both
+     * ways (HP_DXVK_USE_EARLY_DISCARD=1 restores True on Mali, =0
+     * forces False); unset/empty uses the Mali=False / non-Mali=True
+     * default, so non-Mali behaviour is unchanged. Emitted in the
+     * Mali 2.6.9 + 1.10.3 blocks below. Possible cost: losing the
+     * early-discard optimization may cost some GPU time on Mali --
+     * no FPS gain or loss is claimed either way.
      *
      * floatControls evidence: the proven guard is Qualcomm-proprietary
      * only -- prepare.py/prepare_1103.py patch DXVK so floatControls
@@ -1380,7 +1390,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * floatControls patch at all, so on the 2.6.9 play backend the
      * conf value below is the only control. */
     const char *ued_env = getenv("HP_DXVK_USE_EARLY_DISCARD");
-    int use_early_discard = !(ued_env && *ued_env && atoi(ued_env) == 0);
+    int use_early_discard = (ued_env && *ued_env)
+        ? (atoi(ued_env) != 0)
+        : !is_mali_gpu;
     const char *fc_env = getenv("HP_DXVK_FLOAT_CONTROLS");
     int float_controls = is_mali_gpu
         && !(fc_env && *fc_env && atoi(fc_env) == 0);

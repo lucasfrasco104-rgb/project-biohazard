@@ -223,3 +223,243 @@ CI): gameplay com imagem, abrir Quick Menu, tocar Captura de tela,
 confirmar toast + PNG em `Pictures/RE7Recomp` sem HUD/overlay; no
 log, `[tela-preta] suspects effective:` tudo 0 e
 `floatControls=True`.
+
+## Frente 1 (2026-12-17, pós-0.5.19) — useEarlyDiscard default Mali=False
+
+Contexto: 0.5.19-exp/code 60 no celular — imagem normal (tela preta
+resolvida), 30 fps no início caindo p/ 9–17 em área pesada, mas
+folhagem/céu branco estourado **persiste** com
+`d3d11.floatControls=True` confirmado no log. Logo, floatControls
+sozinho não resolveu; próximo passo um-por-vez é o outro suspeito
+do conf.
+
+- **Hipótese (não provada):** o caminho de early discard do DXVK
+  pode interagir mal com PanVK/TBDR nos passes de folhagem/céu.
+  Nenhuma promessa de que resolve — só o teste do Eai prova.
+- **Mudança (mínima, `android/native/android_main.c`):** o conf é
+  gerado só ali (`gfx/dxvk/prepare.py` não tem useEarlyDiscard).
+  Default sem env: Mali emite `dxvk.useEarlyDiscard = False`
+  (blocos Mali 2.6.9 e 1.10.3); não-Mali continua `True`, idêntico
+  a antes. Env explícito continua mandando nos dois sentidos.
+- **Reverter:** `HP_DXVK_USE_EARLY_DISCARD=1` via
+  `debug.re7recomp.env` volta a emitir `True` no Mali;
+  `=0` força `False` em qualquer GPU.
+- **Risco honesto:** perder a otimização de early discard pode
+  custar tempo de GPU no Mali (FPS pode cair um pouco); nenhum
+  ganho/perda de FPS é afirmado. Se o branco persistir, hipótese
+  descartada e o próximo item é outro — não empilhar mudanças.
+- **Teste essencial no celular (um só, após revisão+bump+CI):**
+  mesma cena floresta/portão da foto do branco, tirar foto
+  comparável e mandar o log; conferir
+  `[dxvk] conf: ... floatControls=True useEarlyDiscard=False`.
+  Branco sumiu = hipótese confirmada; persistiu = descartada.
+- Testes locais: harness host do parse (`-Wall -Wextra -Werror`)
+  OK — Mali sem env/vazio→False, `=1`/`=2`→True, `=0`→False;
+  não-Mali inalterado em todos os casos. `git diff --check`
+  limpo, `python3 tools/audit_clean_tree.py` PASS. Sem SDK
+  Android local: compile C é CI após revisão. Sem push, sem bump
+  (versão continua 0.5.19-exp/code 60 neste commit local).
+  ResizeBuffers/swapchain/resolução/`re7.exe` intocados; VRAM
+  1800, GPL off/`gplAsyncCache=False`, `minSwapchainLatency=False`,
+  ADPF, MP4 e `mali_crash_log.txt` intactos; 4 suspeitas da tela
+  preta continuam desligadas; cache v5 não apagado.
+
+## Viabilidade TBDR/SPIR-V (2026-12-17, auditoria — sem mudança de código)
+
+Pergunta: existe onde patchar shader/SPIR-V do DXVK neste repo, ou
+só `dxvk.conf`/`prepare.py`? Resposta com evidência na árvore:
+
+- **Fonte DXVK não está no repo.** `third_party` é symlink rastreado
+  p/ a máquina do autor original (`/home/xhyn/...`, dangling aqui),
+  está no `.gitignore`, e nenhum `.glsl/.frag/.vert/.comp/.hlsl/.spv`
+  é rastreado (210 arquivos). `tools/fetch_deps.sh` clona as fontes
+  pinadas no build: dxvk-native `native-1.9.2b`, dxvk-gplall
+  `e9a8af02` (2.6.9), DXVK 1.10.3 `e4fd5e9e`. Sem `third_party/` nem
+  `build/` locais neste clone: nenhum padrão novo de patch pode ser
+  verificado contra a fonte pinada aqui.
+- **Mas existe rota de patch estabelecida:** `gfx/dxvk/prepare.py`
+  (2068 linhas, 1.9.2), `prepare_1103.py` (2549) e `prepare_269.py`
+  (610) fazem `replace()` de strings sobre a cópia da fonte externa
+  em tempo de build, com falha dura se o padrão não casar;
+  `gfx/dxvk/shaders.py` compila os GLSL built-in p/ SPIR-V. Ou seja:
+  patchar DXVK é viável **via prepare_*.py**, nunca em binário.
+- **SPIR-V dos shaders do jogo:** nenhum prepare toca `src/dxbc/` nem
+  `src/spirv/` (grep zero nos três) — a tradução DXBC→SPIR-V em
+  runtime é a do DXVK pinado, intocada. Patch aí seria trabalho novo
+  de tradutor, sem fonte local p/ verificar: inviável nesta sessão,
+  não inventado.
+- **TBDR já existe — mas não no backend de jogo.** `prepare.py` e
+  `prepare_1103.py` já têm os patches TBDR (`HP_DXVK_TBDR_OPT`:
+  storeOp NONE em depth read-only, `LOAD_OP_DONT_CARE` fullscreen
+  opaco, subpass dependency; `HP_DXVK_RP_OPT`,
+  `HP_DXVK_IMPLICIT_FLUSH`). `prepare_269.py` tem **zero**
+  TBDR/renderpass/storeOp — e 2.6.9 é o backend de jogo no Mali.
+  Além disso, TBDR Safe default ON (`android_main.c`:1226-1235)
+  força `HP_DXVK_TBDR_OPT=0`/`RP_OPT=0`, então mesmo em
+  1.9.2/1.10.3 os patches nascem desligados. Portar TBDR p/ o
+  2.6.9 (era dynamic rendering, arquitetura diferente) exige a
+  fonte pinada local + revisão própria: item futuro nomeado, não
+  chute cego — um `replace()` sem verificar o padrão derruba o CI
+  ou, pior, casa no lugar errado.
+- **Chaves conf sugeridas: todas já emitidas** (`android_main.c`):
+  `d3d11.relaxedBarriers=True` default com kill-switch
+  `HP_DXVK_RELAXED_BARRIERS=0` e `d3d11.maxTessFactor=8` no bloco
+  comum (todos os backends); `d3d11.zeroWorkgroupMemory=False` e
+  `d3d11.samplerLodBias=0.50` (env `HP_DXVK_SAMPLER_LOD_BIAS`) no
+  bloco Mali 2.6.9. Nada defensável p/ mudar: nenhum default novo
+  sem evidência de log, e o teste da hipótese `useEarlyDiscard`
+  (item anterior) ainda está pendente — mudar outro default agora
+  confundiria esse teste (um por vez).
+- **Conclusão:** auditoria apenas, zero mudança de código/conf.
+  Próximo passo TBDR real, se o Eai quiser: sessão própria com
+  `fetch_deps.sh` rodado (fonte 2.6.9 local), portar um patch TBDR
+  por vez p/ `prepare_269.py` atrás de env default desligado,
+  revisão do segundo agente, teste essencial no celular. Sem
+  promessa de FPS/visual. Regras mantidas: ResizeBuffers/swapchain/
+  resolução/`re7.exe` intocados; VRAM 1800, GPL off,
+  `gplAsyncCache=False`, `minSwapchainLatency=False`, ADPF, MP4 e
+  `mali_crash_log.txt` intactos; 4 suspeitas da tela preta
+  desligadas; cache v5 não apagado; sem bump (0.5.19-exp/code 60).
+
+## JIT profundo seguro (2026-12-17, um item — equivalência de flags, sem religar suspeita)
+
+Auditoria de `jit/` (lowering, DFE/flags, direct-link), estado
+0.5.19-exp/code 60 + `0db4d43` + `c195bc7`:
+
+- **JIT-deep continua desligado por padrão**: `jit_deep_enabled()`
+  (`jit/src/lower.rs:116`) só liga com `W64_JIT_DEEP=1`; direct-link
+  idem (`jit/src/arena.rs:28`, ainda exige deep). Cache v8 com
+  marcador `d1` p/ sessão deep (`jit/src/cache.rs:52,64`), v5 só
+  migra, v6/v7 nunca carregam. Nada religado neste item.
+- **DFE básica (default)**: `compute_live_flags`
+  (`jit/src/lower.rs:563`) trata CALL/RET/indirect/tail como barreira
+  (flags vivas na fronteira, lição da tela preta 0.5.15); produtores
+  gated por padrão são ADD/SUB/CMP/TEST/AND/OR/XOR/INC/DEC/NEG/
+  shifts/BT*/BSF/BSR/TZCNT/LZCNT/COMISS/UCOMISS (`lower.rs:128`).
+  ADC/SBB/MUL/CLC/STC/CMC/PTEST/SHLD/SHRD/RCL/RCR só entram no
+  gating sob deep; fora dele `flag_live` (`lower.rs:1613`) define a
+  flag var incondicionalmente. Ressalva honesta: ZF/SF/PF/OF/AF de
+  ADC/SBB passam por `set_add/sub_flags` (`lower.rs:1662,1707`), que
+  lê `cur_live_flags` direto — ou seja, essas bits já são
+  DFE-gated no default; só o CF de ADC/SBB é incondicional fora do
+  deep. A equivalência abaixo cobre exatamente esse caminho.
+- **Fusão CMP/TEST+Jcc/CMOVcc/SETcc** (`try_lower_fused_cmp_test`,
+  `lower.rs:2034`): só dispara com flags mortas após o consumidor.
+  P/ Jcc isso exige os **dois** sucessores matarem flags antes de
+  CALL/RET — o teste antigo de branch (`mov;ret` nos dois lados)
+  rodava o caminho **não-fundido** sem dizer. Cc suportados: CMP
+  {2–7,12–15}, TEST {0–9,12–15}; OF/SF/PF após CMP e PF após TEST
+  caem p/ `eval_cc` (`lower.rs:1751`). Estender a fusão mudaria o
+  lowering default com o culpado da tela preta ainda não isolado:
+  **não feito** — vira candidato só após bisect isolar o culpado.
+- **Boot/`jit_init`**: pular SHA/verificação de cache sem prova de
+  segurança foi recusado (regra do item); nenhuma otimização de boot
+  defensável encontrada sem enfraquecer verificação.
+
+Item implementado (só teste, zero mudança de codegen/default —
+diff inteiro dentro de `mod tests` em `jit/src/lower.rs`):
+
+- Modelo de referência independente (overflow por faixa sinalizada
+  i128, carry/borrow u128, PF/AF pela definição) — não espelha as
+  fórmulas do lowering, p/ um bug de fórmula não concordar consigo.
+- `test_flag_equivalence_arith_adc_sbb`: ADD/ADC/SUB/SBB/CMP/AND/
+  OR/XOR/TEST × larguras 1/2/4/8 × pares de valores de borda
+  (0, 1, 0x0f/0x10, 0x7f/0x80, sign−1/sign/sign+1, mask−1/mask),
+  ADC/SBB com carry-in 0 e 1, flags de entrada todas setadas
+  (produtor que esquecer um bit é pego no flush do RET), writeback
+  e preservação de bits altos conferidos; INC/DEC (CF preservado) e
+  NEG nas 4 larguras; cadeia ADC/SBB 32+32 (CF exato entre metades,
+  flags finais da metade alta) com 512 vetores/cadeia.
+  Total: 19.236 execuções.
+- `test_flag_equivalence_cc_setcc_cmov_jcc`: 16 cc × SETcc/CMOVcc/
+  Jcc × produtores CMP/TEST/ADC/SBB (carry-in 0/1) × caminho fundido
+  (flags mortas após consumidor; Jcc com os dois sucessores matando
+  flags) e não-fundido (flags vivas até o RET). Total: 64.512
+  conferências. Fusão confirmada empiricamente por instrumentação
+  temporária (removida): dispara 1× por shape exatamente nos cc
+  suportados acima, nunca p/ ADC/SBB com deep desligado, nunca na
+  variante não-fundida. Mutação temporária em `eval_cc` (BE: OR→AND)
+  fez o teste falhar — teste não é vácuo (mutação revertida).
+- AF após AND/OR/XOR/TEST é indefinido na arquitetura: mascarado
+  fora da comparação (não codifica comportamento indefinido).
+
+Verificação local: `cargo test` em `jit/` **43 passed, 0 failed**
+(41 antes + 2 novos; suíte ~5,8 s), `tools/audit_clean_tree.py` e
+`git diff --check` limpos (ver commit). Sem promessa de FPS: ganho
+deste item é rede de segurança p/ o bisect futuro — quando uma
+suspeita for religada **uma por vez** (`W64_JIT_DEEP=1` já existe
+como env de bisect, cache `d1` separado), esta equivalência é o
+gate local que o lowering religado precisa continuar passando.
+Diagnóstico extra já rodado aqui: os 2 testes também passam com
+`W64_JIT_DEEP=1` no host — isso **não** prova o deep seguro no
+aparelho (shapes limitados; direct-link, cache e as outras
+suspeitas fora do escopo), só mostra que estes produtores/cc não
+são onde o deep diverge nestes vetores. Regras mantidas: ResizeBuffers/swapchain/
+resolução/SurfaceView e `re7.exe` intocados; VRAM 1800, GPL off,
+`gplAsyncCache=False`, `minSwapchainLatency=False`, ADPF, MP4 e
+`mali_crash_log.txt` intactos; 4 suspeitas desligadas; cache v5
+não apagado; sem bump/push neste item.
+
+## IO/memória seguro (2026-12-17, um item — correção pontual no save memcache, sem religar suspeita)
+
+Auditoria do existente (nada refeito):
+
+- **io-cache** (`runtime/src/io_cache.c`): save memcache + .pak block
+  LRU, geração anti-race, dedup full-set, `valid_len` parcial que
+  cresce, invalidação por mutação com dev/ino capturado. Continua
+  **desligado por padrão no aparelho**: `black_screen_suspects_defaults()`
+  em `android/native/android_main.c:402-411` faz
+  `setenv("HP_IO_CACHE","0",0)` (bisect religa um por vez via
+  `debug.re7recomp.env`). Este item **não** muda default nenhum.
+- **dircache** (`runtime/src/hp_wave13.h`, impl. atrás de
+  `HP_W13_CACHE_IMPL`): stat/lstat + listings com TTL, geração,
+  tombstones. Também desligado por padrão (`HP_DIRCACHE=0`, mesma
+  função). Observação de auditoria, **não corrigida** (suspeita
+  guest-visible, fora do escopo seguro): o insert de listing
+  (`hp_wave13.h`, busca de slot em `hp_w13_list_snapshot`) para no
+  primeiro slot inválido sem procurar um slot existente do mesmo
+  diretório depois dele — pode duplicar a listing; a cópia nova fica
+  em índice menor e é a servida, a sombra expira antes e a
+  invalidação limpa as duas, então o efeito é só desperdício de
+  slot. Candidato p/ quando o bisect liberar o dircache.
+- **memshed** (`runtime/src/hp_wave3.h:186-255`): histerese
+  12%/18%, 2 amostras, 1 passo/2 s, máx. 3 passos/episódio, entrada
+  desconhecida (>100%) nunca sheda, reset no pause (0.5.19,
+  `621c727`). Sem defeito defensável encontrado; não mexido.
+- **dynprio** (`runtime/src/k32_sync.c:1504+`): histerese já
+  corrigida na fila 0.5.19 (`ef7a20e`); não refeito.
+
+Defeito encontrado e corrigido (save memcache, só afeta quem religa
+`HP_IO_CACHE=1` no bisect — no default atual o código nem roda):
+
+- O scan de evicção em `hp_savecache_fill` parava no primeiro slot
+  livre (`break`), então o LRU só era calculado entre os slots
+  anteriores ao buraco. Com o slot 0 invalidado (ex.: escrita de
+  save) e os demais ocupados, um fill que só precisava de **uma**
+  evicção p/ caber no budget era descartado como `"no slot"`
+  (`fill-dropped` no log) — o save voltava a cruzar o FUSE a cada
+  leitura até um fill qualquer cair por acaso. E quando havia
+  vítima, era a mais velha só entre os slots antes do buraco, não
+  o LRU real.
+- Correção (`runtime/src/io_cache.c:233-246`): scan completo dos 4
+  slots, primeiro livre + LRU verdadeiro, sem mudar budget, slots,
+  geração, kill-switches (`HP_IO_CACHE`/`HP_SAVE_MEMCACHE`/
+  `HP_SAVE_MEMCACHE_MB`) nem o caminho desligado.
+- Teste falha-antes/passa-depois (`tools/test_io_cache.c:142`,
+  modo `lru`, budget 1 MiB): A=100 KiB slot 0, B/C=400, D=100;
+  invalida A; fill E=400 KiB exige evictar B (LRU). Antes:
+  `fill-dropped data204.bin reason=no slot` + assert. Depois: E
+  presente, B evictado, C/D intactos.
+
+Verificação local: `tools/test_io_cache.c` compilado com
+`-Wall -Wextra` e rodado em todos os modos (default, `lru`,
+`paksmall`, `saveoff`, `pakoff`, `smallbudget`, `lograte`,
+`HP_IO_CACHE=0`) — todos OK; `tools/test_wave13.c` e
+`tools/test_wave3.c` (ASan/UBSan) — OK. Sem promessa de FPS: no
+default atual (io-cache desligado) o ganho é zero; o valor é o
+bisect futuro religar um cache que não perde fill à toa. Regras
+mantidas: ResizeBuffers/swapchain/resolução/SurfaceView e `re7.exe`
+intocados; VRAM 1800, GPL off, `gplAsyncCache=False`,
+`minSwapchainLatency=False`, ADPF, MP4 e `mali_crash_log.txt`
+intactos; 4 suspeitas desligadas; cache v5 não apagado; sem
+bump/push neste item.

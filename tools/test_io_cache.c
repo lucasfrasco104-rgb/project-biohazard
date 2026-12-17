@@ -132,6 +132,52 @@ static void test_save_lru(void)
     puts("save lru ok");
 }
 
+/* Eviction with a hole before the occupied slots (lru child mode,
+ * HP_SAVE_MEMCACHE_MB=1): invalidate the slot-0 entry, then fill a
+ * file that only fits after evicting the LRU entry. The old scan
+ * stopped at the first free slot, never computed an LRU victim, and
+ * dropped the fill as "no slot" even though B/C/D were evictable --
+ * the save then re-crossed FUSE on every read until some unrelated
+ * fill happened to land. */
+static void test_save_evict_after_invalidate(void)
+{
+    /* Start from an empty cache regardless of earlier tests. */
+    char key[128];
+    for (int i = 0; i < 4; i++) {
+        snprintf(key, sizeof key, "/tmp/steam_saves/data10%d.bin", i);
+        hp_savecache_invalidate(key, "test-evict-reset");
+    }
+    static uint8_t small[100 * 1024], big[400 * 1024], out[16];
+    uint32_t got = 0;
+    fill_pattern(small, sizeof small, 3);
+    fill_pattern(big, sizeof big, 9);
+    /* A=100 KiB (slot 0), B=400, C=400, D=100: 1000 KiB of 1 MiB. */
+    hp_savecache_fill("/tmp/steam_saves/data200.bin", small, sizeof small,
+                      hp_savecache_generation());
+    hp_savecache_fill("/tmp/steam_saves/data201.bin", big, sizeof big,
+                      hp_savecache_generation());
+    hp_savecache_fill("/tmp/steam_saves/data202.bin", big, sizeof big,
+                      hp_savecache_generation());
+    hp_savecache_fill("/tmp/steam_saves/data203.bin", small, sizeof small,
+                      hp_savecache_generation());
+    /* Punch the hole at slot 0; 900 KiB remain cached. */
+    hp_savecache_invalidate("/tmp/steam_saves/data200.bin", "test-hole");
+    /* E=400 KiB needs one eviction (900+400 > 1024): LRU victim is B
+     * (oldest tick; no get() touched B/C/D since their fills). */
+    hp_savecache_fill("/tmp/steam_saves/data204.bin", big, sizeof big,
+                      hp_savecache_generation());
+    assert(hp_savecache_get("/tmp/steam_saves/data204.bin", 0, out, 16,
+                            &got));
+    assert(got == 16 && !memcmp(out, big, 16));
+    assert(!hp_savecache_get("/tmp/steam_saves/data201.bin", 0, out, 16,
+                             &got));
+    assert(hp_savecache_get("/tmp/steam_saves/data202.bin", 0, out, 16,
+                            &got));
+    assert(hp_savecache_get("/tmp/steam_saves/data203.bin", 0, out, 16,
+                            &got));
+    puts("save evict-after-invalidate ok");
+}
+
 static int make_pak(char *path, size_t cap, size_t size, uint8_t seed)
 {
     snprintf(path, cap, "/tmp/io_cache_test_%d.pak", (int)getpid());
@@ -627,6 +673,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "lru")) {
         /* Env was set by the parent invocation before exec. */
         test_save_lru();
+        test_save_evict_after_invalidate();
         hp_io_cache_log_summary("test-lru");
         return 0;
     }
