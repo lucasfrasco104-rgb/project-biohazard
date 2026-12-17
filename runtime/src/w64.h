@@ -251,10 +251,14 @@ void w64_thread_affinity_pref(int big_pref, const char *role);
  * workers (children of those threads) on the preferred mask. */
 void w64_thread_affinity_reset(void);
 
-/* Wave2 item 6 (k32_sync.c): dynamic guest-worker priority. The phase
- * feed is the existing ~2 s presents/paused signal; protect_self marks
- * game-main / present-submit as never demoted. HP_DYNPRIO=0 disables
- * (previous SetThreadPriority-only behaviour). */
+/* Wave2 item 6 (k32_sync.c): dynamic guest-worker priority. Demotion
+ * is OFF by default (0.5.22 log: 25 workers demoted, fps 20 -> ~6-8,
+ * priority inversion vs game-main's synchronous frame-end wait):
+ * protect-only registry/restore, protect_self marks game-main /
+ * present-submit as never demoted (their pref=big affinity above is
+ * separate and unchanged). HP_DYNPRIO=1 re-enables demotion for
+ * bisect; HP_DYNPRIO=0 disables the registry (previous
+ * SetThreadPriority-only behaviour). */
 void w64_dynprio_note(unsigned long long presents, int paused);
 void w64_dynprio_protect_self(const char *role);
 /* Wave9 item 6 (hp_wave9.c): adaptive spacing of secondary telemetry

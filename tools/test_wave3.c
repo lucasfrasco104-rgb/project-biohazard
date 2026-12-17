@@ -67,48 +67,78 @@ static void test_memshed(void)
     const unsigned lo = HP_MEMSHED_LOW_PCT_DEFAULT;
     const unsigned hi = HP_MEMSHED_HIGH_PCT_DEFAULT;
     /* Healthy: nothing. */
-    CHECK(hp_memshed_feed(&s, 0, 50, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 0, 50, lo, hi, 1) == 0);
     /* One low sample: not yet (transient guard). */
-    CHECK(hp_memshed_feed(&s, 2000, 5, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 2000, 5, lo, hi, 1) == 0);
     /* Recovery resets the streak. */
-    CHECK(hp_memshed_feed(&s, 4000, 50, lo, hi) == 0);
-    CHECK(hp_memshed_feed(&s, 6000, 5, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 4000, 50, lo, hi, 1) == 0);
+    CHECK(hp_memshed_feed(&s, 6000, 5, lo, hi, 1) == 0);
     /* Second consecutive low: episode starts, step 1 now. */
-    CHECK(hp_memshed_feed(&s, 8000, 5, lo, hi) == 1);
+    CHECK(hp_memshed_feed(&s, 8000, 5, lo, hi, 1) == 1);
     CHECK(s.episodes == 1);
     /* Too soon for step 2 (gradual: one step per tick). */
-    CHECK(hp_memshed_feed(&s, 9000, 5, lo, hi) == 0);
-    CHECK(hp_memshed_feed(&s, 10000, 5, lo, hi) == 2);
-    CHECK(hp_memshed_feed(&s, 12000, 5, lo, hi) == 3);
+    CHECK(hp_memshed_feed(&s, 9000, 5, lo, hi, 1) == 0);
+    CHECK(hp_memshed_feed(&s, 10000, 5, lo, hi, 1) == 2);
+    CHECK(hp_memshed_feed(&s, 12000, 5, lo, hi, 1) == 3);
     /* Steps exhausted: no repeat within the episode. */
-    CHECK(hp_memshed_feed(&s, 14000, 5, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 14000, 5, lo, hi, 1) == 0);
     /* Hysteresis: between low and high stays in pressure, no steps. */
-    CHECK(hp_memshed_feed(&s, 16000, (lo + hi) / 2, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 16000, (lo + hi) / 2, lo, hi, 1) == 0);
     CHECK(s.in_pressure == 1);
     /* Above high: episode ends. */
-    CHECK(hp_memshed_feed(&s, 18000, hi + 5, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 18000, hi + 5, lo, hi, 1) == 0);
     CHECK(s.in_pressure == 0);
     /* New episode can shed again from step 1. */
-    CHECK(hp_memshed_feed(&s, 20000, 5, lo, hi) == 0);
-    CHECK(hp_memshed_feed(&s, 22000, 5, lo, hi) == 1);
+    CHECK(hp_memshed_feed(&s, 20000, 5, lo, hi, 1) == 0);
+    CHECK(hp_memshed_feed(&s, 22000, 5, lo, hi, 1) == 1);
     CHECK(s.episodes == 2);
     /* Unknown input never sheds and does not break state. */
-    CHECK(hp_memshed_feed(&s, 24000, 101, lo, hi) == 0);
+    CHECK(hp_memshed_feed(&s, 24000, 101, lo, hi, 1) == 0);
     /* Pause reset: stale streak/episode must not shed (or block
      * shedding) after resume; pressure re-proves from fresh samples
      * and sheds gradually from step 1, telemetry preserved. */
     hp_memshed_reset(&s);
     CHECK(s.in_pressure == 0 && s.low_streak == 0 && s.steps_done == 0);
     CHECK(s.episodes == 2 && s.steps_total > 0);
-    CHECK(hp_memshed_feed(&s, 26000, 5, lo, hi) == 0);  /* 1st fresh low */
-    CHECK(hp_memshed_feed(&s, 28000, 5, lo, hi) == 1);  /* 2nd: step 1 */
+    CHECK(hp_memshed_feed(&s, 26000, 5, lo, hi, 1) == 0);  /* 1st fresh low */
+    CHECK(hp_memshed_feed(&s, 28000, 5, lo, hi, 1) == 1);  /* 2nd: step 1 */
     CHECK(s.episodes == 3);
+    /* Sustained pressure re-arm: steps exhausted but availability
+     * still below low after HP_MEMSHED_REARM_MS -> shed again from
+     * step 1 (refilled buffers); before that, and in the hysteresis
+     * band, no repeat. Fresh state machine for clean timestamps. */
+    hp_memshed_t s3;
+    hp_memshed_init(&s3);
+    CHECK(hp_memshed_feed(&s3, 0, 5, lo, hi, 1) == 0);
+    CHECK(hp_memshed_feed(&s3, 2000, 5, lo, hi, 1) == 1);
+    CHECK(hp_memshed_feed(&s3, 4000, 5, lo, hi, 1) == 2);
+    CHECK(hp_memshed_feed(&s3, 6000, 5, lo, hi, 1) == 3);
+    CHECK(hp_memshed_feed(&s3, 6000 + HP_MEMSHED_REARM_MS - 2000, 5, lo, hi, 1) == 0);
+    /* Hysteresis band does not re-arm even after the interval. */
+    CHECK(hp_memshed_feed(&s3, 6000 + HP_MEMSHED_REARM_MS, (lo + hi) / 2, lo, hi, 1) == 0);
+    CHECK(hp_memshed_feed(&s3, 8000 + HP_MEMSHED_REARM_MS, 5, lo, hi, 1) == 1);
+    CHECK(s3.in_pressure == 1 && s3.episodes == 1);
+    /* rearm_on=0 (HP_MEMSHED_REAL=0 bisect): sustained pressure
+     * never re-arms -- old steps once per episode, even long past
+     * the re-arm interval; recovery + new episode still works. */
+    hp_memshed_t s4;
+    hp_memshed_init(&s4);
+    CHECK(hp_memshed_feed(&s4, 0, 5, lo, hi, 0) == 0);
+    CHECK(hp_memshed_feed(&s4, 2000, 5, lo, hi, 0) == 1);
+    CHECK(hp_memshed_feed(&s4, 4000, 5, lo, hi, 0) == 2);
+    CHECK(hp_memshed_feed(&s4, 6000, 5, lo, hi, 0) == 3);
+    CHECK(hp_memshed_feed(&s4, 6000 + HP_MEMSHED_REARM_MS * 4, 5, lo, hi, 0) == 0);
+    CHECK(s4.in_pressure == 1 && s4.steps_done == HP_MEMSHED_STEPS);
+    CHECK(hp_memshed_feed(&s4, 8000 + HP_MEMSHED_REARM_MS * 4, hi + 5, lo, hi, 0) == 0);
+    CHECK(s4.in_pressure == 0);
+    CHECK(hp_memshed_feed(&s4, 10000 + HP_MEMSHED_REARM_MS * 4, 5, lo, hi, 0) == 0);
+    CHECK(hp_memshed_feed(&s4, 12000 + HP_MEMSHED_REARM_MS * 4, 5, lo, hi, 0) == 1);
     /* Degenerate thresholds are repaired (high = low+1). */
     hp_memshed_t s2;
     hp_memshed_init(&s2);
-    CHECK(hp_memshed_feed(&s2, 0, 5, 12, 12) == 0);
-    CHECK(hp_memshed_feed(&s2, 2000, 5, 12, 12) == 1);
-    CHECK(hp_memshed_feed(&s2, 4000, 50, 12, 12) == 0);
+    CHECK(hp_memshed_feed(&s2, 0, 5, 12, 12, 1) == 0);
+    CHECK(hp_memshed_feed(&s2, 2000, 5, 12, 12, 1) == 1);
+    CHECK(hp_memshed_feed(&s2, 4000, 50, 12, 12, 1) == 0);
     CHECK(s2.in_pressure == 0);
 }
 

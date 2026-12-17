@@ -744,15 +744,22 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 Uri singleFileUri = data.getData();
 
                 if (singleFileUri == null) {
-                    /* Use Intent.getClipData to get multiple choices */
+                    /* Use Intent.getClipData to get multiple choices.
+                     * A cancelled picker can deliver a non-null
+                     * empty Intent (no data, no ClipData): that is
+                     * a cancel, not a crash. Items without a Uri
+                     * are skipped instead of NPE'ing. */
                     ClipData clipData = data.getClipData();
-                    assert clipData != null;
-
-                    filelist = new String[clipData.getItemCount()];
-
-                    for (int i = 0; i < filelist.length; i++) {
-                        String uri = clipData.getItemAt(i).getUri().toString();
-                        filelist[i] = uri;
+                    if (clipData == null) {
+                        filelist = new String[0];
+                    } else {
+                        ArrayList<String> uris = new ArrayList<>();
+                        for (int i = 0; i < clipData.getItemCount(); i++) {
+                            ClipData.Item item = clipData.getItemAt(i);
+                            Uri uri = item != null ? item.getUri() : null;
+                            if (uri != null) uris.add(uri.toString());
+                        }
+                        filelist = uris.toArray(new String[0]);
                     }
                 } else {
                     /* Only one file is selected. */
@@ -1372,8 +1379,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             for (String key : bundle.keySet()) {
                 if (key.startsWith(prefix)) {
                     String name = key.substring(trimLength);
-                    String value = bundle.get(key).toString();
-                    nativeSetenv(name, value);
+                    Object raw = bundle.get(key);
+                    if (raw == null) continue;
+                    nativeSetenv(name, raw.toString());
                 }
             }
             /* environment variables set! */
@@ -1631,6 +1639,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     }
 
     protected void messageboxCreateAndShow(Bundle args) {
+        if (args == null) return;
 
         // TODO set values from "flags" to messagebox dialog
 
@@ -1685,13 +1694,18 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         int[] buttonFlags = args.getIntArray("buttonFlags");
         int[] buttonIds = args.getIntArray("buttonIds");
         String[] buttonTexts = args.getStringArray("buttonTexts");
+        if (buttonFlags == null) buttonFlags = new int[0];
+        if (buttonIds == null) buttonIds = new int[0];
+        if (buttonTexts == null) buttonTexts = new String[0];
 
         final SparseArray<Button> mapping = new SparseArray<Button>();
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.CENTER);
-        for (int i = 0; i < buttonTexts.length; ++i) {
+        int buttonCount = Math.min(buttonTexts.length,
+                Math.min(buttonIds.length, buttonFlags.length));
+        for (int i = 0; i < buttonCount; ++i) {
             Button button = new Button(this);
             final int id = buttonIds[i];
             button.setOnClickListener(new View.OnClickListener() {

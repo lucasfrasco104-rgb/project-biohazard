@@ -17,7 +17,7 @@ import java.util.Locale;
 /**
  * RE Engine (2017) touch gamepad overlay driving XInput pad 0 (Left Stick + Right Stick + D-Pad +
  * A/B/X/Y/LB/RB/LT/RT/LS/RS/Map/Start) + empty-screen drag look + Android Pointer Capture for
- * hardware mice + drag-to-customize touch layout + live non-focus-stealing Quick Settings Drawer.
+ * hardware mice + drag-to-customize touch layout + live non-focus-stealing Steam-Deck-style Quick Menu.
  */
 public class PadView extends View {
     static final int DPAD_UP = 0x1, DPAD_DOWN = 0x2, DPAD_LEFT = 0x4, DPAD_RIGHT = 0x8;
@@ -67,9 +67,6 @@ public class PadView extends View {
     private final RectF toggle = new RectF();
     private final RectF gearBtn = new RectF();
     private final RectF editDoneBtn = new RectF();
-    private final RectF drawerRect = new RectF();
-    private final RectF drawerClose = new RectF();
-    private final RectF[] drawerRows = new RectF[15];
     private int fpsCap = 30;
     private boolean precompileAll;
     private long cacheSavedMs = 0;
@@ -104,7 +101,16 @@ public class PadView extends View {
 
     private final Runnable fpsTicker = new Runnable() {
         @Override public void run() {
-            if (showFpsOverlay || drawerOpen) {
+            if (drawerOpen) {
+                sampleFrame();
+                sampleCpu();
+                invalidate();
+                /* 100 ms telemetry; slide-in needs finer steps only
+                 * for its first 200 ms (manual clock, see qSlideOffset). */
+                long sinceOpen = android.os.SystemClock.uptimeMillis()
+                        - qOpenStartMs;
+                postDelayed(this, sinceOpen < 220 ? 16 : 100);
+            } else if (showFpsOverlay) {
                 invalidate();
                 postDelayed(this, 500);
             }
@@ -170,7 +176,6 @@ public class PadView extends View {
         setFocusable(false);
         setFocusableInTouchMode(false);
         prefs = c.getSharedPreferences(Launcher.PREFS, Context.MODE_PRIVATE);
-        for (int i = 0; i < drawerRows.length; i++) drawerRows[i] = new RectF();
 
         if ("on".equals(touchMode)) shown = true;
         else if ("off".equals(touchMode)) shown = false;
@@ -313,23 +318,6 @@ public class PadView extends View {
         gearBtn.set(w - u * 3.15f, u * 0.4f, w - u * 2.2f, u * 1.2f);
         editDoneBtn.set(w / 2f + u * 2.8f, u * 0.35f, w / 2f + u * 4.7f, u * 1.15f);
 
-        /* Quick Menu card (centered frosted-glass card, photo layout).
-         * Overlay only: the SDL surface below is never resized. */
-        float dw = Math.min(w * 0.52f, u * 10.5f);
-        float dh = Math.min(h - u * 0.8f, u * 11.2f);
-        float dl = (w - dw) / 2f;
-        float dt = (h - dh) / 2f;
-        drawerRect.set(dl, dt, dl + dw, dt + dh);
-        drawerClose.set(drawerRect.right - u * 1.1f, drawerRect.top + u * 0.2f,
-                        drawerRect.right - u * 0.25f, drawerRect.top + u * 0.95f);
-        float headerH = u * 1.45f;
-        float pad = u * 0.22f;
-        float rowH = (dh - headerH - pad * (drawerRows.length + 1)) / drawerRows.length;
-        for (int i = 0; i < drawerRows.length; i++) {
-            float ry0 = dt + headerH + pad + i * (rowH + pad);
-            drawerRows[i].set(dl + u * 0.35f, ry0, dl + dw - u * 0.35f, ry0 + rowH);
-        }
-
         text.setTextSize(u * 0.38f * Math.min(sc, 1.15f));
         smallText.setTextSize(u * 0.35f);
         leftText.setTextSize(u * 0.35f);
@@ -353,43 +341,51 @@ public class PadView extends View {
     }
 
     @Override protected void onDraw(Canvas cv) {
-        /* Top-left live FPS + DXVK pill */
+        /* Top-left compact HUD (single HUD): "29 FPS | 33.4 ms | 38°C"
+         * (temperature is the real battery temperature). */
         if (showFpsOverlay) {
+            readBattery();
             int fps10 = 0;
-            String dxvk = "";
-            try {
-                fps10 = Re7Activity.nativeGetFpsTenths();
-                dxvk = Re7Activity.nativeGetDxvkName();
-            } catch (Throwable ignored) { }
+            try { fps10 = Re7Activity.nativeGetFpsTenths(); }
+            catch (Throwable ignored) { }
             float fps = fps10 / 10.0f;
             String label = fps > 0.5f
-                    ? String.format(Locale.US, "●  %.0f FPS  |  %.1f ms", fps, 1000.0f / fps)
-                    : "●  -- FPS  |  -- ms";
-            float tw = smallText.measureText(label);
+                    ? String.format(Locale.US, "%.0f FPS | %.1f ms",
+                            fps, 1000.0f / fps)
+                    : "-- FPS | -- ms";
+            if (qBatteryTempC >= 0) label += " | " + qBatteryTempC + "°C";
             float u = Math.min(viewW, viewH) / 12f;
-            RectF pill = new RectF(u * 0.4f, u * 0.38f, u * 0.95f + tw, u * 1.10f);
-            fill.setColor(Color.argb(153, 8, 8, 10));
-            stroke.setColor(Color.argb(90, 255, 255, 255));
-            cv.drawRoundRect(pill, 12, 12, fill);
-            cv.drawRoundRect(pill, 12, 12, stroke);
-            smallText.setColor(Color.argb(240, 245, 242, 238));
-            cv.drawText(label, pill.centerX(), pill.centerY() + smallText.getTextSize() / 3f, smallText);
+            smallText.setTextSize(u * 0.34f);
+            float tw = smallText.measureText(label);
+            RectF pill = new RectF(0, 0, tw + u * 0.55f, u * 0.72f);
+            fill.setColor(Color.argb(165, 8, 8, 10));
+            cv.drawRect(pill, fill);
+            smallText.setColor(Color.argb(242, 245, 242, 238));
+            cv.drawText(label, pill.centerX(),
+                    pill.centerY() + smallText.getTextSize() / 3f, smallText);
         }
 
-        /* Top-right buttons: [⚙] [Pad] */
-        fill.setColor(drawerOpen ? Color.argb(190, 218, 56, 58) : Color.argb(105, 0, 0, 0));
-        stroke.setColor(Color.argb(180, 255, 255, 255));
-        cv.drawRoundRect(gearBtn, 12, 12, fill);
-        cv.drawRoundRect(gearBtn, 12, 12, stroke);
-        smallText.setColor(Color.argb(235, 255, 255, 255));
-        cv.drawText(drawerOpen ? "✕" : "❚❚", gearBtn.centerX(), gearBtn.centerY() + smallText.getTextSize() / 3f, smallText);
+        /* Top-right buttons + touch pad: hidden while the Quick Menu
+         * is open. They sit under the translucent panel (and are
+         * unreachable: the drawer intercepts every touch), so drawing
+         * them only ghosted through the panel. State is untouched;
+         * they reappear on close. The top-left HUD stays (outside
+         * the panel). */
+        if (!drawerOpen) {
+            fill.setColor(Color.argb(105, 0, 0, 0));
+            stroke.setColor(Color.argb(180, 255, 255, 255));
+            cv.drawRoundRect(gearBtn, 12, 12, fill);
+            cv.drawRoundRect(gearBtn, 12, 12, stroke);
+            smallText.setColor(Color.argb(235, 255, 255, 255));
+            cv.drawText("❚❚", gearBtn.centerX(), gearBtn.centerY() + smallText.getTextSize() / 3f, smallText);
 
-        fill.setColor(Color.argb(105, 0, 0, 0));
-        cv.drawRoundRect(toggle, 12, 12, fill);
-        cv.drawRoundRect(toggle, 12, 12, stroke);
-        cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + smallText.getTextSize() / 3f, smallText);
+            fill.setColor(Color.argb(105, 0, 0, 0));
+            cv.drawRoundRect(toggle, 12, 12, fill);
+            cv.drawRoundRect(toggle, 12, 12, stroke);
+            cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + smallText.getTextSize() / 3f, smallText);
+        }
 
-        if (shown || editMode) {
+        if (!drawerOpen && (shown || editMode)) {
             int sColor = editMode ? Color.argb(230, 255, 196, 64) : Color.argb(alpha(185), 255, 255, 255);
             stroke.setColor(sColor);
             text.setColor(Color.argb(alpha(235), 255, 255, 255));
@@ -425,7 +421,7 @@ public class PadView extends View {
             }
         }
 
-        if (editMode) {
+        if (!drawerOpen && editMode) {
             float u = Math.min(viewW, viewH) / 12f;
             RectF banner = new RectF(viewW / 2f - u * 4.5f, u * 1.32f, viewW / 2f + u * 4.5f, u * 2.02f);
             fill.setColor(Color.argb(200, 28, 22, 14));
@@ -444,103 +440,63 @@ public class PadView extends View {
         }
 
         if (drawerOpen) {
-            drawQuickDrawer(cv);
+            drawQuickMenu(cv);
         }
     }
 
-    private String onOff(boolean v) {
-        return getContext().getString(v ? R.string.quick_on : R.string.quick_off);
+    /* ================= Quick Menu (Steam Deck style) =================
+     * Right-side sliding panel drawn by this overlay View only: no new
+     * Activity, the SDL SurfaceView below is never resized, paused or
+     * reparented (VK_ERROR_SURFACE_LOST_KHR guard). Slide-in is timed
+     * manually from SystemClock, so Android's animation scale (zeroed
+     * by gamer mode) cannot kill it. Telemetry is real where a source
+     * exists (native FPS, process CPU, ActivityManager RAM, battery
+     * level/temp, PowerManager thermal status); GPU % has no source
+     * on Mali/PanVK in this build and is shown as "--", never invented.
+     * CAS sharpening has no DXVK path in this build: its switch is
+     * drawn disabled and labelled unavailable instead of faking a JNI.
+     * "Limpar RAM (memshed)": the native memshed shed is automatic
+     * (low MemAvailable, android_main.c) with no manual JNI trigger;
+     * the button runs a real Java GC and reports measured free RAM. */
+    private static final int QM_AMBER = Color.rgb(0xE5, 0x8E, 0x26);
+    private static final int QM_TAB_PERF = 0, QM_TAB_CAPTURES = 1,
+            QM_TAB_CONTROLS = 2, QM_TAB_POWER = 3;
+    private static final int QM_ID_TAB = 100; /* + tab index */
+    private static final int QM_HUD = 1, QM_CAS = 2, QM_CAP = 3,
+            QM_MEMSHED = 4, QM_CAPTURE = 5, QM_EXPORT = 6, QM_TOUCH = 7,
+            QM_EDIT = 8, QM_RESET = 9, QM_OPACITY = 10, QM_SCALE = 11,
+            QM_SENS = 12, QM_RUMBLE = 13, QM_BACKUP = 14, QM_PAUSE = 15,
+            QM_SAVECACHE = 16, QM_PDATA = 17, QM_EXIT = 18, QM_RESUME = 19,
+            QM_CLOSE = 20, QM_GEAR = 21;
+
+    private static final class QItem {
+        final int id;
+        final RectF r = new RectF();
+        QItem(int id) { this.id = id; }
     }
 
-    private void drawQuickDrawer(Canvas cv) {
-        float u = Math.min(viewW, viewH) / 12f;
-        /* Dim backdrop + centered frosted graphite card, red-amber accents. */
-        fill.setColor(Color.argb(120, 0, 0, 0));
-        cv.drawRect(0, 0, viewW, viewH, fill);
-        fill.setColor(Color.argb(238, 22, 20, 24));
-        stroke.setColor(Color.argb(200, 201, 58, 34));
-        cv.drawRoundRect(drawerRect, 24, 24, fill);
-        cv.drawRoundRect(drawerRect, 24, 24, stroke);
+    private final java.util.ArrayList<QItem> qItems = new java.util.ArrayList<>();
+    private final RectF qPanel = new RectF();
+    private final RectF[] qCapPills = new RectF[4];
+    private final int[] qCapValues = new int[4];
+    private int qCapPillCount;
+    private int qTab = QM_TAB_PERF;
+    private int qFocusId = QM_HUD;
+    private long qOpenStartMs;
+    private final float[] qFrameMs = new float[60];
+    private int qFrameCount;
+    private int qCpuPct = -1;
+    private long qLastCpuTicks = -1, qLastCpuMs;
+    private int qBatteryPct = -1, qBatteryTempC = -1;
+    private long qBatteryReadMs;
+    private boolean qMemshedBusy;
+    private final java.util.ArrayList<android.graphics.Bitmap> qThumbs =
+            new java.util.ArrayList<>();
+    private boolean qThumbsLoading;
+    private int qAxisDirX, qAxisDirY;
+    private long qAxisLastMs;
 
-        leftText.setColor(Color.rgb(245, 240, 236));
-        leftText.setTextSize(u * 0.42f);
-        cv.drawText(getContext().getString(R.string.quick_title),
-                drawerRect.left + u * 0.45f, drawerRect.top + u * 0.62f, leftText);
-        leftText.setTextSize(u * 0.30f);
-        leftText.setColor(Color.rgb(190, 160, 150));
-        String ver = "";
-        try { ver = BuildConfig.VERSION_NAME; } catch (Throwable ignored) { }
-        cv.drawText(getContext().getString(R.string.quick_subtitle, ver),
-                drawerRect.left + u * 0.45f, drawerRect.top + u * 1.08f, leftText);
-        leftText.setTextSize(u * 0.35f);
-
-        fill.setColor(Color.argb(150, 60, 54, 58));
-        stroke.setColor(Color.argb(170, 255, 255, 255));
-        cv.drawRoundRect(drawerClose, 10, 10, fill);
-        cv.drawRoundRect(drawerClose, 10, 10, stroke);
-        smallText.setColor(Color.WHITE);
-        cv.drawText("✕", drawerClose.centerX(), drawerClose.centerY() + smallText.getTextSize() / 3f, smallText);
-
-        boolean saved = cacheSavedMs != 0
-                && android.os.SystemClock.uptimeMillis() - cacheSavedMs <= 2500;
-        String[] labels = {
-            getContext().getString(R.string.quick_touch) + "        " + onOff(shown),
-            getContext().getString(R.string.quick_hud) + "        " + onOff(showFpsOverlay),
-            getContext().getString(R.string.quick_pdata) + "        " + onOff(precompileAll),
-            getContext().getString(R.string.quick_fps_cap) + "        "
-                    + (fpsCap == 30 ? "[ 30 ]" : "30") + "  |  "
-                    + (fpsCap == 40 ? "[ 40 ]" : "40") + "  |  "
-                    + (fpsCap == 48 ? "[ 48 ]" : "48") + "  |  "
-                    + (fpsCap == 60 ? "[ 60 ]" : "60"),
-            getContext().getString(saved ? R.string.quick_cache_saved : R.string.quick_save_cache),
-            getContext().getString(R.string.quick_export_log),
-            getContext().getString(R.string.quick_edit_layout),
-            getContext().getString(R.string.quick_reset_layout),
-            getContext().getString(R.string.quick_opacity, Math.round(touchOpacity * 100f)),
-            getContext().getString(R.string.quick_scale,
-                    String.format(Locale.US, "%.2f", touchScale)),
-            getContext().getString(R.string.quick_sens,
-                    String.format(Locale.US, "%.2f", mouseSens)),
-            getContext().getString(R.string.quick_rumble, rumbleLabel()),
-            getContext().getString(R.string.quick_screenshot),
-            getContext().getString(exitConfirmArmed()
-                    ? R.string.quick_exit_confirm : R.string.quick_exit_to_launcher),
-            getContext().getString(R.string.quick_resume),
-        };
-        for (int i = 0; i < drawerRows.length; i++) {
-            RectF rr = drawerRows[i];
-            boolean toggleOn = (i == 0 && shown) || (i == 1 && showFpsOverlay)
-                    || (i == 2 && precompileAll);
-            fill.setColor(i == 13 ? Color.argb(225, 150, 32, 22)
-                    : i == 14 ? Color.argb(220, 52, 48, 54)
-                    : toggleOn ? Color.argb(190, 96, 36, 28)
-                    : Color.argb(165, 42, 38, 44));
-            stroke.setColor(i == 14 ? Color.argb(220, 255, 177, 153)
-                    : Color.argb(110, 255, 255, 255));
-            cv.drawRoundRect(rr, 12, 12, fill);
-            cv.drawRoundRect(rr, 12, 12, stroke);
-            if (i >= 13) {
-                smallText.setColor(Color.WHITE);
-                cv.drawText(labels[i], rr.centerX(),
-                        rr.centerY() + smallText.getTextSize() / 3f, smallText);
-            } else {
-                leftText.setColor(Color.rgb(242, 238, 234));
-                cv.drawText(labels[i], rr.left + u * 0.35f,
-                        rr.centerY() + leftText.getTextSize() / 3f, leftText);
-            }
-        }
-    }
-
-    private float nextStep(float cur, float[] steps) {
-        int best = 0;
-        float bestD = 999f;
-        for (int i = 0; i < steps.length; i++) {
-            float d = Math.abs(cur - steps[i]);
-            if (d < bestD) { bestD = d; best = i; }
-        }
-        return steps[(best + 1) % steps.length];
-    }
-
+    boolean isQuickMenuOpen() { return drawerOpen; }
     private boolean exitConfirmArmed() {
         return exitConfirmArmedMs != 0
                 && android.os.SystemClock.uptimeMillis() - exitConfirmArmedMs <= 3000;
@@ -550,36 +506,829 @@ public class PadView extends View {
         drawerOpen = false;
         exitConfirmArmedMs = 0;
         if (gameSurface != null) gameSurface.requestFocus();
+        removeCallbacks(fpsTicker);
+        if (showFpsOverlay) postDelayed(fpsTicker, 250);
         invalidate();
     }
 
-    private void handleDrawerTap(float x, float y) {
-        if (!drawerRect.contains(x, y) || drawerClose.contains(x, y)) {
-            closeDrawer();
+
+    private void openDrawer() {
+        drawerOpen = true;
+        exitConfirmArmedMs = 0;
+        qOpenStartMs = android.os.SystemClock.uptimeMillis();
+        qFocusId = firstContentId(qTab);
+        release();
+        syncMouseButtons(0); /* no held mouse button behind the menu */
+        removeCallbacks(fpsTicker);
+        postDelayed(fpsTicker, 16);
+        if (qTab == QM_TAB_CAPTURES) loadThumbsAsync();
+        invalidate();
+    }
+
+    private int firstContentId(int tab) {
+        switch (tab) {
+            case QM_TAB_CAPTURES: return QM_CAPTURE;
+            case QM_TAB_CONTROLS: return QM_TOUCH;
+            case QM_TAB_POWER: return QM_BACKUP;
+            default: return QM_HUD;
+        }
+    }
+
+    private void setQTab(int tab) {
+        qTab = Math.max(0, Math.min(3, tab));
+        qFocusId = firstContentId(qTab);
+        if (qTab == QM_TAB_CAPTURES) loadThumbsAsync();
+        invalidate();
+    }
+
+    /* Panel + item rects, deterministic from view size; called from
+     * onDraw and from tap/nav handling so hit rects never go stale
+     * after a tab switch. Slide offset only shifts drawing/hit x. */
+    private float qSlideOffset() {
+        if (!drawerOpen) return 0f;
+        float t = (android.os.SystemClock.uptimeMillis() - qOpenStartMs) / 200f;
+        if (t >= 1f) return 0f;
+        float e = 1f - (1f - t) * (1f - t); /* ease-out, manual clock */
+        return (1f - e) * qPanel.width();
+    }
+
+    private void layoutQuickMenu() {
+        int w = viewW, h = viewH;
+        if (w <= 0 || h <= 0) return;
+        float panelW = Math.min(w * 0.46f, h * 1.08f);
+        qPanel.set(w - panelW, 0, w, h);
+        qItems.clear();
+        float pad = panelW * 0.045f;
+        float x0 = qPanel.left + pad, x1 = qPanel.right - pad;
+        float headerH = h * 0.075f, tabsH = h * 0.115f;
+        /* header close + gear */
+        addQItem(QM_CLOSE, qPanel.right - pad - h * 0.055f, h * 0.012f,
+                qPanel.right - pad * 0.4f, headerH - h * 0.012f);
+        addQItem(QM_GEAR, qPanel.right - pad - h * 0.30f, h * 0.012f,
+                qPanel.right - pad - h * 0.24f, headerH - h * 0.012f);
+        float tabW = (x1 - x0) / 4f;
+        for (int i = 0; i < 4; i++)
+            addQItem(QM_ID_TAB + i, x0 + i * tabW, headerH,
+                    x0 + (i + 1) * tabW, headerH + tabsH);
+        float y = headerH + tabsH;
+        float gap = h * 0.012f;
+        switch (qTab) {
+            case QM_TAB_PERF: {
+                /* Heights sum with header/tabs/footer to < 0.93h so
+                 * the memshed button never overlaps the footer. */
+                y += h * 0.040f + gap;              /* telemetry label */
+                y += h * 0.105f + gap;              /* frame-time card */
+                y += h * 0.095f + gap;              /* cpu/ram cards */
+                y += h * 0.040f + gap;              /* quick adjust label */
+                y = addQRow(QM_HUD, x0, x1, y, h * 0.062f) + gap;
+                y = addQRow(QM_CAS, x0, x1, y, h * 0.078f) + gap;
+                float capY = y;
+                y = addQRow(QM_CAP, x0, x1, y, h * 0.062f) + gap;
+                layoutCapPills(x0, x1, capY, h * 0.062f);
+                y += h * 0.040f + gap;              /* memory label */
+                addQRow(QM_MEMSHED, x0, x1, y, h * 0.095f);
+                break;
+            }
+            case QM_TAB_CAPTURES: {
+                y += gap * 2;
+                y = addQRow(QM_CAPTURE, x0, x1, y, h * 0.11f) + gap * 2;
+                y = addQRow(QM_EXPORT, x0, x1, y, h * 0.08f) + gap * 2;
+                /* thumbnails grid below (drawn, not focusable) */
+                break;
+            }
+            case QM_TAB_CONTROLS: {
+                y += gap * 2;
+                int[] ids = { QM_TOUCH, QM_SENS, QM_RUMBLE, QM_OPACITY,
+                        QM_SCALE, QM_EDIT, QM_RESET };
+                for (int id : ids)
+                    y = addQRow(id, x0, x1, y, h * 0.085f) + gap;
+                break;
+            }
+            default: { /* power */
+                y += gap * 2;
+                y += h * 0.105f + gap;              /* battery info card */
+                int[] ids = { QM_BACKUP, QM_SAVECACHE, QM_PDATA, QM_PAUSE,
+                        QM_EXIT, QM_RESUME };
+                for (int id : ids)
+                    y = addQRow(id, x0, x1, y, h * 0.082f) + gap;
+                break;
+            }
+        }
+    }
+
+    private void addQItem(int id, float l, float t, float r, float b) {
+        QItem it = new QItem(id);
+        it.r.set(l, t, r, b);
+        qItems.add(it);
+    }
+
+    private float addQRow(int id, float x0, float x1, float y, float rowH) {
+        addQItem(id, x0, y, x1, y + rowH);
+        return y + rowH;
+    }
+
+    private void layoutCapPills(float x0, float x1, float y, float rowH) {
+        /* Reference pills 30 | 40 | Livre; a current 48/60 (Launcher
+         * choice) gets its own pill so the real cap is never hidden. */
+        int[] vals = (fpsCap == 48 || fpsCap == 60)
+                ? new int[] { 30, 40, fpsCap, 0 } : new int[] { 30, 40, 0 };
+        qCapPillCount = vals.length;
+        float pw = (x1 - x0) * 0.155f, ph = rowH * 0.72f;
+        float total = pw * qCapPillCount + pw * 0.18f * (qCapPillCount - 1);
+        float px = x1 - total, py = y + (rowH - ph) / 2f;
+        for (int i = 0; i < qCapPillCount; i++) {
+            if (qCapPills[i] == null) qCapPills[i] = new RectF();
+            qCapValues[i] = vals[i];
+            qCapPills[i].set(px, py, px + pw, py + ph);
+            px += pw * 1.18f;
+        }
+    }
+
+    private QItem qItem(int id) {
+        for (QItem it : qItems) if (it.id == id) return it;
+        return null;
+    }
+
+    /* ---- telemetry (real sources only) ---- */
+    private void readBattery() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - qBatteryReadMs < 5000 && qBatteryPct >= 0) return;
+        qBatteryReadMs = now;
+        try {
+            android.content.Intent i = getContext().registerReceiver(null,
+                    new android.content.IntentFilter(
+                            android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (i == null) return;
+            int level = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+            int scale = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+            if (level >= 0 && scale > 0) qBatteryPct = level * 100 / scale;
+            int temp = i.getIntExtra(
+                    android.os.BatteryManager.EXTRA_TEMPERATURE, -1);
+            if (temp > 0) qBatteryTempC = Math.round(temp / 10f);
+        } catch (Throwable ignored) { }
+    }
+
+    private int ramFreePct() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    getContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return -1;
+            android.app.ActivityManager.MemoryInfo mi =
+                    new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            if (mi.totalMem <= 0) return -1;
+            return (int) Math.round(mi.availMem * 100.0 / mi.totalMem);
+        } catch (Throwable t) { return -1; }
+    }
+
+    private String thermalLabel() {
+        int status = 0;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    getContext().getSystemService(Context.POWER_SERVICE);
+            if (pm != null) status = pm.getCurrentThermalStatus();
+        } catch (Throwable ignored) { }
+        int res = status >= 3 ? R.string.qm_thermal_hot
+                : status == 2 ? R.string.qm_thermal_warm
+                : R.string.qm_thermal_stable;
+        return getContext().getString(res);
+    }
+
+    /* Process CPU % of total capacity from /proc/self/stat
+     * (utime+stime, CLK_TCK=100 on Android). -1 until two samples. */
+    private void sampleCpu() {
+        try {
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.FileReader("/proc/self/stat"));
+            String line = br.readLine();
+            br.close();
+            if (line == null) return;
+            int close = line.lastIndexOf(')');
+            String[] f = line.substring(close + 2).split(" ");
+            /* f[0]=state(field3); utime=field14 -> f[11], stime -> f[12] */
+            long ticks = Long.parseLong(f[11]) + Long.parseLong(f[12]);
+            long now = android.os.SystemClock.uptimeMillis();
+            if (qLastCpuTicks >= 0 && now > qLastCpuMs) {
+                double cpuSec = (ticks - qLastCpuTicks) / 100.0;
+                double wallSec = (now - qLastCpuMs) / 1000.0;
+                int cores = Math.max(1,
+                        Runtime.getRuntime().availableProcessors());
+                qCpuPct = (int) Math.max(0, Math.min(100,
+                        Math.round(cpuSec / wallSec / cores * 100.0)));
+            }
+            qLastCpuTicks = ticks;
+            qLastCpuMs = now;
+        } catch (Throwable ignored) { }
+    }
+
+    private void sampleFrame() {
+        try {
+            int fps10 = Re7Activity.nativeGetFpsTenths();
+            if (fps10 <= 5) return;
+            float ms = 10000f / fps10;
+            if (qFrameCount < qFrameMs.length) {
+                qFrameMs[qFrameCount++] = ms;
+            } else {
+                System.arraycopy(qFrameMs, 1, qFrameMs, 0,
+                        qFrameMs.length - 1);
+                qFrameMs[qFrameMs.length - 1] = ms;
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /* ---- drawing ---- */
+    private String qs(int res) { return getContext().getString(res); }
+    private String qs(int res, Object... args) {
+        return getContext().getString(res, args);
+    }
+
+    private void qCard(Canvas cv, RectF r, boolean focused, boolean amber) {
+        fill.setColor(Color.argb(165, 38, 34, 36));
+        cv.drawRoundRect(r, 14, 14, fill);
+        stroke.setStrokeWidth(focused ? 3.5f : 1.6f);
+        stroke.setColor(focused || amber ? QM_AMBER
+                : Color.argb(70, 255, 255, 255));
+        cv.drawRoundRect(r, 14, 14, stroke);
+        stroke.setStrokeWidth(3f);
+    }
+
+    private void qSwitch(Canvas cv, float cx, float cy, float w,
+                         boolean on, boolean enabled) {
+        RectF r = new RectF(cx - w / 2f, cy - w * 0.27f,
+                cx + w / 2f, cy + w * 0.27f);
+        fill.setColor(!enabled ? Color.argb(120, 90, 86, 84)
+                : on ? QM_AMBER : Color.argb(200, 80, 76, 78));
+        cv.drawRoundRect(r, w * 0.27f, w * 0.27f, fill);
+        float kx = on && enabled ? r.right - w * 0.27f : r.left + w * 0.27f;
+        fill.setColor(enabled ? Color.WHITE : Color.argb(170, 200, 198, 196));
+        cv.drawCircle(kx, cy, w * 0.21f, fill);
+    }
+
+    private void qSection(Canvas cv, float x, float y, float size, int res) {
+        leftText.setTextSize(size);
+        leftText.setColor(Color.argb(215, 205, 198, 192));
+        cv.drawText(qs(res), x, y, leftText);
+    }
+
+    private void drawQuickMenu(Canvas cv) {
+        layoutQuickMenu();
+        readBattery();
+        int w = viewW, h = viewH;
+        float off = qSlideOffset();
+        cv.save();
+        cv.translate(off, 0);
+        /* Panel: dark ~85% opaque, rounded left corners (right edge
+         * runs off-screen so only left corners read as rounded). */
+        RectF panel = new RectF(qPanel.left, -24, qPanel.right + 48, h + 24);
+        fill.setColor(Color.argb(217, 19, 17, 19));
+        cv.drawRoundRect(panel, 28, 28, fill);
+        stroke.setStrokeWidth(1.6f);
+        stroke.setColor(Color.argb(90, 255, 255, 255));
+        cv.drawRoundRect(panel, 28, 28, stroke);
+        stroke.setStrokeWidth(3f);
+
+        float pad = qPanel.width() * 0.045f;
+        float x0 = qPanel.left + pad, x1 = qPanel.right - pad;
+        float headerH = h * 0.075f, tabsH = h * 0.115f;
+
+        /* Header: title · gear · battery % · clock · close */
+        leftText.setTextSize(h * 0.030f);
+        leftText.setColor(Color.rgb(238, 234, 230));
+        cv.drawText(qs(R.string.qm_title), x0, headerH * 0.62f, leftText);
+        String clock = new java.text.SimpleDateFormat("HH:mm",
+                java.util.Locale.getDefault()).format(new java.util.Date());
+        smallText.setTextSize(h * 0.030f);
+        smallText.setColor(Color.rgb(238, 234, 230));
+        QItem closeIt = qItem(QM_CLOSE);
+        if (closeIt != null)
+            cv.drawText("✕", closeIt.r.centerX(),
+                    closeIt.r.centerY() + smallText.getTextSize() / 3f, smallText);
+        float clockW = smallText.measureText(clock);
+        float clockX = (closeIt != null ? closeIt.r.left : x1) - clockW / 2f - pad * 0.4f;
+        cv.drawText(clock, clockX, headerH * 0.62f, smallText);
+        String batt = qBatteryPct >= 0 ? qBatteryPct + "%" : "--%";
+        float battW = smallText.measureText(batt);
+        float battX = clockX - clockW / 2f - battW / 2f - h * 0.045f;
+        cv.drawText(batt, battX, headerH * 0.62f, smallText);
+        /* battery outline */
+        RectF bat = new RectF(battX + battW / 2f + 4, headerH * 0.34f,
+                battX + battW / 2f + h * 0.038f, headerH * 0.62f);
+        stroke.setStrokeWidth(1.8f);
+        stroke.setColor(Color.argb(200, 255, 255, 255));
+        cv.drawRoundRect(bat, 3, 3, stroke);
+        if (qBatteryPct > 0) {
+            fill.setColor(Color.rgb(235, 232, 228));
+            RectF lvl = new RectF(bat.left + 2, bat.top + 2,
+                    bat.left + 2 + (bat.width() - 4) * qBatteryPct / 100f,
+                    bat.bottom - 2);
+            cv.drawRect(lvl, fill);
+        }
+        stroke.setStrokeWidth(3f);
+        QItem gearIt = qItem(QM_GEAR);
+        if (gearIt != null) {
+            smallText.setTextSize(h * 0.034f);
+            cv.drawText("⚙", gearIt.r.centerX(),
+                    gearIt.r.centerY() + smallText.getTextSize() / 3f, smallText);
+        }
+
+        /* Tabs */
+        int[] tabLabels = { R.string.qm_tab_perf, R.string.qm_tab_captures,
+                R.string.qm_tab_controls, R.string.qm_tab_power };
+        float tabW = (x1 - x0) / 4f;
+        for (int i = 0; i < 4; i++) {
+            float cx = x0 + tabW * (i + 0.5f);
+            boolean sel = i == qTab;
+            if (sel) {
+                fill.setColor(Color.argb(46, 0xE5, 0x8E, 0x26));
+                cv.drawRect(x0 + i * tabW, headerH,
+                        x0 + (i + 1) * tabW, headerH + tabsH, fill);
+            }
+            drawTabIcon(cv, i, cx, headerH + tabsH * 0.36f, h * 0.026f,
+                    sel ? QM_AMBER : Color.argb(210, 220, 214, 208));
+            smallText.setTextSize(h * 0.027f);
+            smallText.setColor(sel ? Color.WHITE
+                    : Color.argb(205, 214, 208, 202));
+            cv.drawText(qs(tabLabels[i]), cx, headerH + tabsH * 0.80f, smallText);
+            if (sel) {
+                fill.setColor(QM_AMBER);
+                cv.drawRect(x0 + i * tabW, headerH + tabsH - 4,
+                        x0 + (i + 1) * tabW, headerH + tabsH, fill);
+            }
+            if (qFocusId == QM_ID_TAB + i) {
+                stroke.setStrokeWidth(2.5f);
+                stroke.setColor(QM_AMBER);
+                cv.drawRoundRect(new RectF(x0 + i * tabW + 3, headerH + 3,
+                        x0 + (i + 1) * tabW - 3, headerH + tabsH - 6),
+                        10, 10, stroke);
+                stroke.setStrokeWidth(3f);
+            }
+        }
+        fill.setColor(Color.argb(60, 255, 255, 255));
+        cv.drawRect(qPanel.left, headerH + tabsH, qPanel.right,
+                headerH + tabsH + 1.5f, fill);
+
+        float y = headerH + tabsH;
+        float gap = h * 0.012f;
+        float secSize = h * 0.025f, rowSize = h * 0.029f, subSize = h * 0.023f;
+        switch (qTab) {
+            case QM_TAB_PERF: drawPerfTab(cv, x0, x1, y, gap, secSize,
+                    rowSize, subSize); break;
+            case QM_TAB_CAPTURES: drawCapturesTab(cv, x0, x1, y, gap,
+                    secSize, rowSize, subSize); break;
+            case QM_TAB_CONTROLS: drawControlsTab(cv, x0, x1, y, gap,
+                    rowSize, subSize); break;
+            default: drawPowerTab(cv, x0, x1, y, gap, rowSize, subSize); break;
+        }
+
+        /* Footer */
+        float footerH = h * 0.055f;
+        fill.setColor(Color.argb(70, 255, 255, 255));
+        cv.drawRect(qPanel.left, h - footerH, qPanel.right,
+                h - footerH + 1.5f, fill);
+        smallText.setTextSize(h * 0.023f);
+        smallText.setColor(Color.argb(200, 208, 202, 196));
+        cv.drawText(qs(R.string.qm_footer), qPanel.centerX(),
+                h - footerH * 0.38f, smallText);
+        cv.restore();
+    }
+
+    private void drawTabIcon(Canvas cv, int tab, float cx, float cy,
+                             float s, int color) {
+        stroke.setStrokeWidth(2.6f);
+        stroke.setColor(color);
+        fill.setColor(color);
+        switch (tab) {
+            case 0: { /* gauge */
+                RectF arc = new RectF(cx - s, cy - s * 0.7f, cx + s, cy + s * 1.1f);
+                cv.drawArc(arc, 180, 180, false, stroke);
+                cv.drawLine(cx, cy + s * 0.2f, cx + s * 0.55f,
+                        cy - s * 0.45f, stroke);
+                cv.drawCircle(cx, cy + s * 0.2f, 3f, fill);
+                break;
+            }
+            case 1: { /* camera */
+                RectF body = new RectF(cx - s, cy - s * 0.62f,
+                        cx + s, cy + s * 0.72f);
+                cv.drawRoundRect(body, 5, 5, stroke);
+                cv.drawCircle(cx, cy + s * 0.05f, s * 0.34f, stroke);
+                cv.drawRect(cx - s * 0.35f, cy - s * 0.95f,
+                        cx + s * 0.35f, cy - s * 0.62f, fill);
+                break;
+            }
+            case 2: { /* gamepad */
+                RectF body = new RectF(cx - s * 1.15f, cy - s * 0.55f,
+                        cx + s * 1.15f, cy + s * 0.65f);
+                cv.drawRoundRect(body, s * 0.55f, s * 0.55f, stroke);
+                cv.drawLine(cx - s * 0.62f, cy, cx - s * 0.28f, cy, stroke);
+                cv.drawLine(cx - s * 0.45f, cy - s * 0.18f,
+                        cx - s * 0.45f, cy + s * 0.18f, stroke);
+                cv.drawCircle(cx + s * 0.45f, cy - s * 0.16f, 3.2f, fill);
+                cv.drawCircle(cx + s * 0.72f, cy + s * 0.14f, 3.2f, fill);
+                break;
+            }
+            default: { /* bolt */
+                android.graphics.Path p = new android.graphics.Path();
+                p.moveTo(cx + s * 0.25f, cy - s);
+                p.lineTo(cx - s * 0.45f, cy + s * 0.15f);
+                p.lineTo(cx - s * 0.02f, cy + s * 0.15f);
+                p.lineTo(cx - s * 0.25f, cy + s);
+                p.lineTo(cx + s * 0.45f, cy - s * 0.15f);
+                p.lineTo(cx + s * 0.02f, cy - s * 0.15f);
+                p.close();
+                cv.drawPath(p, fill);
+                break;
+            }
+        }
+        stroke.setStrokeWidth(3f);
+    }
+
+    private void drawPerfTab(Canvas cv, float x0, float x1, float y,
+                             float gap, float secSize, float rowSize,
+                             float subSize) {
+        int h = viewH;
+        y += gap;
+        qSection(cv, x0, y + h * 0.034f, secSize, R.string.qm_telemetry);
+        y += h * 0.040f + gap;
+        /* Frame-time card + sparkline of the last 60 samples */
+        RectF ft = new RectF(x0, y, x1, y + h * 0.095f);
+        qCard(cv, ft, false, false);
+        leftText.setTextSize(rowSize);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(qs(R.string.qm_frame_time), ft.left + pad2(),
+                ft.top + h * 0.040f, leftText);
+        float curMs = qFrameCount > 0 ? qFrameMs[qFrameCount - 1] : -1f;
+        smallText.setTextSize(rowSize);
+        smallText.setColor(QM_AMBER);
+        String msLabel = curMs > 0
+                ? String.format(Locale.US, "%.1f ms", curMs) : "-- ms";
+        cv.drawText(msLabel, ft.right - pad2()
+                        - smallText.measureText(msLabel) / 2f,
+                ft.top + h * 0.040f, smallText);
+        if (qFrameCount > 1) {
+            float maxMs = 50f;
+            for (int i = 0; i < qFrameCount; i++)
+                maxMs = Math.max(maxMs, qFrameMs[i]);
+            float gx0 = ft.left + pad2(), gx1 = ft.right - pad2();
+            float gy1 = ft.bottom - h * 0.016f, gy0 = ft.top + h * 0.052f;
+            android.graphics.Path p = new android.graphics.Path();
+            for (int i = 0; i < qFrameCount; i++) {
+                float px = gx0 + (gx1 - gx0) * i / (qFrameMs.length - 1f);
+                float py = gy1 - (gy1 - gy0)
+                        * Math.min(1f, qFrameMs[i] / maxMs);
+                if (i == 0) p.moveTo(px, py); else p.lineTo(px, py);
+            }
+            stroke.setStrokeWidth(2.6f);
+            stroke.setColor(QM_AMBER);
+            cv.drawPath(p, stroke);
+            stroke.setStrokeWidth(3f);
+        }
+        y += h * 0.105f + gap;
+        /* CPU/GPU + RAM/thermal cards */
+        float cardW = (x1 - x0 - gap) / 2f;
+        RectF c1 = new RectF(x0, y, x0 + cardW, y + h * 0.095f);
+        RectF c2 = new RectF(x0 + cardW + gap, y, x1, y + h * 0.095f);
+        qCard(cv, c1, false, false);
+        qCard(cv, c2, false, false);
+        leftText.setTextSize(rowSize * 0.92f);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(qCpuPct >= 0 ? qs(R.string.qm_cpu_gpu, qCpuPct)
+                        : qs(R.string.qm_cpu_gpu_na),
+                c1.left + pad2(), c1.top + h * 0.042f, leftText);
+        leftText.setTextSize(subSize);
+        leftText.setColor(Color.argb(200, 205, 198, 192));
+        cv.drawText(qs(R.string.qm_cpu_gpu_sub), c1.left + pad2(),
+                c1.top + h * 0.080f, leftText);
+        int ram = ramFreePct();
+        leftText.setTextSize(rowSize * 0.92f);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(qs(R.string.qm_ram_thermal,
+                        ram >= 0 ? ram + "%" : "--%",
+                        qBatteryTempC >= 0 ? qBatteryTempC + "°C" : "--°C"),
+                c2.left + pad2(), c2.top + h * 0.042f, leftText);
+        leftText.setTextSize(subSize);
+        leftText.setColor(Color.argb(200, 205, 198, 192));
+        cv.drawText(qs(R.string.qm_ram_thermal_sub, thermalLabel()),
+                c2.left + pad2(), c2.top + h * 0.080f, leftText);
+        y += h * 0.095f + gap;
+        qSection(cv, x0, y + h * 0.034f, secSize, R.string.qm_quick_adjust);
+        y += h * 0.040f + gap;
+        /* HUD switch */
+        QItem hud = qItem(QM_HUD);
+        if (hud != null) {
+            if (qFocusId == QM_HUD) qCard(cv, hud.r, true, false);
+            leftText.setTextSize(rowSize);
+            leftText.setColor(Color.rgb(240, 236, 232));
+            cv.drawText(qs(R.string.qm_hud_compact), x0 + pad2() * 0.4f,
+                    hud.r.centerY() + rowSize / 3f, leftText);
+            qSwitch(cv, x1 - h * 0.045f, hud.r.centerY(), h * 0.075f,
+                    showFpsOverlay, true);
+        }
+        /* CAS switch: disabled, no real path in this build */
+        QItem cas = qItem(QM_CAS);
+        if (cas != null) {
+            if (qFocusId == QM_CAS) qCard(cv, cas.r, true, false);
+            leftText.setTextSize(rowSize);
+            leftText.setColor(Color.argb(165, 225, 220, 215));
+            cv.drawText(qs(R.string.qm_cas), x0 + pad2() * 0.4f,
+                    cas.r.top + h * 0.040f, leftText);
+            leftText.setTextSize(subSize);
+            leftText.setColor(Color.argb(150, 200, 194, 188));
+            cv.drawText(qs(R.string.qm_cas_unavail), x0 + pad2() * 0.4f,
+                    cas.r.top + h * 0.072f, leftText);
+            qSwitch(cv, x1 - h * 0.045f, cas.r.top + h * 0.034f,
+                    h * 0.075f, false, false);
+        }
+        /* FPS cap pills */
+        QItem cap = qItem(QM_CAP);
+        if (cap != null) {
+            if (qFocusId == QM_CAP) qCard(cv, cap.r, true, false);
+            leftText.setTextSize(rowSize);
+            leftText.setColor(Color.rgb(240, 236, 232));
+            cv.drawText(qs(R.string.quick_fps_cap), x0 + pad2() * 0.4f,
+                    cap.r.centerY() + rowSize / 3f, leftText);
+            for (int i = 0; i < qCapPillCount; i++) {
+                RectF pr = qCapPills[i];
+                boolean sel = qCapValues[i] == fpsCap;
+                fill.setColor(sel ? Color.argb(70, 0xE5, 0x8E, 0x26)
+                        : Color.argb(150, 52, 48, 50));
+                cv.drawRoundRect(pr, pr.height() / 2f, pr.height() / 2f, fill);
+                stroke.setStrokeWidth(sel ? 2.6f : 1.6f);
+                stroke.setColor(sel ? QM_AMBER
+                        : Color.argb(90, 255, 255, 255));
+                cv.drawRoundRect(pr, pr.height() / 2f, pr.height() / 2f, stroke);
+                smallText.setTextSize(subSize * 1.05f);
+                smallText.setColor(sel ? QM_AMBER : Color.rgb(232, 228, 224));
+                String label = qCapValues[i] == 0 ? qs(R.string.qm_fps_free)
+                        : qCapValues[i] + " FPS";
+                cv.drawText(label, pr.centerX(),
+                        pr.centerY() + smallText.getTextSize() / 3f, smallText);
+            }
+            stroke.setStrokeWidth(3f);
+        }
+        /* Memory actions */
+        QItem mem = qItem(QM_MEMSHED);
+        if (mem != null) {
+            float labelY = mem.r.top - gap - h * 0.011f;
+            qSection(cv, x0, labelY, secSize, R.string.qm_memory_actions);
+            qCard(cv, mem.r, qFocusId == QM_MEMSHED, true);
+            smallText.setTextSize(rowSize);
+            smallText.setColor(Color.rgb(245, 240, 236));
+            cv.drawText(qMemshedBusy ? qs(R.string.qm_memshed_busy)
+                            : "🧹  " + qs(R.string.qm_memshed),
+                    mem.r.centerX(), mem.r.top + h * 0.046f, smallText);
+            smallText.setTextSize(subSize);
+            smallText.setColor(Color.argb(200, 208, 202, 196));
+            cv.drawText(qs(R.string.qm_memshed_sub), mem.r.centerX(),
+                    mem.r.top + h * 0.082f, smallText);
+        }
+    }
+
+    private float pad2() { return qPanel.width() * 0.035f; }
+
+    private void qRowButton(Canvas cv, int id, String label,
+                            boolean amber, boolean enabled) {
+        QItem it = qItem(id);
+        if (it == null) return;
+        qCard(cv, it.r, qFocusId == id, amber);
+        smallText.setTextSize(viewH * 0.028f);
+        smallText.setColor(enabled ? Color.rgb(242, 238, 234)
+                : Color.argb(150, 210, 205, 200));
+        cv.drawText(label, it.r.centerX(),
+                it.r.centerY() + smallText.getTextSize() / 3f, smallText);
+    }
+
+    private void qRowSwitch(Canvas cv, int id, String label, boolean on) {
+        QItem it = qItem(id);
+        if (it == null) return;
+        if (qFocusId == id) qCard(cv, it.r, true, false);
+        leftText.setTextSize(viewH * 0.029f);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(label, it.r.left + pad2() * 0.4f,
+                it.r.centerY() + leftText.getTextSize() / 3f, leftText);
+        qSwitch(cv, it.r.right - viewH * 0.045f, it.r.centerY(),
+                viewH * 0.075f, on, true);
+    }
+
+    private void qRowValue(Canvas cv, int id, String label) {
+        QItem it = qItem(id);
+        if (it == null) return;
+        if (qFocusId == id) qCard(cv, it.r, true, false);
+        leftText.setTextSize(viewH * 0.029f);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(label, it.r.left + pad2() * 0.4f,
+                it.r.centerY() + leftText.getTextSize() / 3f, leftText);
+        smallText.setTextSize(viewH * 0.030f);
+        smallText.setColor(QM_AMBER);
+        cv.drawText("‹  ›", it.r.right - viewH * 0.045f,
+                it.r.centerY() + smallText.getTextSize() / 3f, smallText);
+    }
+
+    private void drawCapturesTab(Canvas cv, float x0, float x1, float y,
+                                 float gap, float secSize, float rowSize,
+                                 float subSize) {
+        int h = viewH;
+        qRowButton(cv, QM_CAPTURE, "📷  " + qs(R.string.qm_capture_png),
+                true, true);
+        qRowButton(cv, QM_EXPORT, qs(R.string.quick_export_log), false, true);
+        QItem exp = qItem(QM_EXPORT);
+        float gy = (exp != null ? exp.r.bottom : y) + gap * 3;
+        qSection(cv, x0, gy + h * 0.030f, secSize, R.string.qm_captures_recent);
+        gy += h * 0.045f + gap;
+        if (qThumbs.isEmpty()) {
+            leftText.setTextSize(subSize);
+            leftText.setColor(Color.argb(180, 205, 198, 192));
+            cv.drawText(qs(R.string.qm_captures_empty), x0,
+                    gy + h * 0.035f, leftText);
             return;
         }
-        for (int i = 0; i < drawerRows.length; i++) {
-            if (!drawerRows[i].contains(x, y)) continue;
-            switch (i) {
-            case 0: /* Touch controls show/hide */
+        float tw = (x1 - x0 - gap * 2) / 3f, th = tw * 9f / 16f;
+        for (int i = 0; i < qThumbs.size() && i < 6; i++) {
+            float tx = x0 + (i % 3) * (tw + gap);
+            float ty = gy + (i / 3) * (th + gap);
+            RectF dst = new RectF(tx, ty, tx + tw, ty + th);
+            try {
+                cv.drawBitmap(qThumbs.get(i), null, dst, null);
+            } catch (Throwable ignored) { }
+            stroke.setStrokeWidth(1.6f);
+            stroke.setColor(Color.argb(90, 255, 255, 255));
+            cv.drawRoundRect(dst, 8, 8, stroke);
+        }
+        stroke.setStrokeWidth(3f);
+    }
+
+    private void drawControlsTab(Canvas cv, float x0, float x1, float y,
+                                 float gap, float rowSize, float subSize) {
+        qRowSwitch(cv, QM_TOUCH, qs(R.string.quick_touch), shown);
+        qRowValue(cv, QM_SENS, qs(R.string.quick_sens,
+                String.format(Locale.US, "%.2f", mouseSens)));
+        qRowValue(cv, QM_RUMBLE, qs(R.string.quick_rumble, rumbleLabel()));
+        qRowValue(cv, QM_OPACITY,
+                qs(R.string.quick_opacity, Math.round(touchOpacity * 100f)));
+        qRowValue(cv, QM_SCALE, qs(R.string.quick_scale,
+                String.format(Locale.US, "%.2f", touchScale)));
+        qRowButton(cv, QM_EDIT, qs(R.string.quick_edit_layout), false, true);
+        qRowButton(cv, QM_RESET, qs(R.string.quick_reset_layout), false, true);
+    }
+
+    private void drawPowerTab(Canvas cv, float x0, float x1, float y,
+                              float gap, float rowSize, float subSize) {
+        int h = viewH;
+        RectF info = new RectF(x0, y + gap * 2, x1,
+                y + gap * 2 + h * 0.105f);
+        qCard(cv, info, false, false);
+        leftText.setTextSize(rowSize * 0.92f);
+        leftText.setColor(Color.rgb(240, 236, 232));
+        cv.drawText(qs(R.string.qm_power_info,
+                        qBatteryPct >= 0 ? qBatteryPct + "%" : "--%",
+                        qBatteryTempC >= 0 ? qBatteryTempC + "°C" : "--°C"),
+                info.left + pad2(), info.top + h * 0.042f, leftText);
+        leftText.setTextSize(subSize);
+        leftText.setColor(Color.argb(200, 205, 198, 192));
+        cv.drawText(qs(R.string.qm_ram_thermal_sub, thermalLabel()),
+                info.left + pad2(), info.top + h * 0.080f, leftText);
+        qRowButton(cv, QM_BACKUP, qs(R.string.qm_backup_save), true, true);
+        boolean saved = cacheSavedMs != 0
+                && android.os.SystemClock.uptimeMillis() - cacheSavedMs <= 2500;
+        qRowButton(cv, QM_SAVECACHE,
+                qs(saved ? R.string.quick_cache_saved
+                        : R.string.quick_save_cache), false, true);
+        qRowSwitch(cv, QM_PDATA, qs(R.string.quick_pdata), precompileAll);
+        /* No user pause path exists (menu must not pause the surface);
+         * drawn disabled and labelled, never faked. */
+        QItem pause = qItem(QM_PAUSE);
+        if (pause != null) {
+            if (qFocusId == QM_PAUSE) qCard(cv, pause.r, true, false);
+            leftText.setTextSize(rowSize);
+            leftText.setColor(Color.argb(150, 220, 215, 210));
+            cv.drawText(qs(R.string.qm_pause), pause.r.left + pad2() * 0.4f,
+                    pause.r.top + h * 0.038f, leftText);
+            leftText.setTextSize(subSize);
+            leftText.setColor(Color.argb(140, 200, 194, 188));
+            cv.drawText(qs(R.string.qm_pause_unavail),
+                    pause.r.left + pad2() * 0.4f,
+                    pause.r.top + h * 0.068f, leftText);
+        }
+        qRowButton(cv, QM_EXIT,
+                qs(exitConfirmArmed() ? R.string.quick_exit_confirm
+                        : R.string.quick_exit_to_launcher), false, true);
+        qRowButton(cv, QM_RESUME, qs(R.string.quick_resume), false, true);
+    }
+
+    /* ---- actions (existing paths only) ---- */
+    private void qSetCap(int cap) {
+        fpsCap = FpsCap.normalize(cap);
+        prefs.edit().putInt(Launcher.PREF_FPS, fpsCap).apply();
+        try {
+            if (getContext() instanceof Re7Activity)
+                ((Re7Activity) getContext()).onUserFpsCap(fpsCap);
+            else Re7Activity.nativeSetFpsCap(fpsCap);
+        } catch (Throwable ignored) { }
+        invalidate();
+    }
+
+    private void qCycleCap(int dir) {
+        int idx = 0;
+        for (int i = 0; i < qCapPillCount; i++)
+            if (qCapValues[i] == fpsCap) idx = i;
+        int n = qCapPillCount > 0 ? qCapPillCount : 1;
+        qSetCap(qCapValues[(idx + dir + n) % n]);
+    }
+
+    private float qStepValue(float cur, float[] steps, int dir) {
+        int best = 0;
+        float bestD = 999f;
+        for (int i = 0; i < steps.length; i++) {
+            float d = Math.abs(cur - steps[i]);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        int n = steps.length;
+        return steps[dir == 0 ? (best + 1) % n
+                : (best + dir + n) % n];
+    }
+
+    /* dir: -1 left, 0 tap/A, +1 right (steppers and pills use it). */
+    private void qActivate(int id, int dir) {
+        switch (id) {
+            case QM_CLOSE: closeDrawer(); return;
+            case QM_GEAR: setQTab(QM_TAB_CONTROLS); return;
+            case QM_HUD:
+                showFpsOverlay = !showFpsOverlay;
+                prefs.edit().putBoolean(PREF_FPS_OVERLAY, showFpsOverlay)
+                        .putBoolean(Launcher.PREF_FPS_HUD, showFpsOverlay)
+                        .apply();
+                break;
+            case QM_CAS: /* disabled: no CAS path in this build */ break;
+            case QM_CAP: qCycleCap(dir == 0 ? 1 : dir); return;
+            case QM_MEMSHED: runMemshed(); break;
+            case QM_CAPTURE:
+                closeDrawer();
+                if (getContext() instanceof Re7Activity)
+                    ((Re7Activity) getContext()).captureScreenshot();
+                return;
+            case QM_EXPORT:
+                if (getContext() instanceof Re7Activity)
+                    ((Re7Activity) getContext()).exportLogFromGame();
+                break;
+            case QM_TOUCH:
                 shown = !shown;
                 if (!shown) release();
                 break;
-            case 1: /* FPS HUD pill */
-                showFpsOverlay = !showFpsOverlay;
-                prefs.edit().putBoolean(PREF_FPS_OVERLAY, showFpsOverlay)
-                        .putBoolean(Launcher.PREF_FPS_HUD, showFpsOverlay).apply();
-                removeCallbacks(fpsTicker);
-                postDelayed(fpsTicker, 250);
+            case QM_EDIT:
+                editMode = true;
+                shown = true;
+                drawerOpen = false;
+                release();
                 break;
-            case 2: /* Background .pdata precompile: pref for next launch;
-                     * turning off also drops the cancel file the running
-                     * sweep polls, so it stops in this session too. */
+            case QM_RESET: resetLayout(); break;
+            case QM_OPACITY:
+                touchOpacity = qStepValue(touchOpacity, OPACITIES, dir);
+                prefs.edit().putFloat(Launcher.PREF_TOUCH_OPACITY,
+                        touchOpacity).apply();
+                break;
+            case QM_SCALE:
+                touchScale = qStepValue(touchScale, SCALES, dir);
+                prefs.edit().putFloat(Launcher.PREF_TOUCH_SCALE,
+                        touchScale).apply();
+                recomputeLayout();
+                break;
+            case QM_SENS:
+                mouseSens = qStepValue(mouseSens, SENS_STEPS, dir);
+                prefs.edit().putFloat(Launcher.PREF_MOUSE_SENS, mouseSens)
+                        .apply();
+                try { Re7Activity.nativeSetMouseSens(mouseSens); }
+                catch (Throwable ignored) { }
+                break;
+            case QM_RUMBLE: {
+                int[] order = { 3, 1, 2, 0 };
+                int idx = 0;
+                for (int i = 0; i < order.length; i++)
+                    if (order[i] == rumbleMode) idx = i;
+                int n = order.length;
+                rumbleMode = order[dir == 0 ? (idx + 1) % n
+                        : (idx + dir + n) % n];
+                prefs.edit().putInt(Launcher.PREF_RUMBLE, rumbleMode).apply();
+                try { Re7Activity.nativeSetRumbleMode(rumbleMode); }
+                catch (Throwable ignored) { }
+                break;
+            }
+            case QM_BACKUP:
+                if (getContext() instanceof Re7Activity)
+                    ((Re7Activity) getContext()).backupSaveFromGame();
+                break;
+            case QM_PAUSE: /* disabled, see drawPowerTab */ break;
+            case QM_SAVECACHE:
+                try { Re7Activity.nativeSyncCaches(); }
+                catch (Throwable ignored) { }
+                cacheSavedMs = android.os.SystemClock.uptimeMillis();
+                break;
+            case QM_PDATA:
                 precompileAll = !precompileAll;
-                prefs.edit().putBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, precompileAll).apply();
+                prefs.edit().putBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL,
+                        precompileAll).apply();
                 try {
                     java.io.File cancel = new java.io.File(
-                            Launcher.jitCacheDir((android.app.Activity) getContext()),
+                            Launcher.jitCacheDir(
+                                    (android.app.Activity) getContext()),
                             "precompile_all.cancel");
                     if (!precompileAll) {
                         cancel.getParentFile().mkdirs();
@@ -589,79 +1338,213 @@ public class PadView extends View {
                     }
                 } catch (Throwable ignored) { }
                 break;
-            case 3: /* FPS cap 30 -> 40 -> 48 -> 60, applied live to the pacer */
-                fpsCap = FpsCap.next(fpsCap);
-                prefs.edit().putInt(Launcher.PREF_FPS, fpsCap).apply();
-                /* Route through the activity so an opt-in thermal
-                 * ceiling (A2) still bounds a live cap raise. */
-                try {
-                    if (getContext() instanceof Re7Activity) ((Re7Activity) getContext()).onUserFpsCap(fpsCap);
-                    else Re7Activity.nativeSetFpsCap(fpsCap);
-                } catch (Throwable ignored) { }
-                break;
-            case 4: /* Save JIT + pipeline caches now, with feedback */
-                try { Re7Activity.nativeSyncCaches(); } catch (Throwable ignored) { }
-                cacheSavedMs = android.os.SystemClock.uptimeMillis();
-                break;
-            case 5: /* Export log via document picker */
-                if (getContext() instanceof Re7Activity) {
-                    ((Re7Activity) getContext()).exportLogFromGame();
-                }
-                break;
-            case 6: /* Edit Layout */
-                editMode = !editMode;
-                if (editMode) { shown = true; drawerOpen = false; release(); }
-                break;
-            case 7: /* Reset Layout */
-                resetLayout();
-                break;
-            case 8: /* Opacity */
-                touchOpacity = nextStep(touchOpacity, OPACITIES);
-                prefs.edit().putFloat(Launcher.PREF_TOUCH_OPACITY, touchOpacity).apply();
-                break;
-            case 9: /* Scale */
-                touchScale = nextStep(touchScale, SCALES);
-                prefs.edit().putFloat(Launcher.PREF_TOUCH_SCALE, touchScale).apply();
-                recomputeLayout();
-                break;
-            case 10: /* Mouse / Look Sensitivity */
-                mouseSens = nextStep(mouseSens, SENS_STEPS);
-                prefs.edit().putFloat(Launcher.PREF_MOUSE_SENS, mouseSens).apply();
-                try { Re7Activity.nativeSetMouseSens(mouseSens); } catch (Throwable ignored) { }
-                break;
-            case 11: /* Rumble Mode */
-                rumbleMode = (rumbleMode == 3) ? 1 : (rumbleMode == 1) ? 2 : (rumbleMode == 2) ? 0 : 3;
-                prefs.edit().putInt(Launcher.PREF_RUMBLE, rumbleMode).apply();
-                try { Re7Activity.nativeSetRumbleMode(rumbleMode); } catch (Throwable ignored) { }
-                break;
-            case 12: /* Screenshot: PixelCopy of the game surface only
-                      * (this overlay is not in it); close first so the
-                      * toast/scene are visible. Saves to
-                      * Pictures/RE7Recomp via MediaStore. */
-                closeDrawer();
-                if (getContext() instanceof Re7Activity) {
-                    ((Re7Activity) getContext()).captureScreenshot();
-                }
-                return;
-            case 13: /* Exit to Launcher: first tap arms, second within 3 s
-                      * exits; onDestroy syncs caches before the kill. */
+            case QM_EXIT:
                 if (exitConfirmArmed()) {
                     exitConfirmArmedMs = 0;
                     drawerOpen = false;
                     release();
-                    if (getContext() instanceof Re7Activity) {
+                    if (getContext() instanceof Re7Activity)
                         ((Re7Activity) getContext()).exitToLauncher();
-                    }
                 } else {
-                    exitConfirmArmedMs = android.os.SystemClock.uptimeMillis();
+                    exitConfirmArmedMs =
+                            android.os.SystemClock.uptimeMillis();
                 }
                 break;
-            case 14: /* Resume game */
-                closeDrawer();
+            case QM_RESUME: closeDrawer(); return;
+            default:
+                if (id >= QM_ID_TAB && id < QM_ID_TAB + 4) {
+                    setQTab(id - QM_ID_TAB);
+                    return;
+                }
+                break;
+        }
+        invalidate();
+    }
+
+    private void runMemshed() {
+        if (qMemshedBusy) return;
+        qMemshedBusy = true;
+        invalidate();
+        new Thread(() -> {
+            /* Real Java-heap GC only; native memshed stays automatic.
+             * Report measured free RAM after, not a promised delta. */
+            try {
+                System.gc();
+                Thread.sleep(200);
+            } catch (Throwable ignored) { }
+            final int free = ramFreePct();
+            post(() -> {
+                qMemshedBusy = false;
+                android.widget.Toast.makeText(getContext(),
+                        qs(R.string.qm_memshed_done,
+                                free >= 0 ? free : 0),
+                        android.widget.Toast.LENGTH_SHORT).show();
+                invalidate();
+            });
+        }, "quick-memshed").start();
+    }
+
+    private void loadThumbsAsync() {
+        if (qThumbsLoading) return;
+        qThumbsLoading = true;
+        new Thread(() -> {
+            java.util.ArrayList<android.graphics.Bitmap> out =
+                    new java.util.ArrayList<>();
+            try {
+                android.content.ContentResolver cr =
+                        getContext().getContentResolver();
+                String[] proj = {
+                        android.provider.MediaStore.Images.Media._ID };
+                String sel = android.provider.MediaStore.Images.Media
+                        .RELATIVE_PATH + " LIKE ?";
+                String[] args = { "Pictures/RE7Recomp%" };
+                try (android.database.Cursor c = cr.query(
+                        android.provider.MediaStore.Images.Media
+                                .EXTERNAL_CONTENT_URI, proj, sel, args,
+                        android.provider.MediaStore.Images.Media
+                                .DATE_ADDED + " DESC")) {
+                    while (c != null && c.moveToNext() && out.size() < 6) {
+                        long id = c.getLong(0);
+                        android.net.Uri uri = android.content
+                                .ContentUris.withAppendedId(
+                                android.provider.MediaStore.Images.Media
+                                        .EXTERNAL_CONTENT_URI, id);
+                        try {
+                            android.graphics.Bitmap b = cr.loadThumbnail(
+                                    uri, new android.util.Size(320, 180),
+                                    null);
+                            if (b != null) out.add(b);
+                        } catch (Throwable ignored) { }
+                    }
+                }
+            } catch (Throwable ignored) { }
+            post(() -> {
+                for (android.graphics.Bitmap b : qThumbs) {
+                    try { b.recycle(); } catch (Throwable ignored) { }
+                }
+                qThumbs.clear();
+                qThumbs.addAll(out);
+                qThumbsLoading = false;
+                if (drawerOpen) invalidate();
+            });
+        }, "quick-thumbs").start();
+    }
+
+    private void handleDrawerTap(float x, float y) {
+        layoutQuickMenu();
+        float lx = x - qSlideOffset();
+        if (lx < qPanel.left) { closeDrawer(); return; }
+        if (qTab == QM_TAB_PERF) {
+            for (int i = 0; i < qCapPillCount; i++) {
+                if (qCapPills[i] != null && qCapPills[i].contains(lx, y)) {
+                    qFocusId = QM_CAP;
+                    qSetCap(qCapValues[i]);
+                    return;
+                }
+            }
+        }
+        for (QItem it : qItems) {
+            if (it.r.contains(lx, y)) {
+                qFocusId = it.id;
+                qActivate(it.id, 0);
                 return;
             }
+        }
+    }
+
+    /* Gamepad navigation, called by Re7Activity.dispatchKeyEvent
+     * while the menu is open; every key is consumed there so nothing
+     * reaches the game. Returns true when handled. */
+    boolean handleNavKey(int keyCode) {
+        if (!drawerOpen) return false;
+        layoutQuickMenu();
+        switch (keyCode) {
+            case android.view.KeyEvent.KEYCODE_DPAD_UP:
+                qMoveFocus(-1); return true;
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
+                qMoveFocus(1); return true;
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT:
+                qNavHorizontal(-1); return true;
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:
+                qNavHorizontal(1); return true;
+            case android.view.KeyEvent.KEYCODE_BUTTON_L1:
+                setQTab((qTab + 3) % 4); return true;
+            case android.view.KeyEvent.KEYCODE_BUTTON_R1:
+                setQTab((qTab + 1) % 4); return true;
+            case android.view.KeyEvent.KEYCODE_BUTTON_A:
+            case android.view.KeyEvent.KEYCODE_ENTER:
+            case android.view.KeyEvent.KEYCODE_DPAD_CENTER:
+                qActivate(qFocusId, 0); return true;
+            case android.view.KeyEvent.KEYCODE_BUTTON_B:
+            case android.view.KeyEvent.KEYCODE_BACK:
+            case android.view.KeyEvent.KEYCODE_BUTTON_X:
+                closeDrawer(); return true;
+            default:
+                return true; /* swallow the rest: no game input */
+        }
+    }
+
+    /* Analog stick / hat navigation with edge trigger + repeat. */
+    void handleNavAxis(float ax, float ay) {
+        if (!drawerOpen) return;
+        int dx = ax > 0.6f ? 1 : ax < -0.6f ? -1 : 0;
+        int dy = ay > 0.6f ? 1 : ay < -0.6f ? -1 : 0;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (dx == 0 && dy == 0) { qAxisDirX = qAxisDirY = 0; return; }
+        boolean fresh = dx != qAxisDirX || dy != qAxisDirY;
+        if (!fresh && now - qAxisLastMs < 240) return;
+        qAxisDirX = dx;
+        qAxisDirY = dy;
+        qAxisLastMs = now;
+        layoutQuickMenu();
+        if (dy != 0) qMoveFocus(dy);
+        else if (dx != 0) qNavHorizontal(dx);
+    }
+
+    private void qMoveFocus(int dir) {
+        /* Up from the first row lands on the current tab; down from
+         * a tab lands on the first row (Steam Deck feel). */
+        if (dir < 0 && qFocusId == firstContentId(qTab)) {
+            qFocusId = QM_ID_TAB + qTab;
             invalidate();
             return;
+        }
+        if (dir > 0 && qFocusId >= QM_ID_TAB && qFocusId < QM_ID_TAB + 4) {
+            qFocusId = firstContentId(qTab);
+            invalidate();
+            return;
+        }
+        java.util.ArrayList<Integer> ids = new java.util.ArrayList<>();
+        for (QItem it : qItems) {
+            if (it.id == QM_CLOSE || it.id == QM_GEAR) continue;
+            ids.add(it.id);
+        }
+        if (ids.isEmpty()) return;
+        int idx = ids.indexOf(qFocusId);
+        if (idx < 0) idx = 0;
+        else idx = (idx + dir + ids.size()) % ids.size();
+        qFocusId = ids.get(idx);
+        invalidate();
+    }
+
+    private void qNavHorizontal(int dir) {
+        if (qFocusId >= QM_ID_TAB && qFocusId < QM_ID_TAB + 4) {
+            setQTab((qTab + dir + 4) % 4);
+            qFocusId = QM_ID_TAB + qTab;
+            invalidate();
+            return;
+        }
+        switch (qFocusId) {
+            case QM_CAP: case QM_OPACITY: case QM_SCALE:
+            case QM_SENS: case QM_RUMBLE:
+                qActivate(qFocusId, dir);
+                break;
+            case QM_HUD: case QM_TOUCH: case QM_PDATA:
+                qActivate(qFocusId, 0);
+                break;
+            default:
+                qMoveFocus(dir);
+                break;
         }
     }
 
@@ -709,6 +1592,7 @@ public class PadView extends View {
     }
 
     public boolean handleCapturedPointerEvent(MotionEvent e) {
+        if (drawerOpen) { syncMouseButtons(0); return true; }
         int a = e.getActionMasked();
         switch (a) {
         case MotionEvent.ACTION_MOVE:
@@ -737,6 +1621,7 @@ public class PadView extends View {
     }
 
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
+        if (drawerOpen && isMouseEvent(e)) return true;
         if (isMouseEvent(e)) {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_HOVER_MOVE) {
@@ -768,12 +1653,14 @@ public class PadView extends View {
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (isMouseEvent(e)) {
             int a = e.getActionMasked();
+            if (drawerOpen) {
+                if (a == MotionEvent.ACTION_DOWN)
+                    handleDrawerTap(e.getX(), e.getY());
+                return true;
+            }
             if (a == MotionEvent.ACTION_DOWN) {
                 if (gearBtn.contains(e.getX(), e.getY())) {
-                    drawerOpen = !drawerOpen;
-                    exitConfirmArmedMs = 0;
-                    if (drawerOpen) { removeCallbacks(fpsTicker); postDelayed(fpsTicker, 250); }
-                    invalidate();
+                    if (drawerOpen) closeDrawer(); else openDrawer();
                     return true;
                 }
                 if (drawerOpen) { handleDrawerTap(e.getX(), e.getY()); return true; }
@@ -802,16 +1689,8 @@ public class PadView extends View {
 
         /* Quick Settings Drawer intercepts touches cleanly */
         if (drawerOpen) {
-            if (a == MotionEvent.ACTION_DOWN) {
-                if (gearBtn.contains(e.getX(idx), e.getY(idx))) {
-                    drawerOpen = false;
-                    exitConfirmArmedMs = 0;
-                    if (gameSurface != null) gameSurface.requestFocus();
-                    invalidate();
-                } else {
-                    handleDrawerTap(e.getX(idx), e.getY(idx));
-                }
-            }
+            if (a == MotionEvent.ACTION_DOWN)
+                handleDrawerTap(e.getX(idx), e.getY(idx));
             return true;
         }
 
@@ -828,12 +1707,9 @@ public class PadView extends View {
                     return true;
                 }
                 if (gearBtn.contains(tx, ty)) {
-                    drawerOpen = true;
                     dragTarget = -99;
                     saveLayout();
-                    removeCallbacks(fpsTicker);
-                    postDelayed(fpsTicker, 250);
-                    invalidate();
+                    openDrawer();
                     return true;
                 }
                 int h = hit(tx, ty);
@@ -874,11 +1750,7 @@ public class PadView extends View {
         case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: {
             int h = hit(e.getX(idx), e.getY(idx));
             if (h == -5) {
-                drawerOpen = true;
-                release();
-                removeCallbacks(fpsTicker);
-                postDelayed(fpsTicker, 250);
-                invalidate();
+                openDrawer();
                 return true;
             }
             if (h == -3) { shown = !shown; release(); invalidate(); return true; }

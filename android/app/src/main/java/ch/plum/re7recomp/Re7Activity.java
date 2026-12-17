@@ -195,8 +195,9 @@ public class Re7Activity extends SDLActivity {
     }
 
     @Override protected String[] getArguments() {
-        String g = getIntent() != null ? getIntent().getStringExtra("game_dir") : null;
-        String u = getIntent() != null ? getIntent().getStringExtra("user_dir") : null;
+        Intent in = Launcher.normalizeIntent(getIntent());
+        String g = in.getStringExtra("game_dir");
+        String u = in.getStringExtra("user_dir");
         String userPath = u != null ? u : Launcher.userDir(this).getAbsolutePath();
         seedBundledAotCache(this, new File(userPath, "jit_cache"));
         return new String[] {
@@ -226,6 +227,11 @@ public class Re7Activity extends SDLActivity {
     static native int nativeGetBootStage();
 
     @Override protected void onCreate(Bundle b) {
+        /* Normalize before super/SDL: SDLActivity.onCreate reads
+         * getIntent().getData(), and every extra read below goes
+         * through this intent. b == null stays as-is (fresh-start
+         * contract; SDL/Activity handle it, we never read b). */
+        setIntent(Launcher.normalizeIntent(getIntent()));
         super.onCreate(b);
         /* Predictive back (Android 13+/16 gesture): with
          * enableOnBackInvokedCallback in the manifest, the system routes
@@ -239,7 +245,7 @@ public class Re7Activity extends SDLActivity {
         if (mSurface == null) return;
         initVibrator();
         try { nativeBindHost(); } catch (Throwable ignored) { }
-        android.content.Intent in = getIntent();
+        android.content.Intent in = Launcher.normalizeIntent(getIntent());
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
         touchMode = (in != null && in.hasExtra("touch_mode")) ? in.getStringExtra("touch_mode") : prefs.getString(Launcher.PREF_TOUCH, "auto");
         if (mLayout != null) {
@@ -291,7 +297,7 @@ public class Re7Activity extends SDLActivity {
         boolean tbdrSafe = (in != null && in.hasExtra("tbdr_safe")) ? in.getBooleanExtra("tbdr_safe", true) : prefs.getBoolean(Launcher.PREF_TBDR_SAFE, true);
         String dxvkVer = (in != null && in.hasExtra("dxvk_ver")) ? in.getStringExtra("dxvk_ver") : prefs.getString(Launcher.PREF_DXVK_VER, "1.9.2");
         String dxvkAsync = (in != null && in.hasExtra("dxvk_async")) ? in.getStringExtra("dxvk_async") : prefs.getString(Launcher.PREF_DXVK_ASYNC, "gpl_async");
-        String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, "2048");
+        String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, MaliPreset.VRAM_MB);
         int rumbleMode = (in != null && in.hasExtra("rumble_mode")) ? in.getIntExtra("rumble_mode", 3) : prefs.getInt(Launcher.PREF_RUMBLE, 3);
         float mouseSens = (in != null && in.hasExtra("mouse_sens")) ? in.getFloatExtra("mouse_sens", 1.0f) : prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
 
@@ -348,6 +354,7 @@ public class Re7Activity extends SDLActivity {
         else nativeSetenv("W64_NCPU", "");
         if (shaderThreads != null && !shaderThreads.isEmpty()) nativeSetenv("HP_DXVK_ASYNC_THREADS", shaderThreads);
         android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+        /* fpsCap 0 = Livre: preferredRefreshRate 0 = no preference. */
         float prefHz = (float) fpsCap;
         if (fpsCap == 48 && android.os.Build.VERSION.SDK_INT >= 23) {
             try {
@@ -1022,6 +1029,68 @@ public class Re7Activity extends SDLActivity {
         }
     }
 
+    private volatile boolean quickBackupRunning;
+
+    /* Quick Menu (Energia): same AutoBackup path/prefs the Launcher
+     * uses, on a background thread; dedup makes an unchanged save a
+     * no-op. Runs in the :game process while the Launcher (main
+     * process) is not open, so the per-process AutoBackup lock is
+     * not contended in normal flow. */
+    void backupSaveFromGame() {
+        if (quickBackupRunning) {
+            Toast.makeText(this, R.string.qm_backup_busy,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        quickBackupRunning = true;
+        Toast.makeText(this, R.string.qm_backup_busy,
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                SharedPreferences p = getSharedPreferences(
+                        Launcher.PREFS, MODE_PRIVATE);
+                String last = p.getString(Launcher.PREF_AUTO_BACKUP_LAST, "");
+                int cut = last.indexOf(" (");
+                AutoBackup.Result r = AutoBackup.run(
+                        Launcher.backupDir(this), Launcher.saveDir(this),
+                        new File(Launcher.userDir(this), "steam_saves"),
+                        Launcher.userDir(this), "quick-menu",
+                        "v" + BuildConfig.VERSION_NAME + " ("
+                                + BuildConfig.VERSION_CODE + ")",
+                        p.getString(Launcher.PREF_AUTO_BACKUP_FP, ""),
+                        cut > 0 ? last.substring(0, cut) : last, null);
+                p.edit().putLong(Launcher.PREF_AUTO_BACKUP_AT,
+                        System.currentTimeMillis()).apply();
+                final int msg;
+                if (r.kind == AutoBackup.Kind.DONE) {
+                    SharedPreferences.Editor e = p.edit().putString(
+                            Launcher.PREF_AUTO_BACKUP_LAST,
+                            r.file.getName() + " (" + (r.bytes >> 20)
+                                    + " MiB)");
+                    if (!r.fingerprint.isEmpty())
+                        e.putString(Launcher.PREF_AUTO_BACKUP_FP,
+                                r.fingerprint);
+                    e.apply();
+                    msg = R.string.qm_backup_done;
+                } else if (r.kind == AutoBackup.Kind.SKIPPED_UNCHANGED
+                        || r.kind == AutoBackup.Kind.SKIPPED_EMPTY) {
+                    msg = R.string.qm_backup_unchanged;
+                } else {
+                    msg = R.string.qm_backup_failed;
+                }
+                runOnUiThread(() -> Toast.makeText(this, msg,
+                        Toast.LENGTH_LONG).show());
+            } catch (Throwable t) {
+                Log.w("RE7Recomp", "quick backup failed: " + t);
+                runOnUiThread(() -> Toast.makeText(this,
+                        R.string.qm_backup_failed,
+                        Toast.LENGTH_LONG).show());
+            } finally {
+                quickBackupRunning = false;
+            }
+        }, "quick-backup").start();
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         /* Same guard as Launcher: the document picker can return a
          * null Intent or one with null extras, which NPEs inside
@@ -1033,10 +1102,7 @@ public class Re7Activity extends SDLActivity {
          * so SDLActivity/our reads never see null data/extras. A
          * normalized empty Intent has getData() == null, so the
          * cancel path below is unchanged. */
-        if (data == null) data = new Intent();
-        if (data.getExtras() == null) {
-            data.putExtras(new android.os.Bundle());
-        }
+        data = Launcher.normalizeIntent(data);
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != EXPORT_LOG_REQ || resultCode != RESULT_OK
                 || data == null || data.getData() == null) return;
@@ -1063,6 +1129,14 @@ public class Re7Activity extends SDLActivity {
         }, "quick-log-export").start();
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        /* singleTask relaunch: keep getIntent() current and
+         * normalized instead of the stale first-launch intent. */
+        Intent normalized = Launcher.normalizeIntent(intent);
+        super.onNewIntent(normalized);
+        setIntent(normalized);
+    }
+
     void exitToLauncher() {
         if (exitToLauncherStarted || isFinishing()) return;
         exitToLauncherStarted = true;
@@ -1082,8 +1156,43 @@ public class Re7Activity extends SDLActivity {
         handleBack();
     }
 
+    /* Key whose Quick Menu press closed the menu: its repeats/UP are
+     * swallowed so holding B/X/A cannot leak into the game. */
+    private int quickMenuSwallowKey = -1;
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int kc = event.getKeyCode();
+        if (quickMenuSwallowKey == kc) {
+            if (event.getAction() == KeyEvent.ACTION_UP
+                    || (event.getAction() == KeyEvent.ACTION_DOWN
+                        && event.getRepeatCount() == 0)) {
+                quickMenuSwallowKey = -1;
+                if (event.getAction() == KeyEvent.ACTION_UP) return true;
+            } else {
+                return true;
+            }
+        }
+        /* Quick Menu open: D-Pad/analog buttons navigate the panel and
+         * nothing reaches the game (overlay only; the SDL surface and
+         * its lifecycle are untouched). Volume keys still pass.
+         * Only D-Pad directions may auto-repeat: a held A would
+         * otherwise re-activate rows (and confirm the exit row). */
+        if (padView != null && padView.isQuickMenuOpen()
+                && kc != KeyEvent.KEYCODE_VOLUME_UP
+                && kc != KeyEvent.KEYCODE_VOLUME_DOWN
+                && kc != KeyEvent.KEYCODE_VOLUME_MUTE) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && (event.getRepeatCount() == 0
+                        || kc == KeyEvent.KEYCODE_DPAD_UP
+                        || kc == KeyEvent.KEYCODE_DPAD_DOWN
+                        || kc == KeyEvent.KEYCODE_DPAD_LEFT
+                        || kc == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                padView.handleNavKey(kc);
+                if (!padView.isQuickMenuOpen())
+                    quickMenuSwallowKey = kc;
+            }
+            return true;
+        }
         if (kc == KeyEvent.KEYCODE_BACK) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 int src = event.getSource();
@@ -1136,6 +1245,30 @@ public class Re7Activity extends SDLActivity {
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         int src = event.getSource();
+        /* Mouse hover/scroll must not drive the game behind the menu
+         * either (clicks still arrive as touch events on PadView). */
+        if (padView != null && padView.isQuickMenuOpen()
+                && ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                    || (src & InputDevice.SOURCE_MOUSE_RELATIVE)
+                        == InputDevice.SOURCE_MOUSE_RELATIVE)
+                && (src & InputDevice.SOURCE_GAMEPAD)
+                        != InputDevice.SOURCE_GAMEPAD
+                && (src & InputDevice.SOURCE_JOYSTICK)
+                        != InputDevice.SOURCE_JOYSTICK) {
+            return true;
+        }
+        if (padView != null && padView.isQuickMenuOpen()
+                && ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    || (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)) {
+            float hx = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+            float hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            float ax = hx != 0f ? hx
+                    : event.getAxisValue(MotionEvent.AXIS_X);
+            float ay = hy != 0f ? hy
+                    : event.getAxisValue(MotionEvent.AXIS_Y);
+            padView.handleNavAxis(ax, ay);
+            return true; // sticks must not drive the game behind the menu
+        }
         if (waitActive()
                 && ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                     || (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)) {

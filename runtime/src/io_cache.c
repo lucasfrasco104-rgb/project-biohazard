@@ -339,6 +339,10 @@ static struct {
     uint64_t reads, hit_blocks, miss_blocks, fills, updates, dropped_gen,
              dedup, evictions, invalidations, bypass, bytes_saved, mmap_bypass;
 } g_pak_st;
+/* Memshed dynamic cap in bytes; 0 = no cap (configured budget rules).
+ * Guarded by g_pak_mu. Set by hp_io_cache_shed(), cleared by
+ * hp_io_cache_shed_restore() when pressure recovers. */
+static uint64_t g_pak_cap;
 
 int hp_pakcache_is_pak_path(const char *path)
 {
@@ -398,6 +402,17 @@ static ssize_t pread_full(int fd, void *dst, size_t len, uint64_t off)
         done += (size_t)n;
     }
     return (ssize_t)done;
+}
+
+/* Caller holds g_pak_mu. */
+static uint64_t pak_valid_blocks_locked(void)
+{
+    uint64_t n = 0;
+    if (g_pak) {
+        uint64_t total = g_pak_nsets * PAK_WAYS;
+        for (uint64_t i = 0; i < total; i++) if (g_pak[i].valid) n++;
+    }
+    return n;
 }
 
 ssize_t hp_pakcache_read(int fd, uint64_t dev, uint64_t ino,
@@ -527,6 +542,15 @@ ssize_t hp_pakcache_read(int fd, uint64_t dev, uint64_t ino,
                     } else {
                         g_pak_st.dedup++;
                     }
+                } else if (g_pak_cap &&
+                           /* Memshed cap: count valid blocks (table is
+                            * <=512 slots, fills are 256 KiB preads, and
+                            * this scan runs only under pressure). Over
+                            * cap: serve the read, cache nothing. An
+                            * invalid slot in this set may still be
+                            * reused below when under cap. */
+                           pak_valid_blocks_locked() * PAK_BLOCK >= g_pak_cap) {
+                    g_pak_st.dropped_gen++;   /* dropped: pressure cap */
                 } else {
                     /* Pass 2: first invalid way, else LRU way. */
                     int slot = -1, lru = 0;
@@ -698,6 +722,87 @@ void hp_pakcache_note_mmap_bypass(const char *path, uint64_t len)
                 "does not go through the pak block cache)",
                 (unsigned long long)n, base_name(path),
                 (unsigned long long)len);
+}
+
+/* ---------------------------------------------------------------- memshed */
+unsigned long hp_io_cache_shed(unsigned pct_of_budget)
+{
+    const io_cfg_t *cfg = io_cfg();
+    if (pct_of_budget > 100) pct_of_budget = 100;
+    unsigned long freed = 0;
+
+    /* Save memcache: drop whole (recreatable from disk), bump the
+     * generation so an in-flight fill cannot resurrect it. */
+    pthread_mutex_lock(&g_save_mu);
+    g_save_gen++;
+    for (int i = 0; i < SAVE_SLOTS; i++) {
+        if (g_save[i].key) {
+            freed += (unsigned long)(g_save[i].len + strlen(g_save[i].key) + 1);
+            free(g_save[i].key);
+            free(g_save[i].data);
+            memset(&g_save[i], 0, sizeof g_save[i]);
+        }
+    }
+    g_save_bytes = 0;
+    pthread_mutex_unlock(&g_save_mu);
+
+    /* Pak LRU: free retained buffers of invalid slots (invalidation
+     * kept them allocated), then LRU valid blocks down to the target.
+     * Frees under g_pak_mu: a concurrent hit copies under the same
+     * mutex, an in-flight fill owns its private buffer until insert
+     * (and the cap below then refuses regrowth). No guest memory. */
+    uint64_t target = cfg->pak_budget * pct_of_budget / 100;
+    uint64_t pak_freed = 0, blocks_before = 0, blocks_after = 0;
+    pthread_mutex_lock(&g_pak_mu);
+    if (cfg->pak_enabled)
+        g_pak_cap = target ? target : PAK_BLOCK;  /* never fully off here */
+    if (g_pak) {
+        uint64_t total = g_pak_nsets * PAK_WAYS;
+        blocks_before = pak_valid_blocks_locked();
+        for (uint64_t i = 0; i < total; i++) {
+            if (!g_pak[i].valid && g_pak[i].data) {
+                free(g_pak[i].data);
+                g_pak[i].data = NULL;
+                pak_freed += PAK_BLOCK;
+            }
+        }
+        while (pak_valid_blocks_locked() * PAK_BLOCK > target) {
+            uint64_t lru = total;
+            for (uint64_t i = 0; i < total; i++)
+                if (g_pak[i].valid &&
+                    (lru == total || g_pak[i].tick < g_pak[lru].tick))
+                    lru = i;
+            if (lru == total) break;
+            free(g_pak[lru].data);
+            g_pak[lru].data = NULL;
+            g_pak[lru].valid = 0;
+            pak_freed += PAK_BLOCK;
+            g_pak_st.evictions++;
+        }
+        blocks_after = pak_valid_blocks_locked();
+    }
+    uint64_t cap_now = g_pak_cap;
+    pthread_mutex_unlock(&g_pak_mu);
+    freed += (unsigned long)pak_freed;
+    w64_log("[io-cache] memshed shed pct=%u save_enabled=%d pak_enabled=%d "
+            "pak_blocks %llu->%llu cap=%llu MiB freed=%lu bytes%s",
+            pct_of_budget, cfg->save_enabled, cfg->pak_enabled,
+            (unsigned long long)blocks_before,
+            (unsigned long long)blocks_after,
+            (unsigned long long)(cap_now >> 20), freed,
+            cfg->pak_enabled ? "" : " (pak off by default, not re-enabled)");
+    return freed;
+}
+
+void hp_io_cache_shed_restore(void)
+{
+    pthread_mutex_lock(&g_pak_mu);
+    uint64_t was = g_pak_cap;
+    g_pak_cap = 0;
+    pthread_mutex_unlock(&g_pak_mu);
+    if (was)
+        w64_log("[io-cache] memshed cap restored (was %llu MiB, configured budget rules again)",
+                (unsigned long long)(was >> 20));
 }
 
 /* ----------------------------------------------------------------- summary */

@@ -27,10 +27,12 @@ public class TestFpsCap {
 
         // Every supported step survives normalization (48 was the
         // Quick-Menu coercion bug, 40 the Launcher/native one).
-        for (int v : new int[] { 30, 40, 48, 60 }) {
+        for (int v : new int[] { 30, 40, 48, 60, 0 }) {
             check("normalize " + v, normalize.invoke(null, v), v);
         }
-        check("normalize 0 clamps low", normalize.invoke(null, 0), 30);
+        check("normalize 0 is Livre", normalize.invoke(null, 0), 0);
+        check("normalize negative is Livre", normalize.invoke(null, -5), 0);
+        check("normalize 15 clamps low", normalize.invoke(null, 15), 30);
         check("normalize 240 clamps high", normalize.invoke(null, 240), 60);
         check("normalize 35 ties low", normalize.invoke(null, 35), 30);
         check("normalize 44 ties low", normalize.invoke(null, 44), 40);
@@ -40,13 +42,15 @@ public class TestFpsCap {
         check("next 30", next.invoke(null, 30), 40);
         check("next 40", next.invoke(null, 40), 48);
         check("next 48", next.invoke(null, 48), 60);
-        check("next 60 wraps", next.invoke(null, 60), 30);
+        check("next 60 to Livre", next.invoke(null, 60), 0);
+        check("next Livre wraps", next.invoke(null, 0), 30);
 
         // Launcher descending cycle covers the same domain.
         check("prev 60", prev.invoke(null, 60), 48);
         check("prev 48", prev.invoke(null, 48), 40);
         check("prev 40", prev.invoke(null, 40), 30);
-        check("prev 30 wraps", prev.invoke(null, 30), 60);
+        check("prev 30 to Livre", prev.invoke(null, 30), 0);
+        check("prev Livre wraps", prev.invoke(null, 0), 60);
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");

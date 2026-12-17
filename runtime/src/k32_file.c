@@ -1009,6 +1009,32 @@ int w64_fileobj_pool_step(int budget)
     return n;
 }
 
+/* Memshed step 1: free ALL retained file/find structs (own inactive
+ * pool, incl. the wave4 floor -- under <12% MemAvailable the floor is
+ * a luxury; next open callocs, the old path). Pooled structs are
+ * closed/recycled already, never guest-visible. Frees outside the
+ * pool lock like w64_fileobj_pool_step. Returns real bytes freed. */
+unsigned long hp_fileobj_pool_shed(void)
+{
+    void *victims[FOBJ_POOL_CAP + FIND_POOL_CAP];
+    unsigned long freed = 0;
+    int n = 0;
+    pthread_mutex_lock(&g_fobj_pool_mu);
+    while (g_find_pool_n > 0) {
+        victims[n++] = g_find_pool[--g_find_pool_n];
+        freed += sizeof(findobj_t);
+    }
+    while (g_fobj_pool_n > 0) {
+        victims[n++] = g_fobj_pool[--g_fobj_pool_n];
+        freed += sizeof(fobj_t);
+    }
+    pthread_mutex_unlock(&g_fobj_pool_mu);
+    for (int i = 0; i < n; i++) free(victims[i]);
+    if (freed)
+        w64_log("[wave4] fileobj pool memshed shed structs=%d freed=%lu bytes", n, freed);
+    return freed;
+}
+
 static int wild(const char *p, const char *s)
 {
     if (!strcmp(p, "*.*")) return 1;

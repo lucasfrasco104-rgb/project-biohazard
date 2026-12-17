@@ -15,6 +15,7 @@
 #include "w64.h"
 #include "hp_wave3.h"
 #include "hp_wave6.h"
+#include "hp_audio_prio.h"
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -508,6 +509,17 @@ static void GetMute_(CPU *c) { wr32(A(1), 0); RET(S_OK_); }
 static void *pump_thread(void *arg)
 {
     client_t *cl = arg;
+    /* Item5 (hp_audio_prio.h): the pump had no priority request and
+     * inherited the creator guest thread's affinity mask. Same
+     * placement as the XAudio2 mixer: little+escape affinity and the
+     * verified nice ladder (target -16). HP_AUDIO_PRIO=0 restores the
+     * exact legacy (no request), HP_AUDIO_AFFINITY=0 the inherited
+     * mask. Before sink open, so an SDL/AAudio thread spawned by the
+     * open inherits audio placement. */
+    int audio_aff = hp_audio_affinity_from_env();
+    hp_audio_prio_result_t audio_prio = hp_audio_thread_place(
+        "audio-pump", hp_audio_prio_target_from_env(), audio_aff,
+        0 /* legacy nice (unused) */, 0 /* legacy: no request */);
     int have_sink = w64_audio_sink_open(RATE, CH) == 0;
     /* Same HP_AUDIO_Q_MULT knob as the XAudio2 mixer (2..6, default 4 =
      * unchanged queue cap below). Period stays 10 ms either way: changing
@@ -524,8 +536,10 @@ static void *pump_thread(void *arg)
      * restores q_cap exactly. */
     hp_w6_bp_t bp;
     hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
-    w64_log("[wasapi] output %s q_mult %d period %u frames bp %d",
-            have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames, bp.enabled);
+    w64_log("[wasapi] output %s q_mult %d period %u frames bp %d nice %d->%d prio_tgt %d prio_err %d aff %d",
+            have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames, bp.enabled,
+            audio_prio.before, audio_prio.after, audio_prio.target,
+            audio_prio.err, audio_aff);
     float *out = malloc(sizeof(float) * CH * cl->period_frames);
     /* Raw-frame snapshot for the fast path: one period in client format
      * (fmt is fixed at Initialize, before the pump starts). */

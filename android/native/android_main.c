@@ -176,6 +176,15 @@ int hp_mf_video_active(void) __attribute__((weak));
 unsigned long hp_audio_pool_shed(void) __attribute__((weak));
 unsigned long hp_mf_pool_shed(void) __attribute__((weak));
 unsigned long hp_wasapi_stage_shed(void) __attribute__((weak));
+/* Memshed-real targets (item 6): own inactive buffers only. Weak so a
+ * build without a module sheds 0 at that target instead of failing. */
+unsigned long hp_steam_rs_shed(void) __attribute__((weak));
+unsigned long hp_fileobj_pool_shed(void) __attribute__((weak));
+unsigned long hp_io_cache_shed(unsigned pct) __attribute__((weak));
+void hp_io_cache_shed_restore(void) __attribute__((weak));
+/* bionic/Scudo does not export malloc_trim (re2_compat.c precedent):
+ * weak ref is NULL there, mallopt(M_PURGE) is the Android purge. */
+__attribute__((weak)) extern int malloc_trim(size_t pad);
 static volatile int g_hp_contain_on;
 int hp_contain_active(void) { return g_hp_contain_on; }
 
@@ -207,29 +216,72 @@ static unsigned wave3_mem_avail_pct(long *avail_mb_out)
     if (avail_mb_out) *avail_mb_out = avail_kb >> 10;
     return (unsigned)((avail_kb * 100) / total_kb);
 }
-static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb)
+/* Own RSS (kB) from /proc/self/status; -1 unknown. Used to MEASURE
+ * the heap purge instead of the old hardcoded freed=0 (0.5.22 log:
+ * 3 steps, freed=0 -- step 3 never measured anything, steps 1-2 pools
+ * were empty/tiny, and the big own caches were never shed at all). */
+static long wave3_self_rss_kb(void)
 {
-    unsigned long freed = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    long rss = -1;
+    char line[128];
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "VmRSS: %ld kB", &rss) == 1) break;
+    fclose(f);
+    return rss;
+}
+
+/* real=1 (default): shed every own inactive buffer we actually hold.
+ * real=0 (HP_MEMSHED_REAL=0): exact old 3 steps, for bisect.
+ * Never touched: guest VirtualAlloc/heap, JIT arena, DXVK pipelines,
+ * active audio/MF buffers, resolution/swapchain, re7.exe. The pak
+ * cache stays OFF by default (black-screen suspect); hp_io_cache_shed
+ * only shrinks it when the user re-enabled it for bisect. */
+static void wave3_shed_step(unsigned step, unsigned avail_pct, long avail_mb,
+                            int real)
+{
+    unsigned long freed = 0, a = 0, b = 0, c = 0, d = 0;
     const char *what = "?";
+    long rss0 = wave3_self_rss_kb();
     switch (step) {
     case 1:
-        what = "audio-obj-pool";
-        if (hp_audio_pool_shed) freed = hp_audio_pool_shed();
+        what = real ? "audio+fileobj-pools+prefetch-cut" : "audio-obj-pool";
+        if (hp_audio_pool_shed) a = hp_audio_pool_shed();
+        if (real && hp_fileobj_pool_shed) b = hp_fileobj_pool_shed();
+        if (real) c = hp_prefetch_shed();   /* 0 bytes, state logged */
+        freed = a + b + c;
         break;
     case 2:
-        what = "mf-fbuf-pool+wasapi-stage";
-        if (hp_mf_pool_shed) freed += hp_mf_pool_shed();
-        if (hp_wasapi_stage_shed) freed += hp_wasapi_stage_shed();
+        what = real ? "mf+wasapi-stage+steam-rs+io-cache-shrink25"
+                    : "mf-fbuf-pool+wasapi-stage";
+        if (hp_mf_pool_shed) a = hp_mf_pool_shed();
+        if (hp_wasapi_stage_shed) b = hp_wasapi_stage_shed();
+        if (real && hp_steam_rs_shed) c = hp_steam_rs_shed();
+        if (real && hp_io_cache_shed) d = hp_io_cache_shed(25);
+        freed = a + b + c + d;
         break;
-    case 3:
-        what = "heap-purge";
+    case 3: {
+        what = "heap-purge-measured";
+        int purge_rc = -1, trim_rc = -1;
 #ifdef M_PURGE
-        mallopt(M_PURGE, 0);
+        purge_rc = mallopt(M_PURGE, 0);
 #endif
+        if (malloc_trim) trim_rc = malloc_trim(0);
+        long rss1 = wave3_self_rss_kb();
+        long delta_kb = (rss0 >= 0 && rss1 >= 0) ? rss0 - rss1 : 0;
+        freed = delta_kb > 0 ? (unsigned long)delta_kb * 1024ul : 0;
+        w64_log("[wave3] memshed heap-purge mallopt_M_PURGE=%d malloc_trim=%d "
+                "rss %ld->%ld kB delta=%ld kB (concurrent threads make this "
+                "a measured estimate, not an exact free count)",
+                purge_rc, trim_rc, rss0, rss1, delta_kb);
         break;
     }
-    w64_log("[wave3] memshed step %u (%s): freed %lu bytes, MemAvailable %u%% (%ld MB)",
-            step, what, freed, avail_pct, avail_mb);
+    }
+    long rss1 = wave3_self_rss_kb();
+    w64_log("[wave3] memshed step %u (%s): freed %lu bytes "
+            "(parts %lu+%lu+%lu+%lu) rss %ld->%ld kB, MemAvailable %u%% (%ld MB)",
+            step, what, freed, a, b, c, d, rss0, rss1, avail_pct, avail_mb);
 }
 
 static void *cache_save_thread(void *arg)
@@ -253,6 +305,7 @@ static void *cache_save_thread(void *arg)
     hp_memshed_init(&memshed);
     const int contain_on = wave3_env_on("HP_CONTAIN");
     const int memshed_on = wave3_env_on("HP_MEMSHED");
+    const int memshed_real = wave3_env_on("HP_MEMSHED_REAL");
     unsigned low_pct = HP_MEMSHED_LOW_PCT_DEFAULT;
     unsigned high_pct = HP_MEMSHED_HIGH_PCT_DEFAULT;
     { const char *e = getenv("HP_MEMSHED_LOW_PCT");
@@ -260,9 +313,17 @@ static void *cache_save_thread(void *arg)
     { const char *e = getenv("HP_MEMSHED_HIGH_PCT");
       if (e && atoi(e) > 0 && atoi(e) < 95) high_pct = (unsigned)atoi(e); }
     int save_pending = 0;   /* a periodic save deferred by containment */
-    w64_log("[wave3] contain %s memshed %s (low %u%% high %u%%)",
-            contain_on ? "on" : "off(HP_CONTAIN=0)",
-            memshed_on ? "on" : "off(HP_MEMSHED=0)", low_pct, high_pct);
+    { char rearm_buf[48];
+      if (memshed_real)
+          snprintf(rearm_buf, sizeof rearm_buf, "%llus",
+                   (unsigned long long)(HP_MEMSHED_REARM_MS / 1000));
+      else
+          snprintf(rearm_buf, sizeof rearm_buf, "off(HP_MEMSHED_REAL=0)");
+      w64_log("[wave3] contain %s memshed %s real %s (low %u%% high %u%% rearm %s)",
+              contain_on ? "on" : "off(HP_CONTAIN=0)",
+              memshed_on ? "on" : "off(HP_MEMSHED=0)",
+              memshed_real ? "on" : "off(HP_MEMSHED_REAL=0, old steps)",
+              low_pct, high_pct, rearm_buf); }
     for (int elapsed = 0;; elapsed += 2) {
         /* System+Mali pipeline-cache guard: reaching a present proves the
          * native driver validated/used the cache, so clear the incomplete-
@@ -307,13 +368,28 @@ static void *cache_save_thread(void *arg)
         if (memshed_on && !g_w64_paused) {
             long avail_mb = -1;
             unsigned pct = wave3_mem_avail_pct(&avail_mb);
-            unsigned step = hp_memshed_feed(&memshed, now_ms, pct, low_pct, high_pct);
-            if (step) wave3_shed_step(step, pct, avail_mb);
+            int was_pressure = memshed.in_pressure;
+            unsigned step = hp_memshed_feed(&memshed, now_ms, pct, low_pct, high_pct,
+                                            memshed_real);
+            if (step) wave3_shed_step(step, pct, avail_mb, memshed_real);
+            if (was_pressure && !memshed.in_pressure) {
+                /* Recovered above high: pak cap (if any) lifts. */
+                w64_log("[wave3] memshed pressure over (MemAvailable %u%%), episodes %lu steps %lu",
+                        pct, memshed.episodes, memshed.steps_total);
+                if (memshed_real && hp_io_cache_shed_restore)
+                    hp_io_cache_shed_restore();
+            }
         } else if (memshed_on) {
             /* No samples while paused: drop the pre-pause streak/
              * episode so resume re-proves pressure from fresh samples
              * instead of shedding (or never shedding) on stale state.
-             * The background path already purged the heap. */
+             * The background path already purged the heap. Restore the
+             * pak cap BEFORE the reset: reset clears in_pressure, so
+             * the recovery branch above would never fire after resume
+             * and a shrunk cap would stick for the whole session. */
+            if (memshed.in_pressure && memshed_real &&
+                hp_io_cache_shed_restore)
+                hp_io_cache_shed_restore();
             hp_memshed_reset(&memshed);
         }
         sleep(2);
@@ -400,7 +476,9 @@ static void env_from_property(void)
  *   - HP_DIRCACHE: guest-visible stat/listing metadata + host-path
  *     resolution cache (stat hit logged right before the truncated
  *     #13; stale metadata can divert the guest before save-read).
- * Everything else from the integration stays ON (dynprio, idle-poll,
+ * Everything else from the integration stays ON (dynprio
+ * protect-only -- worker demotion OFF by default since the 0.5.22
+ * log, HP_DYNPRIO=1 re-enables for bisect --, idle-poll,
  * yield, tick, xinput cache, scratch, contain, memshed, frame-relief,
  * transition cleanup, aux gates/conc, lock fast paths, audio/MF
  * pools, compile backpressure, log early-out, MF release, profiler,
@@ -1724,11 +1802,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     if (g_sw < g_sh) { int t = g_sw; g_sw = g_sh; g_sh = t; }
     const char *fps_env = getenv("W64_FPS_CAP");
     int parsed_fps = (fps_env && *fps_env) ? atoi(fps_env) : 60;
-    /* Same domain as the Java FpsCap {30,40,48,60}: a Quick-Menu 40
-     * used to parse as 60 here (seed signature + diag) while the
-     * pacer ran 40. disp_hz stays 60 for 40 (only 48 gets its
-     * exact-multiple reporting below). */
-    int fps_cap = (parsed_fps == 30 || parsed_fps == 40 || parsed_fps == 48 || parsed_fps == 60) ? parsed_fps : 60;
+    /* Same domain as the Java FpsCap {30,40,48,60,0=Livre}: a
+     * Quick-Menu 40 used to parse as 60 here (seed signature + diag)
+     * while the pacer ran 40, and Livre (0, uncapped in the pacer)
+     * must not seed/diag as 60 either. disp_hz stays 60 except for
+     * 48 (exact-multiple reporting below). */
+    int fps_cap = (parsed_fps == 0 || parsed_fps == 30 || parsed_fps == 40 || parsed_fps == 48 || parsed_fps == 60) ? parsed_fps : 60;
     const char *preset = getenv("W64_GFX_PRESET");
     if (!preset || !*preset) preset = "balanced";
     w64_user32_set_screen(g_sw, g_sh);

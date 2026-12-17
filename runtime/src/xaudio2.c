@@ -6,6 +6,7 @@
 #include "w64.h"
 #include "hp_wave3.h"
 #include "hp_wave6.h"
+#include "hp_audio_prio.h"
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -186,10 +187,31 @@ static uint32_t voice_avail_out_frames(const xavoice_t *v)
     return out > 65536.0 ? 65536u : (uint32_t)out;
 }
 
+/* Item5 telemetry helper: microseconds since *t0 (monotonic). */
+static unsigned long xa_elapsed_us(const struct timespec *t0)
+{
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long us = (t1.tv_sec - t0->tv_sec) * 1000000L
+            + (t1.tv_nsec - t0->tv_nsec) / 1000L;
+    return us > 0 ? (unsigned long)us : 0ul;
+}
+
 static void *xa_mixer_thread(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -16);
+    /* Item5 (hp_audio_prio.h): little+escape affinity instead of the
+     * creator guest thread's inherited mask (game-main's pref=big
+     * mask put the mixer + Wwise callbacks on the A76 pair), and a
+     * verified priority ladder instead of the old unchecked
+     * setpriority(-16). HP_AUDIO_PRIO=0 / HP_AUDIO_AFFINITY=0 restore
+     * the exact legacy behaviour. Runs before sink open, where the
+     * priority was always set, so an SDL/AAudio thread spawned by the
+     * open inherits audio placement. */
+    int audio_aff = hp_audio_affinity_from_env();
+    hp_audio_prio_result_t audio_prio = hp_audio_thread_place(
+        "audio-mixer", hp_audio_prio_target_from_env(), audio_aff,
+        -16 /* legacy */, 1 /* legacy_apply */);
     int sink_ok = w64_audio_sink_open(XA_RATE, 2) == 0;
     int dev_frames = (sink_ok && w64_audio_sink_dev_frames) ? w64_audio_sink_dev_frames() : 1024;
     if (dev_frames < 256) dev_frames = 256;
@@ -232,13 +254,23 @@ static void *xa_mixer_thread(void *arg)
      * HP_AUDIO_LOOKAHEAD_BP=0 restores target_q exactly. */
     hp_w6_bp_t bp;
     hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d)",
-            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, bp.enabled);
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d nice %d->%d prio_tgt %d prio_err %d aff %d)",
+            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, bp.enabled,
+            audio_prio.before, audio_prio.after, audio_prio.target,
+            audio_prio.err, audio_aff);
     float mix[256 * 2];
     float peak = 0.0f;
     unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0, stat_qlow = 0;
     unsigned long stat_mix_hold_max_us = 0, stat_mix_slices = 0;
+    /* Item5 telemetry: mix_hold measures only the g_xamu slice hold;
+     * guest callback sections (Wwise pass start/end, OnBufferEnd) run
+     * outside g_xamu under g_cbmu and were invisible. cb_max_us is the
+     * worst single callback section in the window. eff_min is the
+     * lowest effective queue target seen (wave6 backpressure), so an
+     * underrun window shows whether the target was lowered in it. */
+    unsigned long stat_cb_max_us = 0;
     int stat_q_min = 999999, stat_q_max = 0;
+    int stat_eff_min = 999999;
     struct timespec last_log;
     clock_gettime(CLOCK_MONOTONIC, &last_log);
     CPU *cb_cpu = NULL;
@@ -256,6 +288,7 @@ static void *xa_mixer_thread(void *arg)
         if (sink_ok)
             hp_w6_bp_decide(&bp, hp_w6_now_ms(), hp_w6_presents(),
                             queued, target_q, LOW_Q, &eff_target);
+        if (eff_target < stat_eff_min) stat_eff_min = eff_target;
         if (sink_ok && queued >= eff_target) {
             usleep(2000);
             goto maybe_log;
@@ -290,6 +323,8 @@ static void *xa_mixer_thread(void *arg)
                 cb_cpu = calloc(1, sizeof(CPU));
                 if (cb_cpu) w64_thread_attach(cb_cpu);
             }
+            struct timespec cb_t0;
+            clock_gettime(CLOCK_MONOTONIC, &cb_t0);
             if (cb_cpu) {
                 pthread_mutex_lock(&g_cbmu);
                 t_xa_in_cb++;
@@ -311,6 +346,8 @@ static void *xa_mixer_thread(void *arg)
                 t_xa_in_cb--;
                 pthread_mutex_unlock(&g_cbmu);
             }
+            unsigned long cb_us = xa_elapsed_us(&cb_t0);
+            if (cb_us > stat_cb_max_us) stat_cb_max_us = cb_us;
         }
 
         int ndone = 0;
@@ -477,6 +514,8 @@ static void *xa_mixer_thread(void *arg)
                 cb_cpu = calloc(1, sizeof(CPU));
                 if (cb_cpu) w64_thread_attach(cb_cpu);
             }
+            struct timespec cb_t0;
+            clock_gettime(CLOCK_MONOTONIC, &cb_t0);
             if (cb_cpu) {
                 pthread_mutex_lock(&g_cbmu);
                 t_xa_in_cb++;
@@ -513,6 +552,8 @@ static void *xa_mixer_thread(void *arg)
                 pthread_mutex_unlock(&g_cbmu);
             }
             stat_cbs += (unsigned long)ndone;
+            unsigned long cb_us = xa_elapsed_us(&cb_t0);
+            if (cb_us > stat_cb_max_us) stat_cb_max_us = cb_us;
         }
 
     maybe_log:;
@@ -525,17 +566,21 @@ static void *xa_mixer_thread(void *arg)
                           v_exh = g_voice_exhausted, submit_ovf = g_submit_overflow;
             int v_free = g_voice_nfree;
             pthread_mutex_unlock(&g_xamu);
-            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu submit_ovf %lu bp_ep %lu bp_supp %lu bp_cap %lu",
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d eff_min %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu cb_max_us %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu submit_ovf %lu bp_ep %lu bp_supp %lu bp_cap %lu",
                     dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
-                    stat_cbs, stat_q_min, stat_q_max, target_q, stat_qlow, stat_waits, stat_underruns,
-                    stat_mix_hold_max_us, stat_mix_slices,
+                    stat_cbs, stat_q_min, stat_q_max, target_q,
+                    stat_eff_min == 999999 ? target_q : stat_eff_min,
+                    stat_qlow, stat_waits, stat_underruns,
+                    stat_mix_hold_max_us, stat_mix_slices, stat_cb_max_us,
                     v_allocs, v_reuses, v_free, v_exh, submit_ovf,
                     bp.episodes, bp.suppressed, bp.cap_expiries);
             last_log = now;
             peak = 0.0f;
             stat_frames = stat_cbs = stat_waits = stat_underruns = stat_qlow = 0;
             stat_mix_hold_max_us = stat_mix_slices = 0;
+            stat_cb_max_us = 0;
             stat_q_min = 999999; stat_q_max = 0;
+            stat_eff_min = 999999;
         }
     }
     return NULL;

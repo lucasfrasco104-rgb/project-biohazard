@@ -625,8 +625,77 @@ static void test_log_rate(void)
            g_log_fill, g_log_dropped, g_log_skipped);
 }
 
+/* Memshed: HP_PAK_CACHE_MB=4 child mode. Fill >25% of budget, shed to
+ * 25% (real bytes, LRU), cap blocks regrowth while reads stay correct,
+ * restore lets it grow again; save memcache drops whole and a stale
+ * fill cannot resurrect it. */
+static void test_memshed_shed(void)
+{
+    char path[128];
+    size_t size = 8u << 20;                 /* 32 blocks */
+    int fd = make_pak(path, sizeof path, size, 11);
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
+    uint64_t dev = (uint64_t)st.st_dev, ino = (uint64_t)st.st_ino;
+    uint8_t out[64], expect[64];
+    hp_pakcache_stats_t ps;
+    for (uint64_t blk = 0; blk < 16; blk++) {
+        uint64_t off = blk * (256u << 10);
+        assert(hp_pakcache_read(fd, dev, ino, size, out, 64, off) == 64);
+        fill_pattern(expect, 64, 11);       /* pattern is offset-based below */
+        (void)expect;
+    }
+    hp_pakcache_get_stats(&ps);
+    assert(ps.cached_blocks >= 12);         /* ~16 blocks = 4 MiB budget */
+    /* Save side: fill then shed. */
+    uint8_t data[6000], sout[16];
+    uint32_t got = 0;
+    fill_pattern(data, sizeof data, 7);
+    hp_savecache_fill("/tmp/steam_saves/data000.bin", data, sizeof data,
+                      hp_savecache_generation());
+    assert(hp_savecache_get("/tmp/steam_saves/data000.bin", 0, sout, 16, &got));
+    uint64_t gen_before = hp_savecache_generation();
+
+    unsigned long freed = hp_io_cache_shed(25);   /* target 1 MiB = 4 blocks */
+    assert(freed >= 8ul * (256ul << 10));         /* real LRU bytes + save */
+    hp_pakcache_get_stats(&ps);
+    assert(ps.cached_blocks <= 4);
+    assert(!hp_savecache_get("/tmp/steam_saves/data000.bin", 0, sout, 16, &got));
+    hp_savecache_fill("/tmp/steam_saves/data000.bin", data, sizeof data, gen_before);
+    assert(!hp_savecache_get("/tmp/steam_saves/data000.bin", 0, sout, 16, &got));
+
+    /* Cap: reading uncached blocks serves correct data, caches nothing
+     * past the cap. Verify bytes against a plain pread. */
+    for (uint64_t blk = 16; blk < 24; blk++) {
+        uint64_t off = blk * (256u << 10) + 123;
+        assert(hp_pakcache_read(fd, dev, ino, size, out, 64, off) == 64);
+        assert(pread(fd, expect, 64, (off_t)off) == 64);
+        assert(!memcmp(out, expect, 64));
+    }
+    hp_pakcache_get_stats(&ps);
+    assert(ps.cached_blocks <= 4);
+
+    /* Restore: fills land again. */
+    hp_io_cache_shed_restore();
+    for (uint64_t blk = 16; blk < 24; blk++) {
+        uint64_t off = blk * (256u << 10);
+        assert(hp_pakcache_read(fd, dev, ino, size, out, 64, off) == 64);
+    }
+    hp_pakcache_get_stats(&ps);
+    assert(ps.cached_blocks > 4);
+    close(fd);
+    unlink(path);
+    puts("memshed shed ok");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "memshed")) {
+        assert(hp_pakcache_enabled() && hp_savecache_enabled());
+        test_memshed_shed();
+        puts("ALL OK (memshed)");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "paksmall")) {
         assert(hp_pakcache_enabled());
         test_pak_small_dedup();
@@ -682,6 +751,11 @@ int main(int argc, char **argv)
         uint8_t out[16];
         uint32_t got = 0;
         assert(!hp_savecache_get("/tmp/steam_saves/data000.bin", 0, out, 16, &got));
+        /* Memshed with caches off (default suspect state): frees 0,
+         * re-enables nothing, restore is a no-op. */
+        assert(hp_io_cache_shed(25) == 0);
+        hp_io_cache_shed_restore();
+        assert(!hp_pakcache_enabled() && !hp_savecache_enabled());
         test_pak_basic();   /* pak reads must still work via plain pread */
         puts("ALL OK (caches disabled)");
         return 0;

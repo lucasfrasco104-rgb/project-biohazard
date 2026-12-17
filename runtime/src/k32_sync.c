@@ -1502,21 +1502,31 @@ static void fls_run_callbacks(CPU *c)
 }
 
 /* ---- wave2 item 6: dynamic worker priority (HP_DYNPRIO) ----
- * Guest job workers created by CreateThread run at nice 0 (NORMAL)
- * unless the game calls SetThreadPriority, i.e. at the same CFS weight
- * as game-main / present-submit on the two big cores. Under sustained
- * slow frames (<20 fps for >=3 s, only after 1800 presents so menu/
- * loading is never demoted) eligible workers are demoted by
- * HP_DYNPRIO_DELTA nice levels (default 5, cap nice 12) so main/submit
- * keep headroom; recovery (>=23 fps for >=2 s), pause, or a 12 s
- * anti-starvation ceiling (then 4 s relief at base priority) restores
- * every worker to its exact base nice. Workers the game put above
- * normal (base nice < 0: audio/render) and the registered main/submit
- * threads are never demoted. Decision logic is pure hp_wave2.h; this
- * block owns the registry + setpriority. Fed by the existing ~2 s
- * cache-save phase signal (w64_dynprio_note), no new polling thread.
- * HP_DYNPRIO=0 restores the previous behaviour exactly (nice only
- * from SetThreadPriority, inherited otherwise). DXVK-internal compiler
+ * DEMOTION OFF BY DEFAULT (0.5.22 phone log): dynprio demoted 25 RE
+ * Engine workers (state=demote reason=slow_frame changed=25,
+ * demoted_total_ms=44080) and fps fell 20 -> 5.6-8.1 with
+ * cpu_other=80.2%. game-main spin/waits synchronously on those
+ * workers at frame end, so raising their nice (cap 12) starves the
+ * very work the frame waits on: priority inversion, not headroom.
+ * There is no evidence any guest worker is non-critical (the whole
+ * registry is RE Engine CreateThread workers), so no subset is
+ * demoted either. Default (HP_DYNPRIO unset) is protect-only:
+ * registry + exact base-nice apply/restore + protected
+ * game-main/present-submit marking; their pref=big affinity
+ * (w64_thread_affinity_pref, core.c) is separate and unchanged.
+ * Every phase note also sweeps the registry and immediately
+ * restores any entry whose applied nice differs from its base
+ * (stale/failed apply, inherited nice), so nothing stays demoted.
+ * HP_DYNPRIO=1 re-enables the old demoting state machine for
+ * bisect only (sustained <20 fps after 1800 presents demotes by
+ * HP_DYNPRIO_DELTA, default 5, cap nice 12; recovery/pause/12 s
+ * relief restores; above-normal base nice < 0 and protected
+ * main/submit never demoted). HP_DYNPRIO=0 disables the registry
+ * entirely, restoring the pre-wave2 behaviour exactly (nice only
+ * from SetThreadPriority, inherited otherwise). Decision logic is
+ * pure hp_wave2.h; this block owns the registry + setpriority.
+ * Fed by the existing ~2 s cache-save phase signal
+ * (w64_dynprio_note), no new polling thread. DXVK-internal compiler
  * threads, the JIT precompile workers (already nice 10) and the audio
  * mixer (nice -16) are not guest threads and are never touched.
  *
@@ -1547,14 +1557,15 @@ static dynp_ent_t g_dynp[DYNP_MAX];
 static pid_t g_dynp_protected[8];
 static pthread_mutex_t g_dynp_mu = PTHREAD_MUTEX_INITIALIZER;
 static hp_dynp_t g_dynp_machine;
-static int g_dynp_cfg = -1;        /* -1 unknown, 0 off, 1 on */
+static int g_dynp_cfg = -1;        /* -1 unknown, else enum hp_dynp_mode */
 static int g_dynp_delta = HP_DYNP_DELTA_DEFAULT;
 static int g_dynp_logged;
+static int g_dynp_sweep_failed_logged;   /* under g_dynp_mu */
 
 static void dynp_cfg_init(void)
 {
-    const char *e = getenv("HP_DYNPRIO");
-    g_dynp_cfg = (!e || !*e || atoi(e) != 0) ? 1 : 0;
+    /* Unset = protect-only (demote OFF); =1 demote (bisect); =0 off. */
+    g_dynp_cfg = hp_dynp_parse_mode(getenv("HP_DYNPRIO"));
     const char *d = getenv("HP_DYNPRIO_DELTA");
     if (d && *d) {
         g_dynp_delta = atoi(d);
@@ -1563,11 +1574,18 @@ static void dynp_cfg_init(void)
     }
     hp_dynp_init(&g_dynp_machine);
 }
+/* Registry/protection/restore active (protect-only or demote mode). */
 static int dynp_enabled(void)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, dynp_cfg_init);
-    return g_dynp_cfg;
+    return g_dynp_cfg != HP_DYNP_MODE_OFF;
+}
+/* Demotion itself: only when explicitly re-enabled for bisect. */
+static int dynp_demote_enabled(void)
+{
+    (void)dynp_enabled();   /* ensure cfg parsed */
+    return g_dynp_cfg == HP_DYNP_MODE_DEMOTE;
 }
 static int dynp_is_protected_locked(pid_t ktid)
 {
@@ -1575,9 +1593,15 @@ static int dynp_is_protected_locked(pid_t ktid)
         if (g_dynp_protected[i] == ktid) return 1;
     return 0;
 }
-/* Nice to apply to an entry right now, given machine state. */
+/* Nice to apply to an entry right now, given machine state. In the
+ * default protect-only mode this is always the exact base nice, so
+ * spawn / SetThreadPriority / protect / phase-note sweep can never
+ * leave a worker demoted (and undo any inherited demoted nice). */
 static int dynp_applied_for_locked(const dynp_ent_t *e)
 {
+    /* g_dynp_cfg is already parsed: every registry caller checked
+     * dynp_enabled() first, so no pthread_once under g_dynp_mu. */
+    if (g_dynp_cfg != HP_DYNP_MODE_DEMOTE) return e->base_nice;
     if (g_dynp_machine.state != HP_DYNP_DEMOTED) return e->base_nice;
     if (dynp_is_protected_locked(e->ktid)) return e->base_nice;
     int t = hp_dynp_target_nice(e->base_nice, g_dynp_delta);
@@ -1678,19 +1702,60 @@ void w64_dynprio_protect_self(const char *role)
             g_dynp[i].applied_nice != g_dynp[i].base_nice)
             dynp_apply_locked(&g_dynp[i], g_dynp[i].base_nice);
     pthread_mutex_unlock(&g_dynp_mu);
-    w64_log("[dynprio] protected role=%s ktid=%d", role, (int)ktid);
+    w64_log("[dynprio] protected role=%s ktid=%d demote=%s", role,
+            (int)ktid, dynp_demote_enabled() ? "on(bisect)" : "off");
 }
 /* Phase feed from cache_save_thread (~2 s) and lifecycle events.
- * Applies at most one transition per call and logs only transitions
- * (rate-limited by construction: >=2 s between state changes). */
+ * Protect-only (default): no state machine, no demotion; each note
+ * sweeps the registry and immediately restores any entry whose
+ * applied nice is not its exact base (stale/failed apply or an
+ * inherited demoted nice), logging the decision once and any
+ * restore sweep that actually changed a thread.
+ * Demote mode (HP_DYNPRIO=1, bisect): applies at most one
+ * transition per call and logs only transitions (rate-limited by
+ * construction: >=2 s between state changes). */
 void w64_dynprio_note(unsigned long long presents, int paused)
 {
+    (void)presents; (void)paused;   /* only the demote machine uses them */
     if (!dynp_enabled()) {
         pthread_mutex_lock(&g_dynp_mu);
         int log_off = !g_dynp_logged;
         g_dynp_logged = 1;
         pthread_mutex_unlock(&g_dynp_mu);
         if (log_off) w64_log("[dynprio] off (HP_DYNPRIO=0)");
+        return;
+    }
+    if (!dynp_demote_enabled()) {
+        int workers = 0, restored = 0, protected_n = 0, failed = 0;
+        pthread_mutex_lock(&g_dynp_mu);
+        int log_first = !g_dynp_logged;
+        g_dynp_logged = 1;
+        for (int i = 0; i < DYNP_MAX; i++) {
+            if (!g_dynp[i].active) continue;
+            workers++;
+            if (g_dynp[i].base_nice < 0 ||
+                dynp_is_protected_locked(g_dynp[i].ktid)) protected_n++;
+            if (g_dynp[i].applied_nice == g_dynp[i].base_nice) continue;
+            if (setpriority(PRIO_PROCESS, (id_t)g_dynp[i].ktid,
+                            g_dynp[i].base_nice) == 0) {
+                g_dynp[i].applied_nice = g_dynp[i].base_nice;
+                restored++;
+            } else if (errno == ESRCH) {
+                g_dynp[i].active = 0;   /* thread already gone */
+            } else {
+                failed++;   /* applied stays stale: next note retries */
+            }
+        }
+        int log_sweep = restored > 0 ||
+                        failed != g_dynp_sweep_failed_logged;
+        g_dynp_sweep_failed_logged = failed;
+        pthread_mutex_unlock(&g_dynp_mu);
+        if (log_first)
+            w64_log("[dynprio] demote=off workers protegidos workers=%d protected=%d restored=%d failed=%d (HP_DYNPRIO=1 reativa demote p/ bisect, =0 desliga registry)",
+                    workers, protected_n, restored, failed);
+        else if (log_sweep)
+            w64_log("[dynprio] demote=off restore-sweep workers=%d restored=%d failed=%d",
+                    workers, restored, failed);
         return;
     }
     int reason = HP_DYNP_R_NONE;
@@ -1724,7 +1789,7 @@ void w64_dynprio_note(unsigned long long presents, int paused)
     }
     pthread_mutex_unlock(&g_dynp_mu);
     if (log_on)
-        w64_log("[dynprio] on delta=%d slow<%.1ffps fast>=%.1ffps min_presents=%llu cap_nice=%d (HP_DYNPRIO=0 off)",
+        w64_log("[dynprio] demote=on(bisect HP_DYNPRIO=1) delta=%d slow<%.1ffps fast>=%.1ffps min_presents=%llu cap_nice=%d (unset=demote off, HP_DYNPRIO=0 registry off)",
                 g_dynp_delta, HP_DYNP_SLOW_FPS_X10 / 10.0,
                 HP_DYNP_FAST_FPS_X10 / 10.0,
                 (unsigned long long)HP_DYNP_MIN_PRESENTS, HP_DYNP_NICE_CAP);

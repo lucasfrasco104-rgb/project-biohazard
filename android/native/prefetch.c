@@ -137,6 +137,25 @@ typedef struct {
     hp_w10_batch_t batch;
 } pf_job_t;
 
+/* Memshed cancel: set by hp_prefetch_shed() from the cache-save tick,
+ * polled by the prefetch thread per chunk/file/category. */
+static volatile int g_pf_active;
+static volatile int g_pf_cancel;
+static volatile unsigned long long g_pf_advised;
+
+unsigned long hp_prefetch_shed(void)
+{
+    if (!__atomic_load_n(&g_pf_active, __ATOMIC_RELAXED)) {
+        w64_log("[prefetch] memshed: not running (done or disabled), advised_total=%llu MiB, nothing to cut",
+                (unsigned long long)(__atomic_load_n(&g_pf_advised, __ATOMIC_RELAXED) >> 20));
+        return 0;
+    }
+    __atomic_store_n(&g_pf_cancel, 1, __ATOMIC_RELAXED);
+    w64_log("[prefetch] memshed: cancel requested, advised_so_far=%llu MiB (remaining hints dropped)",
+            (unsigned long long)(__atomic_load_n(&g_pf_advised, __ATOMIC_RELAXED) >> 20));
+    return 0;   /* thread frees its own job/list; no fake bytes */
+}
+
 static uint64_t pf_now_ms(void)
 {
     struct timespec ts;
@@ -206,6 +225,7 @@ static void pf_list_push(pf_list_t *l, const char *path, uint64_t size, int64_t 
 /* Collect regular files under dir; recurse into subdirs while depth > 0. */
 static void pf_collect(pf_list_t *l, const char *dir, int depth, enum pf_filter filter)
 {
+    if (__atomic_load_n(&g_pf_cancel, __ATOMIC_RELAXED)) return;
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *de;
@@ -259,6 +279,7 @@ static int pf_advise_file(pf_job_t *job, pf_cat_t *cat, const pf_file_t *f, uint
     int unsupported = 0;
     uint64_t done = 0;
     while (done < want) {
+        if (__atomic_load_n(&g_pf_cancel, __ATOMIC_RELAXED)) break;
         /* Wave5 items 3+6: WILLNEED hints are non-immediate prep work.
          * Under a present-rate spike or high thermal headroom, defer the
          * next chunk (bounded per call and by the shared job budget);
@@ -305,6 +326,7 @@ static int pf_advise_file(pf_job_t *job, pf_cat_t *cat, const pf_file_t *f, uint
     if (done > 0) {
         cat->files_advised++;
         cat->bytes_advised += done;
+        __atomic_add_fetch(&g_pf_advised, done, __ATOMIC_RELAXED);
     }
     if (done < want) cat->bytes_skipped += want - done;
     return unsupported;
@@ -319,6 +341,10 @@ static void pf_run_category(pf_job_t *job, pf_cat_t *cat, pf_list_t *l, int newe
               newest_first ? pf_cmp_mtime_desc : pf_cmp_size_desc);
     uint64_t remaining = cat->budget;
     for (size_t i = 0; i < l->n; i++) {
+        if (__atomic_load_n(&g_pf_cancel, __ATOMIC_RELAXED)) {
+            cat->bytes_skipped += l->v[i].size;
+            continue;
+        }
         if (cat->max_files && cat->files_advised >= cat->max_files) {
             cat->bytes_skipped += l->v[i].size;
             continue;
@@ -365,6 +391,7 @@ static void *pf_thread(void *arg)
     setpriority(PRIO_PROCESS, 0, 10);
     w64_thread_affinity_pref(0, "prefetch");
     uint64_t t0 = pf_now_ms();
+    __atomic_store_n(&g_pf_active, 1, __ATOMIC_RELAXED);
     hp_spike_set_prefetch(1);
     w64_log("[prefetch] start cache_budget=%llu MiB pak_budget=%llu MiB",
             (unsigned long long)(job->cache_budget >> 20),
@@ -417,11 +444,13 @@ static void *pf_thread(void *arg)
     pf_collect(&list, job->savedir, 1, PF_ANY);
     pf_run_category(job, &save, &list, 1);
 
-    w64_log("[prefetch] done elapsed=%llu ms pace_yields=%llu pace_delayed=%llu ms%s",
+    w64_log("[prefetch] %s elapsed=%llu ms pace_yields=%llu pace_delayed=%llu ms%s",
+            __atomic_load_n(&g_pf_cancel, __ATOMIC_RELAXED) ? "aborted (memshed)" : "done",
             (unsigned long long)(pf_now_ms() - t0),
             (unsigned long long)job->pace.yields,
             (unsigned long long)job->pace.delayed_ms,
             job->pace.capped ? " pace_capped=1 (fail-open)" : "");
+    __atomic_store_n(&g_pf_active, 0, __ATOMIC_RELAXED);
     hp_spike_set_prefetch(0);
     free(job);
     return NULL;

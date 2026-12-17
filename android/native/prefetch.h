@@ -20,6 +20,13 @@ extern "C" {
  * HP_PREFETCH_PAK_MB (pak heads total, default 32). */
 void hp_prefetch_start(void);
 
+/* Memshed: cut the one-shot prefetch thread if it is still running
+ * (checked per chunk/file/category; hints already issued stay issued,
+ * page cache is the kernel's to reclaim). No-op once finished, which
+ * is the usual case minutes into gameplay. Returns bytes freed (0:
+ * the job/list are freed by the thread itself) and logs the state. */
+unsigned long hp_prefetch_shed(void);
+
 #ifdef __cplusplus
 }
 #endif

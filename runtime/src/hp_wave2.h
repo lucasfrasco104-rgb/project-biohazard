@@ -11,6 +11,17 @@
  * the setpriority() calls, so this header is host-testable as-is
  * (tools/test_wave2.c).
  *
+ * DEFAULT CHANGED (0.5.22 phone log): demotion is OFF by default.
+ * That log showed 25 RE Engine workers demoted (slow_frame,
+ * demoted_total_ms=44080) while fps fell 20 -> 5.6-8.1 with
+ * cpu_other=80.2%: game-main spin/waits synchronously on those
+ * workers at frame end, so raising their nice is a priority
+ * inversion, not headroom. The default mode is therefore
+ * protect-only (registry + base-nice restore + protected
+ * game-main/present-submit, no demotion); HP_DYNPRIO=1 re-enables
+ * demotion for bisect only, HP_DYNPRIO=0 disables the registry
+ * entirely (pre-wave2 behaviour). See hp_dynp_parse_mode().
+ *
  * Item 8 (idle polling): slice/backoff arithmetic for waits that used
  * to re-check unchanged state on a fixed short timer.
  *
@@ -43,6 +54,32 @@
 #define HP_DYNP_RELIEF_MS      4000  /* relief window at base priority  */
 #define HP_DYNP_NICE_CAP       12    /* never demote past this nice     */
 #define HP_DYNP_DELTA_DEFAULT  5
+
+/* HP_DYNPRIO mode. Unset/empty = PROTECT (demote OFF, the default
+ * since the 0.5.22 log); explicit non-zero = DEMOTE (bisect only,
+ * the old behaviour); explicit 0 / non-numeric = OFF (no registry,
+ * exact pre-wave2 SetThreadPriority-only behaviour). */
+enum hp_dynp_mode {
+    HP_DYNP_MODE_OFF = 0,     /* no registry, no protection marking    */
+    HP_DYNP_MODE_PROTECT,     /* registry/restore/protect, NO demotion */
+    HP_DYNP_MODE_DEMOTE       /* old demoting behaviour (bisect)       */
+};
+static inline int hp_dynp_parse_mode(const char *e)
+{
+    if (!e || !*e) return HP_DYNP_MODE_PROTECT;
+    const char *p = e;
+    int neg = 0, any_digit = 0;
+    long v = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; }
+    for (; *p >= '0' && *p <= '9'; p++) {
+        any_digit = 1;
+        if (v < 1000000) v = v * 10 + (*p - '0');
+    }
+    if (!any_digit) return HP_DYNP_MODE_OFF;   /* atoi()==0, as before */
+    if (neg) v = -v;
+    return v != 0 ? HP_DYNP_MODE_DEMOTE : HP_DYNP_MODE_OFF;
+}
 
 enum hp_dynp_action {
     HP_DYNP_NONE = 0,     /* keep current applied priorities          */

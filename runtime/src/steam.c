@@ -139,6 +139,35 @@ static void rs_cache_invalidate(const char *path)
     pthread_mutex_unlock(&g_rs_mu);
 }
 
+/* Memshed step 2: drop every cached save copy (own heap, recreatable
+ * from disk on next read; enabled flag untouched). Bumps the
+ * generation so a fill in flight cannot resurrect a slot after the
+ * shed. Frees under g_rs_mu, the same mutex hits copy under, so no
+ * reader can see a freed buffer. Returns real bytes freed. This cache
+ * is ON by default and was previously never shed -- a real ~5.5 MiB
+ * the old memshed steps could not reach. */
+unsigned long hp_steam_rs_shed(void)
+{
+    unsigned long freed = 0;
+    int entries = 0;
+    pthread_mutex_lock(&g_rs_mu);
+    g_rs_gen++;
+    for (int i = 0; i < RS_CACHE_SLOTS; i++) {
+        if (g_rs_cache[i].data) {
+            freed += g_rs_cache[i].size;
+            entries++;
+            free(g_rs_cache[i].data);
+            g_rs_cache[i].data = NULL;
+            g_rs_cache[i].path[0] = 0;
+            g_rs_cache[i].size = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_rs_mu);
+    if (freed)
+        w64_log("[steam] rs_memcache memshed shed entries=%d freed=%lu bytes", entries, freed);
+    return freed;
+}
+
 /* Serve [off, off+want) of `path` into dst. Returns bytes copied, or
  * (uint32_t)-1 when the file cannot be opened/read at all (caller keeps
  * its old failure semantics). *hit: 1 = served from RAM, 0 = disk read

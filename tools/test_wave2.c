@@ -6,7 +6,9 @@
  *       -fsanitize=address,undefined tools/test_wave2.c -o /tmp/test_wave2
  *   /tmp/test_wave2
  *
- * Covers: dynprio engage only after sustained slow fps in gameplay,
+ * Covers: dynprio mode parse (default protect-only/demote OFF,
+ * HP_DYNPRIO=1 demote for bisect, =0 registry off), demote-machine
+ * engage only after sustained slow fps in gameplay,
  * hysteresis release, anti-starvation relief cycle, pause/pregame/
  * counter-reset restore, protected (negative base nice) workers, nice
  * cap, poll backoff and idle wait-slice arithmetic.
@@ -37,6 +39,20 @@ static int feed(hp_dynp_t *m, uint64_t *now, uint64_t *presents,
         if (a != HP_DYNP_NONE) last = a;
     }
     return last;
+}
+
+static void test_parse_mode(void)
+{
+    /* Default (unset/empty): protect-only, demotion OFF -- the
+     * 0.5.22 regression fix. Demotion needs an explicit opt-in. */
+    CHECK(hp_dynp_parse_mode(NULL) == HP_DYNP_MODE_PROTECT);
+    CHECK(hp_dynp_parse_mode("") == HP_DYNP_MODE_PROTECT);
+    CHECK(hp_dynp_parse_mode("1") == HP_DYNP_MODE_DEMOTE);
+    CHECK(hp_dynp_parse_mode("2") == HP_DYNP_MODE_DEMOTE);
+    CHECK(hp_dynp_parse_mode("-1") == HP_DYNP_MODE_DEMOTE);
+    CHECK(hp_dynp_parse_mode("0") == HP_DYNP_MODE_OFF);
+    CHECK(hp_dynp_parse_mode("abc") == HP_DYNP_MODE_OFF);
+    CHECK(hp_dynp_parse_mode(" 0") == HP_DYNP_MODE_OFF);
 }
 
 static void test_target_nice(void)
@@ -160,6 +176,7 @@ static void test_poll_and_slice(void)
 
 int main(void)
 {
+    test_parse_mode();
     test_target_nice();
     test_engage_and_release();
     test_relief_cycle();

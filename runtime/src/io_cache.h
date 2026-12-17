@@ -167,6 +167,19 @@ void hp_io_cache_invalidate_mutation(const char *path, uint64_t dev,
  * nothing. */
 void hp_io_cache_invalidate_path(const char *path, const char *why);
 
+/* Memshed (memory pressure): shrink the pak cache to pct_of_budget
+ * percent of its configured budget (LRU blocks freed first, plus every
+ * retained buffer of invalidated slots) and drop the whole save
+ * memcache. A dynamic cap then blocks new pak fills from regrowing
+ * past the shrunk budget until hp_io_cache_shed_restore(). Only our
+ * own cached copies are freed; guest buffers and active reads are
+ * never touched (hits copy under the same mutex the shed frees under).
+ * When a cache is disabled (HP_IO_CACHE=0 default: black-screen
+ * suspect, NOT re-enabled here) it frees 0 and stays disabled.
+ * Returns real bytes freed. */
+unsigned long hp_io_cache_shed(unsigned pct_of_budget);
+void hp_io_cache_shed_restore(void);
+
 /* Pak counters snapshot (diagnostics/unit tests). */
 typedef struct {
     uint64_t reads, hit_blocks, miss_blocks, fills, updates, dedup,

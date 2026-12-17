@@ -171,8 +171,14 @@ static inline int hp_contain_defer_save(hp_contain_t *s, uint64_t now_ms)
 #define HP_MEMSHED_LOW_PCT_DEFAULT  12u
 #define HP_MEMSHED_HIGH_PCT_DEFAULT 18u
 #define HP_MEMSHED_ENTER_SAMPLES    2u  /* consecutive low samples   */
-#define HP_MEMSHED_STEPS            3u  /* 1 audio, 2 mf+stage, 3 heap */
+#define HP_MEMSHED_STEPS            3u  /* 1 pools+prefetch, 2 caches, 3 heap */
 #define HP_MEMSHED_STEP_MIN_MS      2000ull /* one step per tick max */
+/* Sustained pressure: pools/caches refill while availability never
+ * recovers above high (0.5.22 log: 8% for minutes, steps exhausted,
+ * freed=0 forever after). Re-arm the 3 steps after this long still
+ * below low, so refilled own buffers are shed again; 60 s bounds the
+ * heap-purge cadence. Recovery above high still ends the episode. */
+#define HP_MEMSHED_REARM_MS         60000ull
 
 typedef struct {
     int in_pressure;
@@ -214,10 +220,14 @@ static inline void hp_memshed_reset(hp_memshed_t *s)
  * Gradual by construction: at most one step per HP_MEMSHED_STEP_MIN_MS
  * and never more than HP_MEMSHED_STEPS per pressure episode; a new
  * episode can only start after availability recovered above the
- * high threshold. Unknown input (avail_pct > 100) never sheds. */
+ * high threshold. Unknown input (avail_pct > 100) never sheds.
+ * rearm_on=0 (HP_MEMSHED_REAL=0 bisect): no sustained-pressure
+ * re-arm either -- the old steps run once per episode, exactly as
+ * before the real shed existed. */
 static inline unsigned hp_memshed_feed(hp_memshed_t *s, uint64_t now_ms,
                                        unsigned avail_pct,
-                                       unsigned low_pct, unsigned high_pct)
+                                       unsigned low_pct, unsigned high_pct,
+                                       int rearm_on)
 {
     if (avail_pct > 100u) return 0;
     if (high_pct <= low_pct) high_pct = low_pct + 1u;
@@ -241,7 +251,13 @@ static inline unsigned hp_memshed_feed(hp_memshed_t *s, uint64_t now_ms,
         return 0;
     }
 
-    if (s->steps_done >= HP_MEMSHED_STEPS) return 0;
+    if (s->steps_done >= HP_MEMSHED_STEPS) {
+        if (rearm_on && avail_pct < low_pct && s->last_step_ms != 0 &&
+            now_ms - s->last_step_ms >= HP_MEMSHED_REARM_MS)
+            s->steps_done = 0;   /* re-shed refilled buffers, gradual */
+        else
+            return 0;
+    }
     if (s->last_step_ms != 0 &&
         now_ms - s->last_step_ms < HP_MEMSHED_STEP_MIN_MS)
         return 0;

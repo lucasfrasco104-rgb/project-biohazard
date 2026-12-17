@@ -12,7 +12,10 @@ package ch.plum.re7recomp;
  * 60 by the native seed/diag path (the pacer still ran 40). Both
  * intermediate steps are kept -- 40 from the Quick Menu, 48 from
  * the Launcher/thermal ceiling -- so no existing choice is lost;
- * every surface now cycles and displays the same set.
+ * every surface now cycles and displays the same set. 0 is the
+ * pacer's "uncapped" sentinel (Quick Menu "Livre", HP_FPS_LIMIT /
+ * W64_FPS_CAP semantics in hp_d3d11.cpp; ThermalPolicy already
+ * treats it as uncapped), ranked above every finite cap.
  *
  * Pure Java, no Android types, host-testable
  * (tools/TestFpsCap.java).
@@ -20,21 +23,22 @@ package ch.plum.re7recomp;
 final class FpsCap {
     private FpsCap() { }
 
-    static final int[] VALUES = { 30, 40, 48, 60 };
+    static final int[] VALUES = { 30, 40, 48, 60, 0 };
 
     /** Exact value if supported, else the nearest supported cap
      *  (ties to the lower step); out-of-range clamps to the ends.
      *  A legacy/foreign pref therefore lands on a real step
      *  instead of being silently shown as a different cap. */
     static int normalize(int cap) {
-        int best = VALUES[0];
+        if (cap <= 0) return 0; /* uncapped sentinel, never coerced */
+        int best = 30;
         for (int v : VALUES) {
-            if (Math.abs(cap - v) < Math.abs(cap - best)) best = v;
+            if (v > 0 && Math.abs(cap - v) < Math.abs(cap - best)) best = v;
         }
         return best;
     }
 
-    /** Quick Menu cycle: ascending, wraps 60 -> 30. */
+    /** Quick Menu cycle: ascending, 60 -> Livre (0) -> 30. */
     static int next(int cap) {
         int n = normalize(cap);
         for (int i = 0; i < VALUES.length; i++) {
@@ -44,7 +48,7 @@ final class FpsCap {
     }
 
     /** Launcher settings cycle: descending (its historical
-     *  60 -> 48 -> 30 direction), wraps 30 -> 60. */
+     *  60 -> 48 -> 30 direction), 30 -> Livre (0) -> 60. */
     static int prev(int cap) {
         int n = normalize(cap);
         for (int i = 0; i < VALUES.length; i++) {

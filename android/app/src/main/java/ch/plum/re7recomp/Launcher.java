@@ -73,6 +73,25 @@ public class Launcher extends Activity {
         super.attachBaseContext(AppLocale.wrap(base));
     }
 
+    /** Null-safety for every Intent this app hands to super/SDL or
+     *  reads extras from: a null Intent becomes an empty one, and
+     *  an Intent without extras gains an empty extras Bundle.
+     *  Semantics are unchanged (getData()/hasExtra()/get*Extra all
+     *  behave exactly as for the null/no-extras original); what
+     *  changes is that no framework or SDL code downstream can
+     *  dereference a null extras Bundle on our account. The Xiaomi
+     *  "fail in deliverResultsIfNeeded ... Bundle.getString on
+     *  null" line is logged inside the framework's own result
+     *  delivery, before/independent of this callback (no app code
+     *  calls Bundle.getString at all), so this cannot promise to
+     *  silence that logcat line -- it guarantees our side of the
+     *  boundary is never the null. */
+    static Intent normalizeIntent(Intent i) {
+        if (i == null) return new Intent();
+        if (i.getExtras() == null) i.putExtras(new Bundle());
+        return i;
+    }
+
     private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6;
     private static final String CACHE_ZIP_NAME = "re7_mali_cache.zip";
     // Owner-uploaded ready-made Mali cache (283 MB ZIP) on Google Drive.
@@ -98,7 +117,7 @@ public class Launcher extends Activity {
     static final String PREFS = "re7recomp";
     static final String PREF_RES = "res_mode";     // 540 | 720 | 900 | 1080 | native
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
-    static final String PREF_FPS = "fps_cap";      // 30 | 40 | 48 | 60 (FpsCap)
+    static final String PREF_FPS = "fps_cap";      // 30 | 40 | 48 | 60 | 0=Livre (FpsCap)
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
     static final String PREF_FPS_HUD = "fps_hud";
     static final String PREF_ADRENO_TURBO = "adreno_turbo";
@@ -117,7 +136,7 @@ public class Launcher extends Activity {
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
-    static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 2048 (0.4.7 Mali), saved value always respected
+    static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
@@ -432,7 +451,8 @@ public class Launcher extends Activity {
         resBtn.setText(getString(R.string.setting_res, getString(resStr)));
 
         int fps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
-        int fpsStr = (fps == 30) ? R.string.fps_30 : (fps == 40) ? R.string.fps_40
+        int fpsStr = (fps == 0) ? R.string.fps_free : (fps == 30) ? R.string.fps_30
+                : (fps == 40) ? R.string.fps_40
                 : (fps == 48) ? R.string.fps_48 : R.string.fps_60;
         fpsBtn.setText(getString(R.string.setting_fps, getString(fpsStr)));
 
@@ -504,7 +524,7 @@ public class Launcher extends Activity {
         else if ("off".equals(asyncMode)) aStr = R.string.async_off;
         asyncBtn.setText(getString(R.string.setting_async, getString(aStr)));
 
-        String vram = p.getString(PREF_VRAM_MB, "2048");
+        String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
         int vStr = R.string.vram_auto;
         if ("1800".equals(vram)) vStr = R.string.vram_1800;
         else if ("2048".equals(vram)) vStr = R.string.vram_2g;
@@ -755,16 +775,46 @@ public class Launcher extends Activity {
         }
     }
 
+    /** Profile actually in effect, derived from the stored values
+     *  (MaliPreset), not from the stored hero_profile label: that
+     *  label defaults to "mali_g99" and used to keep claiming the
+     *  Mali preset on a fresh install and after any manual change
+     *  (e.g. VRAM 2048). Defaults here are the same ones the
+     *  setting buttons and startGame read, so the label matches
+     *  what a launch would use. */
+    private String effectiveHeroProfile(SharedPreferences p) {
+        String gfx = p.getString(PREF_PRESET, defaultPreset());
+        String res = p.getString(PREF_RES, defaultRes());
+        String interlaced = p.getString(PREF_INTERLACED, "auto");
+        String dxvk = p.getString(PREF_DXVK_VER, "1.9.2");
+        int fps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
+        String shader = p.getString(PREF_SHADER_THREADS, "2");
+        String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
+        return MaliPreset.effectiveProfile(
+                MaliPreset.matchesMali(gfx, res,
+                        p.getString(PREF_ASPECT, "full"), interlaced,
+                        dxvk, p.getString(PREF_DXVK_ASYNC, "gpl_async"),
+                        p.getBoolean(PREF_TBDR_SAFE, true), fps, shader,
+                        vram, p.getBoolean(PREF_FPS_HUD, false),
+                        p.getBoolean(PREF_RES_IDX_FIX, true)),
+                MaliPreset.matchesBalanced(gfx, res, interlaced, dxvk,
+                        fps, shader, vram));
+    }
+
     private void updateHero(SharedPreferences p) {
         if (heroProfileBtn == null) return;
-        String profile = p.getString(PREF_HERO_PROFILE, "mali_g99");
-        int name = "balanced".equals(profile) ? R.string.hero_profile_balanced
-                : "custom".equals(profile) ? R.string.hero_profile_custom
+        String profile = effectiveHeroProfile(p);
+        int name = MaliPreset.PROFILE_BALANCED.equals(profile) ? R.string.hero_profile_balanced
+                : MaliPreset.PROFILE_CUSTOM.equals(profile) ? R.string.hero_profile_custom
                 : R.string.hero_profile_mali;
-        String summary = getString(R.string.hero_profile_summary,
-                p.getString(PREF_RES, defaultRes()),
-                "on".equals(p.getString(PREF_INTERLACED, "auto")) ? "Interlaced" : "Progressive",
-                FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())));
+        int heroFps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
+        String heroRes = p.getString(PREF_RES, defaultRes());
+        String heroMode = "on".equals(p.getString(PREF_INTERLACED, "auto"))
+                ? "Interlaced" : "Progressive";
+        /* Livre is cap 0 internally; never render it as "0 FPS". */
+        String summary = heroFps == 0
+                ? getString(R.string.hero_profile_summary_free, heroRes, heroMode)
+                : getString(R.string.hero_profile_summary, heroRes, heroMode, heroFps);
         heroProfileBtn.setText(twoLineText("✓  " + getString(name), summary,
                 17f, 11f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
@@ -831,20 +881,24 @@ public class Launcher extends Activity {
 
     private void cycleHeroProfile() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String cur = p.getString(PREF_HERO_PROFILE, "mali_g99");
-        String next = "mali_g99".equals(cur) ? "balanced" : "balanced".equals(cur) ? "custom" : "mali_g99";
+        /* Cycle from the profile actually in effect: while diverged
+         * (Custom -- fresh install or a manual change) one tap
+         * applies the Mali preset, instead of landing on Balanced
+         * first because the stored label still said "mali_g99". */
+        String next = MaliPreset.nextProfile(effectiveHeroProfile(p),
+                p.getString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI));
         p.edit().putString(PREF_HERO_PROFILE, next).apply();
-        if ("mali_g99".equals(next)) {
+        if (MaliPreset.PROFILE_MALI.equals(next)) {
             applyMaliG99Preset();
-        } else if ("balanced".equals(next)) {
+        } else if (MaliPreset.PROFILE_BALANCED.equals(next)) {
             p.edit()
-                .putString(PREF_PRESET, "balanced")
-                .putString(PREF_RES, "720")
-                .putString(PREF_INTERLACED, "auto")
-                .putString(PREF_DXVK_VER, "2.6.9")
-                .putInt(PREF_FPS, 48)
-                .putString(PREF_SHADER_THREADS, "2")
-                .putString(PREF_VRAM_MB, "2048")
+                .putString(PREF_PRESET, MaliPreset.B_GFX_PRESET)
+                .putString(PREF_RES, MaliPreset.B_RES)
+                .putString(PREF_INTERLACED, MaliPreset.B_INTERLACED)
+                .putString(PREF_DXVK_VER, MaliPreset.B_DXVK_VER)
+                .putInt(PREF_FPS, MaliPreset.B_FPS)
+                .putString(PREF_SHADER_THREADS, MaliPreset.B_SHADER_THREADS)
+                .putString(PREF_VRAM_MB, MaliPreset.B_VRAM_MB)
                 .apply();
             updateSettingButtons();
             if (status != null) status.setText(R.string.hero_profile_balanced_applied);
@@ -855,23 +909,30 @@ public class Launcher extends Activity {
     }
 
     /** One-tap Mali Helio G99 preset (explicit tap only; never auto-applied,
-     *  so it never overrides an explicit user choice). Everything stays
-     *  adjustable afterwards in the normal setting buttons. */
+     *  so it never overrides an explicit user choice). Writes only
+     *  existing preferences (MaliPreset holds the values; the
+     *  samplerAnisotropy=1 / samplerLodBias=0.00 /
+     *  useEarlyDiscard=False part has no preference and comes from
+     *  the native Mali + DXVK 2.6.9 block this preset selects).
+     *  Everything stays adjustable afterwards in the normal
+     *  setting buttons; any later manual change moves the hero
+     *  label to Custom (effectiveHeroProfile). */
     private void applyMaliG99Preset() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         p.edit()
-            .putString(PREF_PRESET, "low")
-            .putString(PREF_RES, "540")
-            .putString(PREF_ASPECT, "full")
-            .putString(PREF_INTERLACED, "on")
-            .putString(PREF_DXVK_VER, "2.6.9")
-            .putString(PREF_DXVK_ASYNC, "gpl_async")
-            .putBoolean(PREF_TBDR_SAFE, true)
-            .putInt(PREF_FPS, 30)
-            .putString(PREF_SHADER_THREADS, "2")
-            .putString(PREF_VRAM_MB, "1800")
-            .putBoolean(PREF_FPS_HUD, true)
-            .putBoolean(PREF_RES_IDX_FIX, true)
+            .putString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI)
+            .putString(PREF_PRESET, MaliPreset.GFX_PRESET)
+            .putString(PREF_RES, MaliPreset.RES)
+            .putString(PREF_ASPECT, MaliPreset.ASPECT)
+            .putString(PREF_INTERLACED, MaliPreset.INTERLACED)
+            .putString(PREF_DXVK_VER, MaliPreset.DXVK_VER)
+            .putString(PREF_DXVK_ASYNC, MaliPreset.DXVK_ASYNC)
+            .putBoolean(PREF_TBDR_SAFE, MaliPreset.TBDR_SAFE)
+            .putInt(PREF_FPS, MaliPreset.FPS)
+            .putString(PREF_SHADER_THREADS, MaliPreset.SHADER_THREADS)
+            .putString(PREF_VRAM_MB, MaliPreset.VRAM_MB)
+            .putBoolean(PREF_FPS_HUD, MaliPreset.FPS_HUD)
+            .putBoolean(PREF_RES_IDX_FIX, MaliPreset.RES_IDX_FIX)
             .apply();
         updateSettingButtons();
         if (status != null) status.setText(R.string.mali_g99_preset_applied);
@@ -2159,7 +2220,7 @@ public class Launcher extends Activity {
           .append(" thermalAdaptive=").append(p.getBoolean(PREF_THERMAL_ADAPTIVE, false))
           .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
-          .append(" vram=").append(p.getString(PREF_VRAM_MB, "2048"))
+          .append(" vram=").append(p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
           .append(" preset=").append(p.getString(PREF_PRESET, defaultPreset()))
           .append(" fps=").append(FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())))
@@ -2174,7 +2235,11 @@ public class Launcher extends Activity {
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
-          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "2")).append('\n');
+          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "2"))
+          .append(" heroProfile=").append(effectiveHeroProfile(p))
+          .append(" heroProfileStored=")
+          .append(p.getString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI))
+          .append('\n');
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) {
             sb.append("Custom Vulkan Driver: ").append(cd.name).append(" (").append(cd.dirPath).append('/').append(cd.libName).append(")\n");
@@ -3645,6 +3710,12 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onCreate(Bundle b) {
+        /* b == null is the framework's fresh-start contract and
+         * super handles it; faking an empty Bundle would read as
+         * a restore. Our own reads of b are null-guarded below.
+         * The launch Intent, though, is normalized before super:
+         * a MAIN/LAUNCHER intent normally carries no extras. */
+        setIntent(normalizeIntent(getIntent()));
         super.onCreate(b);
         /* Predictive back (Android 13+ gesture; default-on for
          * targetSdk 35): the system routes gesture back to this
@@ -3657,7 +3728,7 @@ public class Launcher extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
-        Intent launchIntent = getIntent();
+        Intent launchIntent = normalizeIntent(getIntent());
         if (!isTaskRoot() && launchIntent != null
                 && Intent.ACTION_MAIN.equals(launchIntent.getAction())
                 && launchIntent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
@@ -4032,7 +4103,7 @@ public class Launcher extends Activity {
         vramBtn = new Button(this);
         vramBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_VRAM_MB, "2048");
+            String cur = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
             String next = "auto".equals(cur) ? "1800" : "1800".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
                     : "3072".equals(cur) ? "4096" : "4096".equals(cur) ? "6144" : "auto";
             p.edit().putString(PREF_VRAM_MB, next).apply();
@@ -4929,7 +5000,16 @@ public class Launcher extends Activity {
     private static final String STATE_PANEL_OPEN = "state_panel_open";
     private static final String STATE_SETTINGS_TAB = "state_settings_tab";
 
+    @Override protected void onNewIntent(Intent intent) {
+        Intent normalized = normalizeIntent(intent);
+        super.onNewIntent(normalized);
+        setIntent(normalized);
+    }
+
     @Override protected void onSaveInstanceState(Bundle outState) {
+        /* The framework never passes null here; guard anyway so
+         * this callback can never be an NPE source. */
+        if (outState == null) return;
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_PANEL_OPEN, isPanelOpen());
         outState.putInt(STATE_SETTINGS_TAB, selectedSettingsTab);
@@ -5006,13 +5086,13 @@ public class Launcher extends Activity {
      *  through AMediaCodec (re2_compat.c). Display only. */
     private void updateHeroConfigSummary(SharedPreferences p) {
         if (heroConfigSummary == null) return;
-        String profile = p.getString(PREF_HERO_PROFILE, "mali_g99");
-        int name = "balanced".equals(profile)
+        String profile = effectiveHeroProfile(p);
+        int name = MaliPreset.PROFILE_BALANCED.equals(profile)
                 ? R.string.hero_profile_balanced
-                : "custom".equals(profile)
+                : MaliPreset.PROFILE_CUSTOM.equals(profile)
                         ? R.string.hero_profile_custom
                         : R.string.hero_profile_mali;
-        String vram = p.getString(PREF_VRAM_MB, "2048");
+        String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
         String vramLabel = "auto".equals(vram)
                 ? getString(R.string.config_vram_auto)
                 : vram + " MiB";
@@ -5287,10 +5367,10 @@ public class Launcher extends Activity {
         i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
         i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
         i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
-        String overrideDxvk = getIntent() != null ? getIntent().getStringExtra("dxvk_ver") : null;
+        String overrideDxvk = normalizeIntent(getIntent()).getStringExtra("dxvk_ver");
         i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
-        i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, "2048"));
+        i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB));
         i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
         i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
@@ -5349,8 +5429,7 @@ public class Launcher extends Activity {
            with a non-null extras Bundle. Cancel paths are unchanged:
            a normalized empty Intent has getData() == null, exactly
            like the null data it replaces. */
-        if (data == null) data = new Intent();
-        if (data.getExtras() == null) data.putExtras(new Bundle());
+        data = normalizeIntent(data);
         super.onActivityResult(req, res, data);
         if (req == EXPORT_LOG && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
