@@ -697,7 +697,143 @@ extern "C" int32_t hp_native_desc_call(int kind, void* self, uint64_t fn, void* 
 
 extern "C" int32_t hp_d3d11_create_device(void* adapter, uint32_t driver, uint32_t flags, const void* levels,
                                           uint32_t nlevels, uint32_t sdk, void** device, void* level, void** context) {
-#if defined(HP_DXVK_VER_321)
+#if defined(HP_DXVK_VER_PAN)
+    // panDXVK "1.10 Mali" keeps its state + pipeline caches in their
+    // own subdir (dxvkpan_cache) so they never mix with 1.10.3-async
+    // (dxvk1103_cache), 1.5.5, 3.2.1, 2.6.9 or the 1.9.2 caches in
+    // the user dir root. panDXVK reads DXVK_STATE_CACHE_PATH for its
+    // state cache; prepare_pan.py's VkPipelineCache patch looks in
+    // the same dir. There is no shader-cache env in panDXVK.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvkpan_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_155)
+    // 1.5.5 keeps its state + pipeline caches in their own subdir
+    // (dxvk155_cache) so they never mix with 1.7.2 (dxvk172_cache),
+    // 1.7.3, 3.2.1, 3.1.1, 2.7.1, 2.6.9, 1.10.3 or the 1.9.2 caches
+    // in the user dir root. Upstream 1.5.5 reads
+    // DXVK_STATE_CACHE_PATH for its state cache
+    // (dxvk_state_cache.cpp getCacheDir); prepare_155.py's
+    // VkPipelineCache patch looks in the same dir. There is no
+    // shader-cache env in 1.5.5.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk155_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_172)
+    // 1.7.2 keeps its state + pipeline caches in their own subdir
+    // (dxvk172_cache) so they never mix with 1.7.3 (dxvk173_cache),
+    // 3.2.1, 3.1.1, 2.7.1, 2.6.9, 1.10.3 or the 1.9.2 caches in
+    // the user dir root. Upstream 1.7.2 reads
+    // DXVK_STATE_CACHE_PATH for its state cache
+    // (dxvk_state_cache.cpp getCacheDir); prepare_172.py's
+    // VkPipelineCache patch looks in the same dir. There is no
+    // shader-cache env in 1.7.2.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk172_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_173)
+    // 1.7.3 keeps its state + pipeline caches in their own subdir
+    // (dxvk173_cache) so they never mix with 3.2.1 (dxvk321_cache),
+    // 3.1.1 (dxvk311_cache), 2.7.1 (dxvk271_cache), 2.6.9, 1.10.3 or
+    // the 1.9.2 caches in the user dir root. Upstream 1.7.3 reads
+    // DXVK_STATE_CACHE_PATH for its state cache
+    // (dxvk_state_cache.cpp getCacheDir); prepare_173.py's
+    // VkPipelineCache patch looks in the same dir. There is no
+    // shader-cache env in 1.7.3.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk173_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_311)
+    // 3.1.1 keeps its pipeline + shader caches in their own subdir
+    // (dxvk311_cache) so they never mix with 3.2.1 (dxvk321_cache),
+    // 2.7.1 (dxvk271_cache), 2.6.9 or other caches. Upstream 3.1.1
+    // reads DXVK_SHADER_CACHE_PATH for its shader cache
+    // (dxvk_shader_cache.cpp); DXVK_STATE_CACHE_PATH is where
+    // prepare_311.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk311_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+        if (!getenv("DXVK_SHADER_CACHE_PATH")) setenv("DXVK_SHADER_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_271)
+    // 2.7.1 keeps its pipeline cache in its own subdir so it never
+    // mixes with the 2.6.9 (dxvk269_cache), 3.2.1 (dxvk321_cache)
+    // or other caches. Upstream 2.7.1 has no shader-cache env;
+    // DXVK_STATE_CACHE_PATH is where prepare_271.py's
+    // VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk271_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_270)
+    // 2.7.0 keeps its pipeline cache in its own subdir
+    // (dxvk270_cache) so it never mixes with 2.7.1 (dxvk271_cache),
+    // 2.6.9, 3.2.1 or other caches. Upstream 2.7.0 has no
+    // shader-cache env; DXVK_STATE_CACHE_PATH is where
+    // prepare_270.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk270_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_262)
+    // 2.6.2 keeps its pipeline cache in its own subdir
+    // (dxvk262_cache) so it never mixes with 2.6.9
+    // (dxvk269_cache), 2.7.0, 3.2.1 or other caches. Upstream
+    // 2.6.2 has no shader-cache env; DXVK_STATE_CACHE_PATH is
+    // where prepare_262.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk262_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_310)
+    // 3.1.0 keeps its pipeline + shader caches in their own subdir
+    // (dxvk310_cache) so they never mix with 3.1.1 (dxvk311_cache),
+    // 3.2.1, 2.7.1, 2.6.9 or other caches. Upstream 3.1.0 reads
+    // DXVK_SHADER_CACHE_PATH for its shader cache
+    // (dxvk_shader_cache.cpp); DXVK_STATE_CACHE_PATH is where
+    // prepare_310.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk310_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+        if (!getenv("DXVK_SHADER_CACHE_PATH")) setenv("DXVK_SHADER_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_320)
+    // 3.2.0 keeps its pipeline + shader caches in their own subdir
+    // (dxvk320_cache) so they never mix with 3.2.1 (dxvk321_cache),
+    // 3.1.1, 2.7.1, 2.6.9 or other caches. Upstream 3.2.0 reads
+    // DXVK_SHADER_CACHE_PATH for its shader cache
+    // (dxvk_shader_cache.cpp); DXVK_STATE_CACHE_PATH is where
+    // prepare_320.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk320_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+        if (!getenv("DXVK_SHADER_CACHE_PATH")) setenv("DXVK_SHADER_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_321)
     // 3.2.1 keeps its pipeline + shader caches in their own subdir so
     // they never mix with the 2.6.9 (dxvk269_cache) or other caches.
     // Upstream 3.2.1 reads DXVK_SHADER_CACHE_PATH for its shader cache
@@ -1220,7 +1356,27 @@ static void hp_plugin_save_pipeline_cache(void) {
     if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
 }
 static const hp_dxvk_backend_t g_hp_backend = {
-#if defined(HP_DXVK_VER_321)
+#if defined(HP_DXVK_VER_PAN)
+    "1.10 Mali",
+#elif defined(HP_DXVK_VER_155)
+    "1.5.5",
+#elif defined(HP_DXVK_VER_172)
+    "1.7.2",
+#elif defined(HP_DXVK_VER_173)
+    "1.7.3",
+#elif defined(HP_DXVK_VER_311)
+    "3.1.1",
+#elif defined(HP_DXVK_VER_270)
+    "2.7.0",
+#elif defined(HP_DXVK_VER_262)
+    "2.6.2",
+#elif defined(HP_DXVK_VER_271)
+    "2.7.1",
+#elif defined(HP_DXVK_VER_310)
+    "3.1.0",
+#elif defined(HP_DXVK_VER_320)
+    "3.2.0",
+#elif defined(HP_DXVK_VER_321)
     "3.2.1",
 #elif defined(HP_DXVK_VER_1103)
     "1.10.3-async",

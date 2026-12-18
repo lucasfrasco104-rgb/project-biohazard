@@ -5,7 +5,9 @@ root = pathlib.Path(sys.argv[1]).resolve()
 out = root / "generated"
 out.mkdir(exist_ok=True)
 n = 0
-for d in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d11/shaders"):
+for d in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d11/shaders", "src/dxgi/shaders"):
+    if not (root / d).is_dir():
+        continue
     for sh in sorted((root / d).iterdir()):
         if sh.suffix not in (".comp", ".frag", ".vert", ".geom"):
             continue

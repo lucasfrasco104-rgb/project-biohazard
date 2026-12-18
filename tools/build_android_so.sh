@@ -16,7 +16,7 @@ $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA"
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON > "$BD.cmake.log" 2>&1 || { tail -40 "$BD.cmake.log"; exit 1; }
 if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
-"$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_269 hp_dxvk_1103 hp_dxvk_321
+"$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_269 hp_dxvk_1103 hp_dxvk_321 hp_dxvk_271 hp_dxvk_311 hp_dxvk_173 hp_dxvk_172 hp_dxvk_155 hp_dxvk_pan hp_dxvk_320 hp_dxvk_310 hp_dxvk_270 hp_dxvk_262
 J="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$J"
 S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
@@ -24,7 +24,7 @@ S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 "$S" --strip-unneeded -o "$J/libSDL3.so" "$(find "$BD" -name libSDL3.so | head -1)"
 # Backend copies are FATAL if missing: the loader falls back silently, so a
 # missing .so must fail here instead of shipping an APK without the backend.
-for b in libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so libhp_dxvk_321.so; do
+for b in libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so libhp_dxvk_321.so libhp_dxvk_271.so libhp_dxvk_311.so libhp_dxvk_173.so libhp_dxvk_172.so libhp_dxvk_155.so libhp_dxvk_pan.so libhp_dxvk_320.so libhp_dxvk_310.so libhp_dxvk_270.so libhp_dxvk_262.so; do
   BSRC=$(find "$BD" -name "$b" | head -n1)
   if [ -z "$BSRC" ]; then
     echo "ERROR: backend $b was not built (not found under $BD)" >&2
@@ -39,9 +39,18 @@ if [ -d "$BD/adrenotools" ]; then
     [ -n "$SRC" ] && "$S" --strip-unneeded -o "$J/$h" "$SRC"
   done
 fi
-if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
-  cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
-fi
+# Bundled Turnip drivers (Adreno-only options; v26 R8 is also the
+# Adreno Auto driver, v27 R3 explicit only). Copy when fetched; the
+# CI APK gate refuses an APK missing either, so a fetch failure can
+# never ship silently. No Qualcomm proprietary driver is ever copied
+# here (import-only slots, no redistribution licence).
+for t in "turnip/libvulkan_turnip.so" "turnip27/libvulkan_turnip27.so"; do
+  if [ -f "$ROOT/third_party/$t" ]; then
+    cp "$ROOT/third_party/$t" "$J/$(basename "$t")"
+  else
+    echo "warning: bundled Turnip $t not fetched (run tools/fetch_deps.sh); CI gate will refuse this APK" >&2
+  fi
+done
 # The FristOneRR Vulkan wrapper was removed in 0.4.4 (its .so never loaded
 # inside this APK). Drop any stale copy a pre-0.4.4 local build left in
 # jniLibs so it can never be packaged again.

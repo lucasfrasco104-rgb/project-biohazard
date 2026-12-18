@@ -32,10 +32,78 @@ These rules are fixed for every AI/agent working on this fork; do not relitigate
   rc17 > System). Earlier FristOneRR builds did not work on this phone; v4.0.1 proved itself
   in the 6.0.3 session. Vulkan wrappers (FristOneRR wrapper, wrapper-leegao) stay abandoned —
   never reintroduce them, not even behind a toggle.
+  Adreno options (1.0.13/code 85, explicit only, Auto defaults unchanged): bundled
+  **Turnip v27.0.0-R3** (StevenMXZ v40, Mesa 27.0.0, 6xx/7xx/8xx, `libvulkan_turnip27.so`,
+  fallback bundled v26 then System; both Turnips fetched only from pinned direct
+  tag URLs with fatal zip+library sha256 and exact meta.json checks in
+  `tools/fetch_deps.sh` -- never resolve assets via the GitHub API or loosen a
+  pin without re-verifying the new asset) and bundled **Turnip v26.0.0 R8 Gmem** (K11MCH1,
+  the Adreno Auto driver, mode `turnip`); **Qualcomm v886.6 / v891.17 are import-only
+  slots** — proprietary firmware-extracted binaries with no redistribution licence, never
+  bundled/fetched (CI gate refuses a Qualcomm Vulkan lib in the APK), activated only from
+  a matching user import. All Adreno selections are native-gated on vendor `0x5143`; on
+  Mali (`0x13B5`) they fall back, logged, to the FristOneRR chain. See
+  `ADRENO_DRIVERS_REPORT.md`.
 - **DXVK**: since 6.0.4 **3.2.1 is the default + Mali preset backend** (own `dxvk321_cache`),
   paired with FristOneRR; **2.6.9 is the automatic fallback** (load failure or missing
   Vulkan 1.3 + maintenance5/6, load_store_op_none, depth_clip_enable, robustness2) and stays
-  selectable. 2.4.1 is proven bad on this phone (recreates the surface ~2x/frame,
+  selectable. 2.7.1 upstream is an optional test backend (own `dxvk271_cache`,
+  added 1.0.3/code 75, unproven on the phone; no kfail470 remap ported).
+  3.1.1 upstream is an optional test backend (own `dxvk311_cache`, added
+  1.0.4/code 76, unproven on the phone; kfail470 remap ported, same
+  Mali+FristOneRR gate as 3.2.1; same Vulkan requirements set as 3.2.1).
+  3.2.0 upstream (tag v3.2) is an optional test backend (own
+  `dxvk320_cache`, added 1.0.9/code 81, unproven on the phone; exact
+  "3.2.0"/"320" match before generic "3.2" everywhere so it never
+  collides with the 3.2.1 default; kfail470 remap ported, same
+  Mali+FristOneRR gate; same Vulkan requirements set as 3.2.1).
+  3.1.0 upstream (tag v3.1) is an optional test backend (own
+  `dxvk310_cache`, added 1.0.10/code 82, unproven on the phone; exact
+  "3.1.0"/"310" match before generic "3.1" everywhere so it never
+  collides with 3.1.1; kfail470 remap ported, same Mali+FristOneRR
+  gate; same Vulkan requirements set as 3.2.1).
+  2.7.0 upstream (tag v2.7) is an optional test backend (own
+  `dxvk270_cache`, added 1.0.11/code 83, unproven on the phone;
+  exact "2.7.0"/"270" match before generic "2.7" everywhere so it
+  never collides with 2.7.1; WSI generation 0xA000; no kfail470
+  remap -- no formatsAreBufferCopyCompatible, warning logged on
+  Mali+FristOneRR, same as 2.7.1).
+  2.6.2 upstream (tag v2.6.2) is an optional test backend (own
+  `dxvk262_cache`, added 1.0.12/code 84, unproven on the phone;
+  exact "2.6.2"/"262" match before generic '2' everywhere so it
+  never collides with 2.6.9; WSI generation 0xB000; no
+  maintenance5 requirement upstream; no kfail470 remap -- no
+  formatsAreBufferCopyCompatible, warning logged on
+  Mali+FristOneRR, same as 2.7.0).
+  1.7.3 upstream is an optional test backend (own `dxvk173_cache`, added
+  1.0.5/code 77, unproven on the phone; Vulkan 1.1, native layer grafted
+  from dxvk-native by `prepare_173.py`, old presenter API kept; no
+  kfail470 remap, no disableMsaa/samplerLodBias keys --
+  `dxvk.useEarlyDiscard` exists and is emitted False on Mali).
+  1.7.2 upstream is an optional test backend (own `dxvk172_cache`, added
+  1.0.6/code 78, unproven on the phone; Vulkan 1.1, native layer grafted
+  from dxvk-native by `prepare_172.py`, old presenter API kept; no
+  kfail470 remap, no disableMsaa/samplerLodBias keys --
+  `dxvk.useEarlyDiscard` exists and is emitted False on Mali; option set
+  verified identical to 1.7.3, conf shared via `is_dxvk_17x`).
+  1.5.5 upstream is an optional test backend (own `dxvk155_cache`, added
+  1.0.7/code 79, unproven on the phone; Vulkan 1.1, no native layer and
+  no util_monitor upstream, grafted from dxvk-native by
+  `prepare_155.py` incl. `dxgi_output.h`, old presenter API kept; no
+  kfail470 remap, no disableMsaa/samplerLodBias/tearFree keys --
+  `dxvk.useEarlyDiscard` exists and is emitted False on Mali; conf
+  shared with 1.7.x via `is_dxvk_legacy`, tearFree emission stays
+  gated on `is_dxvk_17x` only).
+  panDXVK v1.10.3-panVK.5 (isygold, based on DXVK v1.10.3) is an
+  optional test backend "1.10 Mali" (own `dxvkpan_cache`, added
+  1.0.8/code 80, unproven on the phone; BC->ASTC CPU transcode for
+  PanVK/Mali, benefit doubtful -- see PANDXVK_REPORT.md; native layer
+  grafted from dxvk-native by `prepare_pan.py`, project async via
+  DXVK_ASYNC; no kfail470 remap, no useEarlyDiscard/samplerLodBias/
+  enableAsync/hideNvidiaGpu keys -- dxgi.tearFree and dxgi.nvapiHack
+  are the real keys; loader matches "1.10 Mali"/"pan" before the
+  generic 1.10 branch so it never collides with 1.10.3-async).
+  2.4.1 is proven bad on this phone (recreates the surface ~2x/frame,
   backgrounding crash). 1.10.3-async gave no FPS gain. Defaults do not change again without
   the owner's explicit say-so and a passing phone test.
 - **Never patch `re7.exe`** (or any game binary): no proven FPS gain, can break the JIT.

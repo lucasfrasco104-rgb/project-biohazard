@@ -28,10 +28,67 @@ import java.util.zip.ZipInputStream;
  * Manages user-imported custom Vulkan drivers (standard Adrenotools .zip with meta.json + .so,
  * or raw .so files) stored inside app-private filesDir/drivers/, plus the bundled
  * PanVK drivers: FristOneRR v4.0.1 (Auto default on Mali since 6.0.4) and
- * faux123 rc17 (automatic fallback + explicit option).
+ * faux123 rc17 (automatic fallback + explicit option). Adreno options
+ * (1.0.13): bundled Turnip v27.0.0-R3 + v26.0.0 R8 Gmem (Mesa, native
+ * jniLibs, Adreno-only) and Qualcomm v886.6 / v891.17 as IMPORT-ONLY
+ * slots -- those are proprietary Qualcomm binaries extracted from device
+ * firmware with no redistribution licence found, so they are never
+ * bundled; the slot only activates a matching user-imported package.
  */
 final class VulkanDriverManager {
-    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | custom:<id>
+    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | custom:<id>
+    /** Bundled Turnip v27.0.0-R3 (StevenMXZ v40, Mesa 27.0.0, Adreno
+     *  6xx/7xx/8xx unified). Explicit only: Auto on Adreno stays on
+     *  the proven v26.0.0 R8 Gmem below. Native gates it to Adreno
+     *  (vendor 0x5143); on Mali it falls back, logged, to the Mali
+     *  chain (FristOneRR > rc17 > System). */
+    static final String MODE_TURNIP27 = "turnip27";
+    /** Bundled Turnip v26.0.0 R8 Gmem (K11MCH1, Mesa 26.0.0-devel):
+     *  the long-standing "turnip" mode / Adreno Auto driver, kept
+     *  under its exact name from 1.0.13 so the two Turnips are
+     *  distinguishable. Saved "turnip" prefs keep meaning this. */
+    static final String MODE_TURNIP26 = "turnip";
+    /** Qualcomm proprietary v886.6 (Adreno 7xx): IMPORT-ONLY slot.
+     *  No binary is bundled (no redistribution licence); selecting
+     *  it activates a user-imported package whose name/source file
+     *  matches 886.6, otherwise launch falls back, logged. */
+    static final String MODE_QUALCOMM_886 = "qualcomm886";
+    /** Qualcomm proprietary v891.17 (Adreno 8xx): import-only, as above. */
+    static final String MODE_QUALCOMM_891 = "qualcomm891";
+
+    static boolean isAdrenoMode(String mode) {
+        return MODE_TURNIP27.equals(mode) || MODE_TURNIP26.equals(mode)
+                || MODE_QUALCOMM_886.equals(mode) || MODE_QUALCOMM_891.equals(mode);
+    }
+
+    /** True when an imported driver's name/library/source file marks
+     *  it as an Adreno (Turnip/Qualcomm/freedreno) package: such a
+     *  selection must never be handed to a Mali GPU. */
+    static boolean isAdrenoDriver(CustomDriver d) {
+        if (d == null) return false;
+        String s = (d.name + " " + d.libName + " " + d.sourceName)
+                .toLowerCase(Locale.ROOT);
+        return s.contains("turnip") || s.contains("qualcomm")
+                || s.contains("adreno") || s.contains("freedreno");
+    }
+
+    private static String alnum(String s) {
+        return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+    }
+
+    /** User-imported package matching a Qualcomm slot version
+     *  ("8866" / "89117" after stripping punctuation, so v886.6,
+     *  886_6 and Qualcomm_886.6 all match), or null. */
+    static CustomDriver findImportedQualcomm(Context ctx, String mode) {
+        String needle = MODE_QUALCOMM_886.equals(mode) ? "8866"
+                : MODE_QUALCOMM_891.equals(mode) ? "89117" : null;
+        if (needle == null) return null;
+        for (CustomDriver d : list(ctx)) {
+            if (alnum(d.name + " " + d.libName + " " + d.sourceName).contains(needle))
+                return d;
+        }
+        return null;
+    }
     /** Explicit mode for the bundled FristOneRR PanVK driver below.
      *  Since 6.0.4 it is also what Auto resolves to on Mali (with
      *  faux123 rc17 as automatic fallback); the explicit mode pins
@@ -118,12 +175,23 @@ final class VulkanDriverManager {
         final String name;
         final String dirPath;
         final String libName;
+        /** Original imported file name ("" for bundled drivers):
+         *  Qualcomm/Turnip packs often carry a generic meta.json
+         *  name, so the source file is what identifies the version
+         *  for the import-only Qualcomm slots. */
+        final String sourceName;
 
         CustomDriver(String id, String name, String dirPath, String libName) {
+            this(id, name, dirPath, libName, "");
+        }
+
+        CustomDriver(String id, String name, String dirPath, String libName,
+                     String sourceName) {
             this.id = id;
             this.name = name;
             this.dirPath = dirPath;
             this.libName = libName;
+            this.sourceName = sourceName != null ? sourceName : "";
         }
     }
 
@@ -149,7 +217,8 @@ final class VulkanDriverManager {
                 String name = j.optString("name", d.getName());
                 String lib = j.optString("libraryName", "");
                 if (!lib.isEmpty() && new File(d, lib).isFile()) {
-                    out.add(new CustomDriver(d.getName(), name, d.getAbsolutePath(), lib));
+                    out.add(new CustomDriver(d.getName(), name, d.getAbsolutePath(), lib,
+                            j.optString("sourceName", "")));
                 }
             } catch (Exception ignored) {
             }
@@ -453,10 +522,11 @@ final class VulkanDriverManager {
             JSONObject info = new JSONObject();
             info.put("name", niceName);
             info.put("libraryName", libName);
+            info.put("sourceName", rawName);
             try (FileOutputStream out = new FileOutputStream(new File(dest, META_FILE))) {
                 out.write(info.toString().getBytes(StandardCharsets.UTF_8));
             }
-            return new CustomDriver(id, niceName, dest.getAbsolutePath(), libName);
+            return new CustomDriver(id, niceName, dest.getAbsolutePath(), libName, rawName);
         } catch (Exception e) {
             deleteRec(dest);
             throw e;

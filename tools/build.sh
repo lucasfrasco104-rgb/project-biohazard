@@ -91,7 +91,7 @@ PYEOF
   ls -lh "$AOT_ASSETS"
 fi
 
-echo "== 3/7 prepare DXVK Native 1.9.2, DXVK 2.6.9 (GPLALL), DXVK 1.10.3-async & DXVK 3.2.1 + compile built-in Vulkan shaders"
+echo "== 3/7 prepare DXVK Native 1.9.2, DXVK 2.6.9 (GPLALL), DXVK 1.10.3-async, DXVK 3.2.1, DXVK 2.7.1, DXVK 3.1.1, DXVK 1.7.3, DXVK 1.7.2, DXVK 1.5.5 & panDXVK 1.10 Mali + compile built-in Vulkan shaders"
 SRC=build/dxvk-src
 if [ ! -f "$SRC/PREPARE_SHA256" ] || [ "$(cat "$SRC/PREPARE_SHA256")" != "$(sha256sum gfx/dxvk/prepare.py | cut -d' ' -f1)" ]; then
   git config --global --add safe.directory '*' 2>/dev/null || true
@@ -114,6 +114,60 @@ SRC321=build/dxvk-321
 if [ ! -f "$SRC321/PREPARE_321_SHA256" ] || [ "$(cat "$SRC321/PREPARE_321_SHA256")" != "$(sha256sum gfx/dxvk/prepare_321.py | cut -d' ' -f1)" ]; then
   git config --global --add safe.directory '*' 2>/dev/null || true
   python3 gfx/dxvk/prepare_321.py third_party/dxvk-321 "$SRC321"
+fi
+SRC271=build/dxvk-271
+if [ ! -f "$SRC271/PREPARE_271_SHA256" ] || [ "$(cat "$SRC271/PREPARE_271_SHA256")" != "$(sha256sum gfx/dxvk/prepare_271.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_271.py third_party/dxvk-271 "$SRC271"
+fi
+SRC311=build/dxvk-311
+if [ ! -f "$SRC311/PREPARE_311_SHA256" ] || [ "$(cat "$SRC311/PREPARE_311_SHA256")" != "$(sha256sum gfx/dxvk/prepare_311.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_311.py third_party/dxvk-311 "$SRC311"
+fi
+SRC320=build/dxvk-320
+if [ ! -f "$SRC320/PREPARE_320_SHA256" ] || [ "$(cat "$SRC320/PREPARE_320_SHA256")" != "$(sha256sum gfx/dxvk/prepare_320.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_320.py third_party/dxvk-320 "$SRC320"
+fi
+SRC310=build/dxvk-310
+if [ ! -f "$SRC310/PREPARE_310_SHA256" ] || [ "$(cat "$SRC310/PREPARE_310_SHA256")" != "$(sha256sum gfx/dxvk/prepare_310.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_310.py third_party/dxvk-310 "$SRC310"
+fi
+SRC270=build/dxvk-270
+if [ ! -f "$SRC270/PREPARE_270_SHA256" ] || [ "$(cat "$SRC270/PREPARE_270_SHA256")" != "$(sha256sum gfx/dxvk/prepare_270.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_270.py third_party/dxvk-270 "$SRC270"
+fi
+SRC262=build/dxvk-262
+if [ ! -f "$SRC262/PREPARE_262_SHA256" ] || [ "$(cat "$SRC262/PREPARE_262_SHA256")" != "$(sha256sum gfx/dxvk/prepare_262.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_262.py third_party/dxvk-262 "$SRC262"
+fi
+SRC173=build/dxvk-173
+if [ ! -f "$SRC173/PREPARE_173_SHA256" ] || [ "$(cat "$SRC173/PREPARE_173_SHA256")" != "$(sha256sum gfx/dxvk/prepare_173.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_173.py third_party/dxvk-173 "$SRC173" third_party/dxvk-native
+  python3 gfx/dxvk/shaders.py "$SRC173"
+fi
+SRC172=build/dxvk-172
+if [ ! -f "$SRC172/PREPARE_172_SHA256" ] || [ "$(cat "$SRC172/PREPARE_172_SHA256")" != "$(sha256sum gfx/dxvk/prepare_172.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_172.py third_party/dxvk-172 "$SRC172" third_party/dxvk-native
+  python3 gfx/dxvk/shaders.py "$SRC172"
+fi
+SRC155=build/dxvk-155
+if [ ! -f "$SRC155/PREPARE_155_SHA256" ] || [ "$(cat "$SRC155/PREPARE_155_SHA256")" != "$(sha256sum gfx/dxvk/prepare_155.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_155.py third_party/dxvk-155 "$SRC155" third_party/dxvk-native
+  python3 gfx/dxvk/shaders.py "$SRC155"
+fi
+SRCPAN=build/dxvk-pan
+if [ ! -f "$SRCPAN/PREPARE_PAN_SHA256" ] || [ "$(cat "$SRCPAN/PREPARE_PAN_SHA256")" != "$(sha256sum gfx/dxvk/prepare_pan.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_pan.py third_party/dxvk-pan "$SRCPAN" third_party/dxvk-native
+  python3 gfx/dxvk/shaders.py "$SRCPAN"
 fi
 
 echo "== 4/7 compile native Android libraries (arm64-v8a, 16-KiB aligned)"

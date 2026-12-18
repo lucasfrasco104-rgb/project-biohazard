@@ -393,7 +393,17 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("RE2_VK_DRIVERS_DIR", VulkanDriverManager.driversRoot(this).getAbsolutePath());
         String vkMode = (in != null && in.hasExtra("vk_driver")) ? in.getStringExtra("vk_driver") : null;
         String effectiveVkMode;
+        /* Adreno-named imported package (Turnip/Qualcomm): native
+         * gates it to Adreno GPUs and, on Mali, falls back to the
+         * bundled PanVK chain offered below instead of handing a
+         * Qualcomm driver to a Mali GPU. */
+        boolean adrenoCustomSelection = false;
         if ("custom".equals(vkMode)) {
+            String cn = in.getStringExtra("vk_name");
+            String cl = in.getStringExtra("vk_lib");
+            adrenoCustomSelection = VulkanDriverManager.isAdrenoDriver(
+                    new VulkanDriverManager.CustomDriver("", cn != null ? cn : "",
+                            "", cl != null ? cl : ""));
             effectiveVkMode = "custom";
             nativeSetenv("RE2_VK_DRIVER", "custom");
             nativeSetenv("RE2_VK_DRIVER_DIR", in.getStringExtra("vk_dir"));
@@ -405,6 +415,7 @@ public class Re7Activity extends SDLActivity {
         } else {
             VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, prefs);
             if (cd != null) {
+                adrenoCustomSelection = VulkanDriverManager.isAdrenoDriver(cd);
                 effectiveVkMode = "custom";
                 nativeSetenv("RE2_VK_DRIVER", "custom");
                 nativeSetenv("RE2_VK_DRIVER_DIR", cd.dirPath);
@@ -479,14 +490,24 @@ public class Re7Activity extends SDLActivity {
             }
         }
         if (!"auto".equals(effectiveVkMode) && !"system".equals(effectiveVkMode)
-                && !"turnip".equals(effectiveVkMode) && !"custom".equals(effectiveVkMode)) {
+                && !"turnip".equals(effectiveVkMode) && !"custom".equals(effectiveVkMode)
+                && !VulkanDriverManager.isAdrenoMode(effectiveVkMode)) {
             effectiveVkMode = "auto";
             nativeSetenv("RE2_VK_DRIVER", "auto");
         }
-        if ("auto".equals(effectiveVkMode)) {
+        /* Adreno selections (bundled Turnip v27/v26, import-only
+         * Qualcomm slots, Adreno-named imports) also offer the
+         * bundled PanVK chain: native uses it ONLY as the logged
+         * fallback when the GPU is not Adreno (Mali), so a Mali
+         * phone with an Adreno driver selected still boots on
+         * FristOneRR > rc17 > System. On Adreno native ignores it.
+         * The Mali Auto default itself is unchanged. */
+        if ("auto".equals(effectiveVkMode)
+                || VulkanDriverManager.isAdrenoMode(effectiveVkMode)
+                || adrenoCustomSelection) {
             bundledPrimary = VulkanDriverManager.ensureBundledFristOneRR(this);
             bundledFallback = VulkanDriverManager.ensureBundledPanVk(this);
-            Log.i("RE7Recomp", "[driver] auto selection: primary="
+            Log.i("RE7Recomp", "[driver] " + effectiveVkMode + " selection: primary="
                     + (bundledPrimary != null ? bundledPrimary.name : "none")
                     + " fallback="
                     + (bundledFallback != null ? bundledFallback.name : "none")

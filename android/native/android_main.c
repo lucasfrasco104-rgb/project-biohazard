@@ -1521,18 +1521,57 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * unset/empty/unknown requests load the 6.0.4 default 3.2.1,
      * so the requirements downgrade applies to them too; only an
      * explicit known other backend opts out. */
-    int dxvk_req_is_321 = !(dxvk_req && *dxvk_req
+    /* Explicit 3.1.1 shares the 3.2.1 required-extension set
+     * (v3.1.1 dxvk_device_info.cpp), so it takes the same
+     * requirements downgrade below -- logged with its own name,
+     * never silently masked as a working 3.1.1. */
+    /* Explicit 3.2.0 (exact "3.2.0"/"320", matched before the
+     * generic "3.2" below since "3.2.0" contains "3.2") shares
+     * the same required-extension set (v3.2 dxvk_device_info.cpp:
+     * Vulkan 1.3, maintenance5/6, load_store_op_none,
+     * depth_clip_enable, robustness2), so it takes the same
+     * requirements downgrade -- logged as 3.2.0, never masked
+     * as the 3.2.1 default. */
+    int dxvk_req_is_320 = dxvk_req && *dxvk_req
+        && (strstr(dxvk_req, "3.2.0") || strstr(dxvk_req, "320"));
+    /* Explicit 3.1.0 (exact "3.1.0"/"310", matched before the
+     * generic "3.1" of 3.1.1 below since "3.1.0" contains "3.1")
+     * shares the same required-extension set (v3.1
+     * dxvk_device_info.cpp: Vulkan 1.3, maintenance5/6,
+     * load_store_op_none, depth_clip_enable, robustness2), so it
+     * takes the same requirements downgrade -- logged as 3.1.0,
+     * never masked as 3.1.1. Bare "310" must also opt out of the
+     * 3.2.1 branch below (it matches no opt-out there). */
+    int dxvk_req_is_310 = dxvk_req && *dxvk_req
+        && (strstr(dxvk_req, "3.1.0") || strstr(dxvk_req, "310"));
+    int dxvk_req_is_311 = !dxvk_req_is_310 && dxvk_req && *dxvk_req
+        && (strstr(dxvk_req, "3.1") || strstr(dxvk_req, "311"));
+    int dxvk_req_is_321 = !dxvk_req_is_320 && !dxvk_req_is_310 && !(dxvk_req && *dxvk_req
         && !strstr(dxvk_req, "3.2") && !strstr(dxvk_req, "321")
-        && (strstr(dxvk_req, "1.10") || strstr(dxvk_req, "1103")
+        && !strstr(dxvk_req, "3.1") && !strstr(dxvk_req, "311")
+        && (strstr(dxvk_req, "pan") || strstr(dxvk_req, "Pan")
+            || strstr(dxvk_req, "Mali")
+            || strstr(dxvk_req, "1.10") || strstr(dxvk_req, "1103")
             || strstr(dxvk_req, "async1103")
+            || strstr(dxvk_req, "2.7") || strstr(dxvk_req, "271")
+            || strstr(dxvk_req, "270")
+            || strstr(dxvk_req, "2.6.2") || strstr(dxvk_req, "262")
             || dxvk_req[0] == '2' || strstr(dxvk_req, "gpl")
             || strstr(dxvk_req, "269")
+            /* 1.7.3/1.7.2/1.5.5 are Vulkan 1.1 backends: no 3.x
+             * requirements downgrade. Full "1.7.3"/"173",
+             * "1.7.2"/"172" and "1.5.5"/"155" matches only,
+             * never "1.7"/"1.5", so none of them can collide. */
+            || strstr(dxvk_req, "1.7.3") || strstr(dxvk_req, "173")
+            || strstr(dxvk_req, "1.7.2") || strstr(dxvk_req, "172")
+            || strstr(dxvk_req, "1.5.5") || strstr(dxvk_req, "155")
             || strstr(dxvk_req, "1.9") || strstr(dxvk_req, "192")));
-    if (dxvk_req_is_321) {
+    if (dxvk_req_is_321 || dxvk_req_is_311 || dxvk_req_is_320 || dxvk_req_is_310) {
         const char *ok321 = getenv("RE2_VK_DXVK321_OK");
         if (ok321 && atoi(ok321) == 0) {
-            w64_log("[dxvk] fallback: effective driver '%s' lacks DXVK 3.2.1 requirements; using DXVK 2.6.9 (requested %s)",
+            w64_log("[dxvk] fallback: effective driver '%s' lacks DXVK %s requirements; using DXVK 2.6.9 (requested %s)",
                     getenv("RE2_VK_EFFECTIVE_NAME") ? getenv("RE2_VK_EFFECTIVE_NAME") : "?",
+                    dxvk_req_is_320 ? "3.2.0" : dxvk_req_is_310 ? "3.1.0" : dxvk_req_is_311 ? "3.1.1" : "3.2.1",
                     dxvk_req ? dxvk_req : "(null=default 3.2.1)");
             dxvk_req = "2.6.9";
             dxvk321_downgraded = 1;
@@ -1552,34 +1591,116 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     /* Backend identity comes from the LOADED backend's name (after any
      * loader fallback), never from the request: cache dir and dxvk.conf
      * keys must match the code that is actually running. */
-    enum { DXVK_BACKEND_192 = 0, DXVK_BACKEND_269 = 1, DXVK_BACKEND_1103 = 2, DXVK_BACKEND_321 = 3 };
+    enum { DXVK_BACKEND_192 = 0, DXVK_BACKEND_269 = 1, DXVK_BACKEND_1103 = 2, DXVK_BACKEND_321 = 3, DXVK_BACKEND_271 = 4, DXVK_BACKEND_311 = 5, DXVK_BACKEND_173 = 6, DXVK_BACKEND_172 = 7, DXVK_BACKEND_155 = 8, DXVK_BACKEND_PAN = 9, DXVK_BACKEND_320 = 10, DXVK_BACKEND_310 = 11, DXVK_BACKEND_270 = 12, DXVK_BACKEND_262 = 13 };
     const char *dxvk_loaded_name = hp_dxvk_backend_name();
     int dxvk_backend = DXVK_BACKEND_192;
-    if (strstr(dxvk_loaded_name, "3.2") != NULL)
+    if (strstr(dxvk_loaded_name, "3.2.0") != NULL)
+        /* Exact loaded name "3.2.0" FIRST: it contains "3.2", so
+         * the generic 3.2.1 branch below would misread it as the
+         * default (wrong cache dir + conf identity). */
+        dxvk_backend = DXVK_BACKEND_320;
+    else if (strstr(dxvk_loaded_name, "3.1.0") != NULL)
+        /* Exact loaded name "3.1.0" before generic "3.1": it
+         * contains "3.1", so the 3.1.1 branch below would misread
+         * it as 3.1.1 (wrong cache dir + conf identity). */
+        dxvk_backend = DXVK_BACKEND_310;
+    else if (strstr(dxvk_loaded_name, "3.1") != NULL)
+        /* Before "3.2"/generics: a loaded 3.1.1 must never be
+         * misread as the 3.2.1 default (wrong cache dir + conf
+         * keys that do not exist in 3.1.1). */
+        dxvk_backend = DXVK_BACKEND_311;
+    else if (strstr(dxvk_loaded_name, "3.2") != NULL)
         dxvk_backend = DXVK_BACKEND_321;
+    else if (strstr(dxvk_loaded_name, "2.7.0") != NULL)
+        /* Exact loaded name "2.7.0" before generic "2.7": it
+         * contains "2.7", so the 2.7.1 branch below would misread
+         * it as 2.7.1 (wrong cache dir + conf identity). */
+        dxvk_backend = DXVK_BACKEND_270;
+    else if (strstr(dxvk_loaded_name, "2.7") != NULL)
+        /* Before "2.6": a loaded 2.7.1 must never be misread as the
+         * 2.6.9-gplall backend (wrong cache dir + dead conf keys). */
+        dxvk_backend = DXVK_BACKEND_271;
+    else if (strstr(dxvk_loaded_name, "2.6.2") != NULL)
+        /* Exact loaded name "2.6.2" before generic "2.6": it
+         * contains "2.6", so the 2.6.9 branch below would misread
+         * it as 2.6.9 (wrong cache dir + conf identity). */
+        dxvk_backend = DXVK_BACKEND_262;
     else if (strstr(dxvk_loaded_name, "2.6") != NULL)
         dxvk_backend = DXVK_BACKEND_269;
+    else if (strstr(dxvk_loaded_name, "1.7.3") != NULL)
+        /* Exact loaded name "1.7.3", before "1.10"/the 1.9.2
+         * default: a loaded 1.7.3 must never be misread as another
+         * backend (wrong cache dir + dead conf keys). */
+        dxvk_backend = DXVK_BACKEND_173;
+    else if (strstr(dxvk_loaded_name, "1.7.2") != NULL)
+        /* Exact loaded name "1.7.2", same reasoning; it does not
+         * match the "1.7.3" branch above and must not fall to the
+         * 1.9.2 default. */
+        dxvk_backend = DXVK_BACKEND_172;
+    else if (strstr(dxvk_loaded_name, "1.5.5") != NULL)
+        /* Exact loaded name "1.5.5", same reasoning; before
+         * "1.10"/the 1.9.2 default so it cannot be misread. */
+        dxvk_backend = DXVK_BACKEND_155;
+    else if (strstr(dxvk_loaded_name, "Mali") != NULL)
+        /* Exact loaded name "1.10 Mali" (panDXVK), BEFORE the
+         * generic "1.10" branch: a loaded panDXVK must never be
+         * misread as 1.10.3-async (wrong cache dir + dead conf
+         * keys), and "1.10.3-async" contains no "Mali". */
+        dxvk_backend = DXVK_BACKEND_PAN;
     else if (strstr(dxvk_loaded_name, "1.10") != NULL)
         dxvk_backend = DXVK_BACKEND_1103;
     int is_dxvk_269 = (dxvk_backend == DXVK_BACKEND_269);
     int is_dxvk_1103 = (dxvk_backend == DXVK_BACKEND_1103);
     int is_dxvk_321 = (dxvk_backend == DXVK_BACKEND_321);
+    int is_dxvk_271 = (dxvk_backend == DXVK_BACKEND_271);
+    int is_dxvk_311 = (dxvk_backend == DXVK_BACKEND_311);
+    int is_dxvk_173 = (dxvk_backend == DXVK_BACKEND_173);
+    int is_dxvk_172 = (dxvk_backend == DXVK_BACKEND_172);
+    int is_dxvk_155 = (dxvk_backend == DXVK_BACKEND_155);
+    int is_dxvk_pan = (dxvk_backend == DXVK_BACKEND_PAN);
+    int is_dxvk_320 = (dxvk_backend == DXVK_BACKEND_320);
+    int is_dxvk_310 = (dxvk_backend == DXVK_BACKEND_310);
+    int is_dxvk_270 = (dxvk_backend == DXVK_BACKEND_270);
+    int is_dxvk_262 = (dxvk_backend == DXVK_BACKEND_262);
+    /* 1.7.2/1.7.3 share one conf block: their option sets were
+     * verified identical (dxvk/d3d11/dxgi_options.cpp byte-equal
+     * between v1.7.2 and v1.7.3, maxFeatureLevel read in
+     * d3d11_device.cpp in both). 1.5.5 shares that block too:
+     * dxvk_options.cpp/dxgi_options.cpp are byte-identical to
+     * v1.7.2 and d3d11_options.cpp differs only by the missing
+     * dxgi.tearFree read -- so the one place tearFree is emitted
+     * below stays gated on is_dxvk_17x, never on 1.5.5 (no
+     * tearFree key in either spelling there). Cache dirs and
+     * log names stay per-backend. */
+    int is_dxvk_17x = (is_dxvk_173 || is_dxvk_172);
+    int is_dxvk_legacy = (is_dxvk_17x || is_dxvk_155);
     /* Boot log of the EFFECTIVE DXVK version (after any loader
      * fallback), so a phone log always proves which backend ran. */
     w64_log("[dxvk] effective backend=%s requested=%s fallback=%s driver='%s' (6.0.4: 3.2.1+FristOneRR definitive default, 2.6.9+rc17 fallback)",
             dxvk_loaded_name, dxvk_req ? dxvk_req : "(null)",
-            dxvk321_downgraded ? "dxvk321-requirements" : "none",
+            dxvk321_downgraded ? (dxvk_req_is_320 ? "dxvk320-requirements" : dxvk_req_is_310 ? "dxvk310-requirements" : dxvk_req_is_311 ? "dxvk311-requirements" : "dxvk321-requirements") : "none",
             getenv("RE2_VK_EFFECTIVE_NAME") ? getenv("RE2_VK_EFFECTIVE_NAME") : "?");
-    if (is_dxvk_269 || is_dxvk_1103 || is_dxvk_321) {
+    if (is_dxvk_269 || is_dxvk_1103 || is_dxvk_321 || is_dxvk_271 || is_dxvk_311 || is_dxvk_legacy || is_dxvk_pan || is_dxvk_320 || is_dxvk_310 || is_dxvk_270 || is_dxvk_262) {
         char cdir[1200];
         snprintf(cdir, sizeof cdir, "%s/%s", w64_userdir,
                  is_dxvk_269 ? "dxvk269_cache"
-                 : is_dxvk_321 ? "dxvk321_cache" : "dxvk1103_cache");
+                 : is_dxvk_321 ? "dxvk321_cache"
+                 : is_dxvk_311 ? "dxvk311_cache"
+                 : is_dxvk_271 ? "dxvk271_cache"
+                 : is_dxvk_173 ? "dxvk173_cache"
+                 : is_dxvk_172 ? "dxvk172_cache"
+                 : is_dxvk_155 ? "dxvk155_cache"
+                 : is_dxvk_pan ? "dxvkpan_cache"
+                 : is_dxvk_320 ? "dxvk320_cache"
+                 : is_dxvk_310 ? "dxvk310_cache"
+                 : is_dxvk_270 ? "dxvk270_cache"
+                 : is_dxvk_262 ? "dxvk262_cache" : "dxvk1103_cache");
         mkdirs(cdir);
         setenv("DXVK_STATE_CACHE_PATH", cdir, 1);
-        /* Upstream 3.2.1 shader cache env (dxvk_shader_cache.cpp);
-         * same separate dir, never mixed with dxvk269_cache. */
-        if (is_dxvk_321)
+        /* Upstream 3.2.1/3.1.1/3.2.0/3.1.0 shader cache env
+         * (dxvk_shader_cache.cpp); same separate per-backend dir,
+         * never mixed with dxvk269_cache or each other. */
+        if (is_dxvk_321 || is_dxvk_311 || is_dxvk_320 || is_dxvk_310)
             setenv("DXVK_SHADER_CACHE_PATH", cdir, 1);
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
@@ -1621,11 +1742,52 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     {
         const char *eff_drv = getenv("RE2_VK_EFFECTIVE_NAME");
         int frist_effective = eff_drv && strstr(eff_drv, "FristOneRR") != NULL;
-        if (is_dxvk_321 && is_mali_gpu && frist_effective)
+        /* 3.1.1, 3.2.0 and 3.1.0 have the same
+         * formatsAreBufferCopyCompatible copy path as 3.2.1, so
+         * prepare_311.py/prepare_320.py/prepare_310.py port the
+         * remap unchanged and they take the same Mali+FristOneRR
+         * gate. */
+        if ((is_dxvk_321 || is_dxvk_311 || is_dxvk_320 || is_dxvk_310) && is_mali_gpu && frist_effective)
             setenv("HP_R11G11B10_RGBA16F", "1", 0);
-        w64_log("[dxvk] R11G11B10->RGBA16F remap=%s (kfail470 Kraid guard; mali=%d frist=%d dxvk321=%d; HP_R11G11B10_RGBA16F=0 disables)",
+        w64_log("[dxvk] R11G11B10->RGBA16F remap=%s (kfail470 Kraid guard; mali=%d frist=%d dxvk321=%d dxvk311=%d dxvk320=%d dxvk310=%d dxvk270=%d dxvk262=%d dxvk271=%d; HP_R11G11B10_RGBA16F=0 disables)",
                 getenv("HP_R11G11B10_RGBA16F") ? getenv("HP_R11G11B10_RGBA16F") : "0(unset)",
-                is_mali_gpu, frist_effective, is_dxvk_321);
+                is_mali_gpu, frist_effective, is_dxvk_321, is_dxvk_311, is_dxvk_320, is_dxvk_310, is_dxvk_270, is_dxvk_262, is_dxvk_271);
+        if (is_dxvk_legacy && is_mali_gpu && frist_effective)
+            /* prepare_173/172/155.py do not port the remap
+             * (1.7.3/1.7.2/1.5.5 have no formatsAreBufferCopyCompatible
+             * copy path; same blocker as 2.7.1). Same Kraid panic
+             * class may recur on this combo; it was non-fatal in
+             * the 6.0.4 session (Kraid off, game continued). */
+            w64_log("[dxvk] %s+Mali+FristOneRR: R11G11B10 remap NOT applied (not ported to %s); kfail470 Kraid panic class possible",
+                    dxvk_loaded_name, dxvk_loaded_name);
+        if (is_dxvk_pan && is_mali_gpu && frist_effective)
+            /* prepare_pan.py does not port the remap (panDXVK is
+             * 1.10.3-based and has no formatsAreBufferCopyCompatible
+             * copy path; same blocker as 2.7.1/legacy). Same
+             * Kraid panic class may recur on this combo; it was
+             * non-fatal in the 6.0.4 session (Kraid off, game
+             * continued). */
+            w64_log("[dxvk] 1.10 Mali+Mali+FristOneRR: R11G11B10 remap NOT applied (not ported to panDXVK); kfail470 Kraid panic class possible");
+        if (is_dxvk_271 && is_mali_gpu && frist_effective)
+            /* prepare_271.py does not port the remap (2.7.1 copy
+             * paths differ from 3.2.1; see its header). Same Kraid
+             * panic class may recur on this combo; it was non-fatal
+             * in the 6.0.4 session (Kraid off, game continued). */
+            w64_log("[dxvk] 2.7.1+Mali+FristOneRR: R11G11B10 remap NOT applied (not ported to 2.7.1); kfail470 Kraid panic class possible");
+        if (is_dxvk_270 && is_mali_gpu && frist_effective)
+            /* prepare_270.py does not port the remap (2.7.0 has no
+             * formatsAreBufferCopyCompatible copy path, same
+             * blocker as 2.7.1; see its header). Same Kraid panic
+             * class may recur on this combo; it was non-fatal in
+             * the 6.0.4 session (Kraid off, game continued). */
+            w64_log("[dxvk] 2.7.0+Mali+FristOneRR: R11G11B10 remap NOT applied (not ported to 2.7.0); kfail470 Kraid panic class possible");
+        if (is_dxvk_262 && is_mali_gpu && frist_effective)
+            /* prepare_262.py does not port the remap (2.6.2 has no
+             * formatsAreBufferCopyCompatible copy path, same
+             * blocker as 2.7.0/2.7.1; see its header). Same Kraid
+             * panic class may recur on this combo; it was non-fatal
+             * in the 6.0.4 session (Kraid off, game continued). */
+            w64_log("[dxvk] 2.6.2+Mali+FristOneRR: R11G11B10 remap NOT applied (not ported to 2.6.2); kfail470 Kraid panic class possible");
     }
     int mali_269_no_gpl = is_dxvk_269 && is_mali_gpu;
     /* White/blown foliage on 0.5.17 (visual report, no texture/shader
@@ -1672,6 +1834,63 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *fc_env = getenv("HP_DXVK_FLOAT_CONTROLS");
     int float_controls = is_mali_gpu
         && !(fc_env && *fc_env && atoi(fc_env) == 0);
+    if (is_dxvk_legacy && gpl_on) {
+        /* 1.7.3/1.7.2/1.5.5: no GPL/async keys exist upstream
+         * (enableGraphicsPipelineLibrary/enableAsync/gplAsyncCache
+         * all absent in v1.7.3, v1.7.2 and v1.5.5) and the async
+         * pipeline patch is not ported, so there is nothing to
+         * enable; upstream state-cache workers still precompile.
+         * dxvk.useEarlyDiscard DOES exist in all three and is
+         * emitted in the shared legacy conf block below. */
+        gpl_on = 0;
+        w64_log("[dxvk] %s: GPL/async off (no GPL/async keys in upstream %s, async not ported; disableMsaa/samplerLodBias/floatControls/ignoreGraphicsBarriers/hideNvidiaGpu keys do not exist, not emitted)",
+                dxvk_loaded_name, dxvk_loaded_name);
+    }
+    if (is_dxvk_270 && gpl_on) {
+        /* 2.7.0: GPL off (owner rule, same as 3.2.1 and Mali
+         * 2.6.9). No gplAsyncCache key upstream;
+         * enableGraphicsPipelineLibrary=False in the 2.7.0 conf
+         * block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 2.7.0: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency/enableAsync keys do not exist upstream, not emitted)");
+    }
+    if (is_dxvk_262 && gpl_on) {
+        /* 2.6.2: GPL off (owner rule, same as 3.2.1 and Mali
+         * 2.6.9). No gplAsyncCache key upstream;
+         * enableGraphicsPipelineLibrary=False in the 2.6.2 conf
+         * block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 2.6.2: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency/enableAsync/enableDescriptorBuffer keys do not exist upstream, not emitted)");
+    }
+    if (is_dxvk_271 && gpl_on) {
+        /* 2.7.1: GPL off (owner rule, same as 3.2.1 and Mali
+         * 2.6.9). No gplAsyncCache key upstream;
+         * enableGraphicsPipelineLibrary=False in the 2.7.1 conf
+         * block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 2.7.1: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency/enableAsync keys do not exist upstream, not emitted)");
+    }
+    if (is_dxvk_310 && gpl_on) {
+        /* 3.1.0: GPL off (owner rule, same as 3.2.1). No
+         * gplAsyncCache key upstream; enableGraphicsPipelineLibrary
+         * =False in the 3.1.0 conf block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 3.1.0: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency/enablePresentTiming/zeroShaderScratchMemory keys do not exist in 3.1.0, not emitted)");
+    }
+    if (is_dxvk_311 && gpl_on) {
+        /* 3.1.1: GPL off (owner rule, same as 3.2.1). No
+         * gplAsyncCache key upstream; enableGraphicsPipelineLibrary
+         * =False in the 3.1.1 conf block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 3.1.1: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency/enablePresentTiming/zeroShaderScratchMemory keys do not exist in 3.1.1, not emitted)");
+    }
+    if (is_dxvk_320 && gpl_on) {
+        /* 3.2.0: GPL off (owner rule, same as 3.2.1). No
+         * gplAsyncCache key upstream; enableGraphicsPipelineLibrary
+         * =False in the 3.2.0 conf block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 3.2.0: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency keys do not exist upstream, not emitted)");
+    }
     if (is_dxvk_321 && gpl_on) {
         /* 3.2.1: GPL off (owner rule, same as Mali 2.6.9). There is
          * no gplAsyncCache key upstream; enableGraphicsPipelineLibrary
@@ -1745,8 +1964,17 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * textures/decals -- unproven on Eai's phone until his test. */
             const char *rb_env = getenv("HP_DXVK_RELAXED_BARRIERS");
             int relaxed_barriers = !(rb_env && *rb_env && atoi(rb_env) == 0);
+            /* d3d11.disableMsaa does NOT exist in upstream
+             * 1.7.3/1.7.2/1.5.5 (verified d3d11_options.cpp in
+             * all three), so it is not emitted for them -- MSAA
+             * there follows the game's own requests.
+             * d3d11.maxFeatureLevel DOES exist in all three (read
+             * in d3d11_device.cpp GetMaxFeatureLevel, not
+             * d3d11_options.cpp; "11_0" is a valid value), so it
+             * stays in the common block for every backend. */
+            if (!is_dxvk_legacy)
+                fprintf(cf, "d3d11.disableMsaa = True\n");
             fprintf(cf,
-                "d3d11.disableMsaa = True\n"
                 "d3d11.maxFeatureLevel = 11_0\n"
                 "d3d11.maxTessFactor = 8\n"
                 "d3d11.relaxedBarriers = %s\n"
@@ -1754,11 +1982,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 relaxed_barriers ? "True" : "False",
                 frame_q);
             /* d3d11.floatControls exists in 1.9.2/1.10.3/2.6.9-gplall
-             * but NOT in upstream 3.2.1 (no such config key; float
-             * controls are decided from device features there), so it
-             * is not emitted for 3.2.1 -- a dead key would only look
-             * like control we do not have. */
-            if (!is_dxvk_321)
+             * and 2.7.1/2.7.0/2.6.2 but NOT in upstream 3.2.1/3.1.1 (no such
+             * config key; float controls are decided from device
+             * features there), so it is not emitted for them -- a
+             * dead key would only look like control we do not have. */
+            if (!is_dxvk_321 && !is_dxvk_311 && !is_dxvk_320 && !is_dxvk_310 && !is_dxvk_legacy)
                 fprintf(cf, "d3d11.floatControls = %s\n",
                         float_controls ? "True" : "False");
             /* System (stock) driver mode, marked by vk_driver.cpp preflight
@@ -1774,16 +2002,33 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * dxgi.hideNvidiaGpu (dxgi_options.cpp). Emit the
                  * real key for 3.2.1 only; older backends keep the
                  * exact previous line (proven path untouched). */
-                fprintf(cf, is_dxvk_321 ? "dxgi.hideNvidiaGpu = True\n"
-                                        : "dxvk.hideNvidiaGpu = True\n");
-                if (system_mali)
+                /* Same for upstream 2.7.1/2.7.0/2.6.2/3.1.1/3.2.0/3.1.0 (dxgi_options.cpp). */
+                if (is_dxvk_legacy || is_dxvk_pan)
+                    /* 1.7.3/1.7.2/1.5.5 and panDXVK have no
+                     * hideNvidiaGpu key
+                     * in either spelling (verified dxgi_options.cpp
+                     * in all three); the real vendor-spoof control is
+                     * dxgi.nvapiHack (default True upstream, pinned
+                     * so a per-app profile cannot flip it). */
+                    fprintf(cf, "dxgi.nvapiHack = True\n");
+                else
+                    fprintf(cf, (is_dxvk_321 || is_dxvk_271 || is_dxvk_270 || is_dxvk_262 || is_dxvk_311 || is_dxvk_320 || is_dxvk_310) ? "dxgi.hideNvidiaGpu = True\n"
+                                            : "dxvk.hideNvidiaGpu = True\n");
+                if (system_mali && !is_dxvk_155)
                     /* dxvk.tearFree is a real DXVK key (present since
-                     * 1.9.2); False avoids tear-free present paths the
-                     * stock Mali WSI handles poorly. disableMsaa=True
-                     * and maxFeatureLevel=11_0 are already in the
-                     * common block above. */
-                    fprintf(cf, "dxvk.tearFree = False\n");
-                w64_log("[dxvk] System driver mode: dxvk.hideNvidiaGpu=True, d3d11.maxFeatureLevel=11_0");
+                     * 1.9.2; dxgi.tearFree in 1.7.x); False avoids
+                     * tear-free present paths the stock Mali WSI
+                     * handles poorly. 1.5.5 has NO tearFree key in
+                     * either spelling (verified: grep zero in
+                     * v1.5.5), so nothing is emitted for it -- a
+                     * dead key would only look like control we do
+                     * not have. maxFeatureLevel=11_0 is already in
+                     * the common block above. */
+                    fprintf(cf, (is_dxvk_17x || is_dxvk_pan) ? "dxgi.tearFree = False\n" : "dxvk.tearFree = False\n");
+                if (is_dxvk_legacy || is_dxvk_pan)
+                    w64_log("[dxvk] System driver mode: dxgi.nvapiHack=True (%s has no hideNvidiaGpu key)", dxvk_loaded_name);
+                else
+                    w64_log("[dxvk] System driver mode: dxvk.hideNvidiaGpu=True, d3d11.maxFeatureLevel=11_0");
             }
             /* WinlatorMali evidence (Eai's own logs, 2026-12-12): the
              * wrapper-leegao stack runs DXVK 1.10.3-async with an aggressive
@@ -1794,8 +2039,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * class as relaxedBarriers, so it follows the TBDR Safe toggle
              * (default safe = False). Not emitted for 2.6.9: no evidence in
              * prepare_269.py that the key exists there. */
-            /* ignoreGraphicsBarriers also does not exist in 3.2.1. */
-            if (!is_dxvk_269 && !is_dxvk_321)
+            /* ignoreGraphicsBarriers also does not exist in 3.2.1/2.7.1/2.7.0/2.6.2/3.1.1/3.2.0/3.1.0. */
+            if (!is_dxvk_269 && !is_dxvk_321 && !is_dxvk_271 && !is_dxvk_270 && !is_dxvk_262 && !is_dxvk_311 && !is_dxvk_320 && !is_dxvk_310 && !is_dxvk_legacy)
                 fprintf(cf, "d3d11.ignoreGraphicsBarriers = %s\n",
                         tbdr_safe ? "False" : "True");
             if (is_dxvk_269) {
@@ -1994,6 +2239,149 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     "d3d11.maxQueuedFrames = 1\n"
                     "d3d11.allowMapFlagNoWait = True\n",
                     use_early_discard ? "True" : "False");
+            } else if (is_dxvk_pan) {
+                /* panDXVK v1.10.3-panVK.5 "1.10 Mali" (isygold,
+                 * based on DXVK v1.10.3; optional test backend --
+                 * default stays 3.2.1, fallback 2.6.9; BC->ASTC
+                 * CPU transcode benefit doubtful/unproven, see
+                 * PANDXVK_REPORT.md). Only keys verified in the
+                 * pinned panDXVK source (dxvk_options.cpp /
+                 * d3d11_options.cpp / dxgi_options.cpp, plus
+                 * d3d11.maxFeatureLevel read in d3d11_device.cpp)
+                 * are emitted. The common block above already
+                 * emitted disableMsaa/maxFeatureLevel/
+                 * maxTessFactor/relaxedBarriers/maxFrameLatency/
+                 * floatControls/ignoreGraphicsBarriers, all
+                 * verified present in panDXVK. Keys that do NOT
+                 * exist in panDXVK and are therefore NOT emitted:
+                 * dxvk.enableAsync (project async is env-driven
+                 * via DXVK_ASYNC in prepare_pan.py, same as
+                 * 1.10.3-async), dxvk.useEarlyDiscard (locked
+                 * False on 2.6.9; no equivalent control here),
+                 * dxvk.shrinkBindingSlots, d3d11.maxQueuedFrames,
+                 * d3d11.allowMapFlagNoWait, d3d11.samplerLodBias
+                 * (locked 0.00 cannot be expressed here -- white
+                 * foliage risk documented in PANDXVK_REPORT.md),
+                 * dxvk/dxgi.hideNvidiaGpu (dxgi.nvapiHack is the
+                 * real control, emitted in System mode above),
+                 * and every GPL/framePace/minSwapchainLatency
+                 * key. Mali-only, same values/hypotheses as the
+                 * other backends: samplerAnisotropy=1
+                 * (HP_DXVK_SAMPLER_ANISO override) and
+                 * invariantPosition=False with the house
+                 * HP_DXVK_NO_INVPOS=0 kill-switch.
+                 * d3d11.zeroInitWorkgroupMemory=False is the
+                 * panDXVK spelling (upstream default False,
+                 * pinned so a per-app profile cannot flip it).
+                 * VRAM cap stays 1800 (owner rule). */
+                fprintf(cf,
+                    "dxvk.numCompilerThreads = %d\n"
+                    "d3d11.zeroInitWorkgroupMemory = False\n",
+                    compiler_threads);
+                if (is_mali_gpu) {
+                    const char *aniso_pan_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_pan = 1;
+                    if (aniso_pan_env && *aniso_pan_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso_pan_env, &aniso_end, 10);
+                        if (aniso_end != aniso_pan_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_pan = (int)aniso_val;
+                        }
+                    }
+                    const char *inv_pan_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position_pan = (inv_pan_env && strcmp(inv_pan_env, "0") == 0);
+                    fprintf(cf,
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.invariantPosition = %s\n",
+                        sampler_aniso_pan,
+                        invariant_position_pan ? "True" : "False");
+                    w64_log("[dxvk] Mali 1.10 Mali: samplerAnisotropy=%d invariantPosition=%s (no useEarlyDiscard/samplerLodBias keys in panDXVK; hypothesis, phone test decides)",
+                            sampler_aniso_pan,
+                            invariant_position_pan ? "True" : "False");
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 1.10 Mali VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_320) {
+                /* DXVK 3.2.0 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9).
+                 * Only
+                 * keys verified in
+                 * the v3.2 source (dxvk_options.cpp /
+                 * d3d11_options.cpp / dxgi_options.cpp / dxvk.conf)
+                 * are emitted. Adapted from the validated Mali 2.6.9
+                 * set: GPL off, compiler threads, samplerLodBias
+                 * 0.00 (locked winning value; HP_DXVK_SAMPLER_LOD_BIAS
+                 * A/B override kept, same as 2.6.9),
+                 * forceSampleRateShading=False, VRAM 1800 cap.
+                 * Keys that do NOT exist in 3.2.0 and are therefore
+                 * NOT emitted (gplall-fork only): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.floatControls,
+                 * d3d11.invariantPosition, d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers. Async pipeline
+                 * compilation is upstream's own worker model here;
+                 * there is no enableAsync toggle to adapt.
+                 * New 3.x paths pinned off for PanVK/Mali safety:
+                 * descriptor heap/buffer and present timing are
+                 * extension-gated upstream (Auto), pinning False
+                 * keeps the first phone test on the proven binding
+                 * model; NV raw access chains is an NVIDIA extension.
+                 * dxvk.tilerMode=True on Mali is a hypothesis (TBDR
+                 * render-pass/memory hints; upstream Auto only
+                 * auto-detects Turnip), phone test decides. */
+                const char *lb320_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_320 = 0.0;
+                if (lb320_env && *lb320_env) {
+                    lod_bias_320 = strtod(lb320_env, NULL);
+                    if (lod_bias_320 < -2.0) lod_bias_320 = -2.0;
+                    if (lod_bias_320 > 1.0) lod_bias_320 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorHeap = False\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "dxvk.enablePresentTiming = False\n"
+                    "dxvk.zeroShaderScratchMemory = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_320);
+                if (is_mali_gpu) {
+                    const char *aniso320_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_320 = 1;
+                    if (aniso320_env && *aniso320_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso320_env, &aniso_end, 10);
+                        if (aniso_end != aniso320_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_320 = (int)aniso_val;
+                        }
+                    }
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "dxvk.enableNvRawAccessChains = False\n"
+                        "d3d11.samplerAnisotropy = %d\n",
+                        sampler_aniso_320);
+                    w64_log("[dxvk] Mali 3.2.0: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_320, lod_bias_320);
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 3.2.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
             } else if (is_dxvk_321) {
                 /* DXVK 3.2.1 (upstream doitsujin; definitive default
                  * + Mali preset since 6.0.4, 2.6.9 fallback). Only
@@ -2067,6 +2455,450 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                         "dxgi.maxSharedMemory = %d\n", shared_mb);
                     w64_log("[dxvk] 3.2.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
                 }
+            } else if (is_dxvk_270) {
+                /* DXVK 2.7.0 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9).
+                 * Only keys verified in the v2.7 source
+                 * (dxvk_options.cpp / d3d11_options.cpp /
+                 * dxgi_options.cpp) are emitted. Adapted from the
+                 * validated Mali set: GPL off, compiler threads,
+                 * samplerLodBias 0.00 (locked winning value;
+                 * HP_DXVK_SAMPLER_LOD_BIAS A/B override kept),
+                 * forceSampleRateShading=False, VRAM 1800 cap.
+                 * d3d11.floatControls exists in 2.7.0 and is
+                 * already emitted in the common block above.
+                 * Keys that do NOT exist in 2.7.0 and are therefore
+                 * NOT emitted (gplall-fork only): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers,
+                 * dxvk.enableDescriptorHeap/enablePresentTiming/
+                 * enableNvRawAccessChains/zeroShaderScratchMemory
+                 * (3.x only). dxvk.enableDescriptorBuffer exists
+                 * in 2.7.0 (Tristate, Auto) and is pinned False
+                 * for the first phone test, same as 3.2.1.
+                 * Mali-only, same values/hypotheses as the other
+                 * backends: tilerMode=True (TBDR; upstream Auto
+                 * only auto-detects Turnip), samplerAnisotropy=1
+                 * (HP_DXVK_SAMPLER_ANISO override), and
+                 * invariantPosition=False with the house
+                 * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
+                 * as Mali 2.6.9). Phone test decides; no FPS
+                 * claim. */
+                const char *lb270_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_270 = 0.0;
+                if (lb270_env && *lb270_env) {
+                    lod_bias_270 = strtod(lb270_env, NULL);
+                    if (lod_bias_270 < -2.0) lod_bias_270 = -2.0;
+                    if (lod_bias_270 > 1.0) lod_bias_270 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_270);
+                if (is_mali_gpu) {
+                    const char *aniso270_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_270 = 1;
+                    if (aniso270_env && *aniso270_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso270_env, &aniso_end, 10);
+                        if (aniso_end != aniso270_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_270 = (int)aniso_val;
+                        }
+                    }
+                    const char *inv270_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position_270 = (inv270_env && strcmp(inv270_env, "0") == 0);
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.invariantPosition = %s\n",
+                        sampler_aniso_270,
+                        invariant_position_270 ? "True" : "False");
+                    w64_log("[dxvk] Mali 2.7.0: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f invariantPosition=%s disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_270, lod_bias_270,
+                            invariant_position_270 ? "True" : "False");
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 2.7.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_262) {
+                /* DXVK 2.6.2 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9).
+                 * Only keys verified in the v2.6.2 source
+                 * (dxvk_options.cpp / d3d11_options.cpp /
+                 * dxgi_options.cpp) are emitted. Adapted from the
+                 * validated Mali set: GPL off, compiler threads,
+                 * samplerLodBias 0.00 (locked winning value;
+                 * HP_DXVK_SAMPLER_LOD_BIAS A/B override kept),
+                 * forceSampleRateShading=False, VRAM 1800 cap.
+                 * d3d11.floatControls exists in 2.6.2 and is
+                 * already emitted in the common block above.
+                 * Keys that do NOT exist in 2.6.2 and are therefore
+                 * NOT emitted (gplall-fork only): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers,
+                 * dxvk.enableDescriptorHeap/enablePresentTiming/
+                 * enableNvRawAccessChains/zeroShaderScratchMemory
+                 * (3.x only) and dxvk.enableDescriptorBuffer
+                 * (added after 2.6.2; verified absent in the
+                 * v2.6.2 dxvk_options.cpp).
+                 * Mali-only, same values/hypotheses as the other
+                 * backends: tilerMode=True (TBDR; upstream Auto
+                 * only auto-detects Turnip), samplerAnisotropy=1
+                 * (HP_DXVK_SAMPLER_ANISO override), and
+                 * invariantPosition=False with the house
+                 * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
+                 * as Mali 2.6.9). Phone test decides; no FPS
+                 * claim. */
+                const char *lb262_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_262 = 0.0;
+                if (lb262_env && *lb262_env) {
+                    lod_bias_262 = strtod(lb262_env, NULL);
+                    if (lod_bias_262 < -2.0) lod_bias_262 = -2.0;
+                    if (lod_bias_262 > 1.0) lod_bias_262 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_262);
+                if (is_mali_gpu) {
+                    const char *aniso262_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_262 = 1;
+                    if (aniso262_env && *aniso262_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso262_env, &aniso_end, 10);
+                        if (aniso_end != aniso262_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_262 = (int)aniso_val;
+                        }
+                    }
+                    const char *inv262_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position_262 = (inv262_env && strcmp(inv262_env, "0") == 0);
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.invariantPosition = %s\n",
+                        sampler_aniso_262,
+                        invariant_position_262 ? "True" : "False");
+                    w64_log("[dxvk] Mali 2.6.2: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f invariantPosition=%s disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_262, lod_bias_262,
+                            invariant_position_262 ? "True" : "False");
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 2.6.2 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_271) {
+                /* DXVK 2.7.1 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9).
+                 * Only keys verified in the v2.7.1 source
+                 * (dxvk_options.cpp / d3d11_options.cpp /
+                 * dxgi_options.cpp) are emitted. Adapted from the
+                 * validated Mali set: GPL off, compiler threads,
+                 * samplerLodBias 0.00 (locked winning value;
+                 * HP_DXVK_SAMPLER_LOD_BIAS A/B override kept),
+                 * forceSampleRateShading=False, VRAM 1800 cap.
+                 * d3d11.floatControls exists in 2.7.1 and is
+                 * already emitted in the common block above.
+                 * Keys that do NOT exist in 2.7.1 and are therefore
+                 * NOT emitted (gplall-fork only): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers,
+                 * dxvk.enableDescriptorHeap/enablePresentTiming/
+                 * enableNvRawAccessChains/zeroShaderScratchMemory
+                 * (3.x only). dxvk.enableDescriptorBuffer exists
+                 * in 2.7.1 (Tristate, Auto) and is pinned False
+                 * for the first phone test, same as 3.2.1.
+                 * Mali-only, same values/hypotheses as the other
+                 * backends: tilerMode=True (TBDR; upstream Auto
+                 * only auto-detects Turnip), samplerAnisotropy=1
+                 * (HP_DXVK_SAMPLER_ANISO override), and
+                 * invariantPosition=False with the house
+                 * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
+                 * as Mali 2.6.9). Phone test decides; no FPS
+                 * claim. */
+                const char *lb271_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_271 = 0.0;
+                if (lb271_env && *lb271_env) {
+                    lod_bias_271 = strtod(lb271_env, NULL);
+                    if (lod_bias_271 < -2.0) lod_bias_271 = -2.0;
+                    if (lod_bias_271 > 1.0) lod_bias_271 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_271);
+                if (is_mali_gpu) {
+                    const char *aniso271_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_271 = 1;
+                    if (aniso271_env && *aniso271_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso271_env, &aniso_end, 10);
+                        if (aniso_end != aniso271_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_271 = (int)aniso_val;
+                        }
+                    }
+                    const char *inv271_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position_271 = (inv271_env && strcmp(inv271_env, "0") == 0);
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.invariantPosition = %s\n",
+                        sampler_aniso_271,
+                        invariant_position_271 ? "True" : "False");
+                    w64_log("[dxvk] Mali 2.7.1: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f invariantPosition=%s disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_271, lod_bias_271,
+                            invariant_position_271 ? "True" : "False");
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 2.7.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_310) {
+                /* DXVK 3.1.0 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9;
+                 * no FPS gain expected or claimed). Only keys
+                 * verified in the v3.1 source (dxvk_options.cpp /
+                 * d3d11_options.cpp / dxgi_options.cpp) are emitted.
+                 * Same validated set as 3.2.1 minus the keys 3.1.0
+                 * does not have: dxvk.enablePresentTiming and
+                 * dxvk.zeroShaderScratchMemory exist only in 3.2.x
+                 * and are NOT emitted here. Also absent in 3.1.0
+                 * (not emitted): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.floatControls,
+                 * d3d11.invariantPosition, d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers. Present in 3.1.0 and
+                 * pinned off like 3.2.1: enableDescriptorHeap,
+                 * enableDescriptorBuffer (extension-gated upstream;
+                 * False keeps the proven binding model) and, on
+                 * Mali, enableNvRawAccessChains (NVIDIA extension).
+                 * GPL off, compiler threads, samplerLodBias 0.00
+                 * (locked winning value; HP_DXVK_SAMPLER_LOD_BIAS
+                 * A/B override kept), forceSampleRateShading=False,
+                 * VRAM 1800 cap. Mali-only tilerMode=True is the
+                 * same TBDR hypothesis as 3.2.1 (upstream Auto only
+                 * auto-detects Turnip), phone test decides. */
+                const char *lb310_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_310 = 0.0;
+                if (lb310_env && *lb310_env) {
+                    lod_bias_310 = strtod(lb310_env, NULL);
+                    if (lod_bias_310 < -2.0) lod_bias_310 = -2.0;
+                    if (lod_bias_310 > 1.0) lod_bias_310 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorHeap = False\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_310);
+                if (is_mali_gpu) {
+                    const char *aniso310_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_310 = 1;
+                    if (aniso310_env && *aniso310_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso310_env, &aniso_end, 10);
+                        if (aniso_end != aniso310_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_310 = (int)aniso_val;
+                        }
+                    }
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "dxvk.enableNvRawAccessChains = False\n"
+                        "d3d11.samplerAnisotropy = %d\n",
+                        sampler_aniso_310);
+                    w64_log("[dxvk] Mali 3.1.0: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_310, lod_bias_310);
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 3.1.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_311) {
+                /* DXVK 3.1.1 (upstream doitsujin; optional test
+                 * backend -- default stays 3.2.1, fallback 2.6.9;
+                 * no FPS gain expected or claimed). Only keys
+                 * verified in the v3.1.1 source (dxvk_options.cpp /
+                 * d3d11_options.cpp / dxgi_options.cpp) are emitted.
+                 * Same validated set as 3.2.1 minus the keys 3.1.1
+                 * does not have: dxvk.enablePresentTiming and
+                 * dxvk.zeroShaderScratchMemory exist only in 3.2.1
+                 * and are NOT emitted here. Also absent in 3.1.1
+                 * (not emitted): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.floatControls,
+                 * d3d11.invariantPosition, d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers. Present in 3.1.1 and
+                 * pinned off like 3.2.1: enableDescriptorHeap,
+                 * enableDescriptorBuffer (extension-gated upstream;
+                 * False keeps the proven binding model) and, on
+                 * Mali, enableNvRawAccessChains (NVIDIA extension).
+                 * GPL off, compiler threads, samplerLodBias 0.00
+                 * (locked winning value; HP_DXVK_SAMPLER_LOD_BIAS
+                 * A/B override kept), forceSampleRateShading=False,
+                 * VRAM 1800 cap. Mali-only tilerMode=True is the
+                 * same TBDR hypothesis as 3.2.1 (upstream Auto only
+                 * auto-detects Turnip), phone test decides. */
+                const char *lb311_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_311 = 0.0;
+                if (lb311_env && *lb311_env) {
+                    lod_bias_311 = strtod(lb311_env, NULL);
+                    if (lod_bias_311 < -2.0) lod_bias_311 = -2.0;
+                    if (lod_bias_311 > 1.0) lod_bias_311 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorHeap = False\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_311);
+                if (is_mali_gpu) {
+                    const char *aniso311_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_311 = 1;
+                    if (aniso311_env && *aniso311_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso311_env, &aniso_end, 10);
+                        if (aniso_end != aniso311_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_311 = (int)aniso_val;
+                        }
+                    }
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "dxvk.enableNvRawAccessChains = False\n"
+                        "d3d11.samplerAnisotropy = %d\n",
+                        sampler_aniso_311);
+                    w64_log("[dxvk] Mali 3.1.1: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_311, lod_bias_311);
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 3.1.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
+            } else if (is_dxvk_legacy) {
+                /* DXVK 1.7.3/1.7.2/1.5.5 (upstream doitsujin,
+                 * Vulkan 1.1; optional test backends -- default
+                 * stays 3.2.1, fallback 2.6.9; no FPS gain
+                 * expected or claimed). Only keys verified in
+                 * the v1.7.3, v1.7.2 AND v1.5.5 sources are
+                 * emitted (dxvk_options.cpp/dxgi_options.cpp
+                 * byte-identical across the three tags;
+                 * d3d11_options.cpp identical except 1.5.5 lacks
+                 * the dxgi.tearFree read, handled above):
+                 * compiler threads, dxvk.useEarlyDiscard
+                 * (Tristate, exists in all three; locked False
+                 * on Mali via use_early_discard, same
+                 * env/defaults as 1.10.3),
+                 * d3d11.zeroInitWorkgroupMemory=False (the
+                 * legacy spelling; upstream default True, pinned
+                 * off like the other backends' zero-workgroup
+                 * control), VRAM 1800 cap
+                 * (dxgi.maxDeviceMemory/maxSharedMemory exist in
+                 * all three). d3d11.maxTessFactor/relaxedBarriers
+                 * and dxgi.maxFrameLatency are already in the
+                 * common block. Keys that do NOT exist in
+                 * 1.7.3/1.7.2/1.5.5 and are therefore NOT emitted:
+                 * d3d11.disableMsaa, d3d11.samplerLodBias (no
+                 * equivalent control -- the white-foliage risk
+                 * on these optional backends is documented in
+                 * DXVK173/172/155_REPORT.md; the locked
+                 * samplerLodBias=0.00 cannot be expressed here),
+                 * d3d11.floatControls,
+                 * d3d11.ignoreGraphicsBarriers,
+                 * d3d11.forceSampleRateShading,
+                 * dxvk/dxgi.hideNvidiaGpu, dxvk.enableAsync and
+                 * every GPL/framePace/minSwapchainLatency/
+                 * descriptor/tilerMode key (plus tearFree in
+                 * either spelling on 1.5.5). Mali-only, same
+                 * values/hypotheses as the other backends:
+                 * samplerAnisotropy=1 (HP_DXVK_SAMPLER_ANISO
+                 * override) and invariantPosition=False with the
+                 * house HP_DXVK_NO_INVPOS=0 kill-switch. Phone
+                 * test decides; no FPS claim. */
+                fprintf(cf,
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.useEarlyDiscard = %s\n"
+                    "d3d11.zeroInitWorkgroupMemory = False\n",
+                    compiler_threads,
+                    use_early_discard ? "True" : "False");
+                if (is_mali_gpu) {
+                    const char *aniso_old_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_old = 1;
+                    if (aniso_old_env && *aniso_old_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso_old_env, &aniso_end, 10);
+                        if (aniso_end != aniso_old_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_old = (int)aniso_val;
+                        }
+                    }
+                    const char *inv_old_env = getenv("HP_DXVK_NO_INVPOS");
+                    int invariant_position_old = (inv_old_env && strcmp(inv_old_env, "0") == 0);
+                    fprintf(cf,
+                        "d3d11.samplerAnisotropy = %d\n"
+                        "d3d11.invariantPosition = %s\n",
+                        sampler_aniso_old,
+                        invariant_position_old ? "True" : "False");
+                    w64_log("[dxvk] Mali %s: samplerAnisotropy=%d useEarlyDiscard=False invariantPosition=%s (no disableMsaa/samplerLodBias keys in %s; hypothesis, phone test decides)",
+                            dxvk_loaded_name, sampler_aniso_old,
+                            invariant_position_old ? "True" : "False", dxvk_loaded_name);
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] %s VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", dxvk_loaded_name, shared_mb);
+                }
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -2076,8 +2908,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     is_dxvk_269 ? ((!is_mali_gpu && frame_q == 1) ? "True" : "False") : "(not emitted)",
                     /* 3.2.1: neither key exists upstream, neither is
                      * emitted -- the log must not claim otherwise. */
-                    is_dxvk_321 ? "(not emitted)" : (float_controls ? "True" : "False"),
-                    is_dxvk_321 ? "(not emitted)" : (use_early_discard ? "True" : "False"));
+                    (is_dxvk_321 || is_dxvk_311 || is_dxvk_320 || is_dxvk_310 || is_dxvk_legacy) ? "(not emitted)" : (float_controls ? "True" : "False"),
+                    (is_dxvk_321 || is_dxvk_271 || is_dxvk_270 || is_dxvk_262 || is_dxvk_311 || is_dxvk_320 || is_dxvk_310 || is_dxvk_pan) ? "(not emitted)" : (use_early_discard ? "True" : "False"));
         }
     }
 

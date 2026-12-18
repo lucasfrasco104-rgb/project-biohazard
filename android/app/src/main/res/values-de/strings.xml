@@ -38,7 +38,12 @@
     <string name="drv_auto_bundled">Auto (gebündeltes PanVK FristOneRR v4.0.1 auf Mali · Turnip auf Adreno)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
-    <string name="drv_turnip">Gebündeltes Turnip</string>
+    <string name="drv_turnip">Turnip v26.0.0 R8 Gmem (gebündelt, Adreno)</string>
+    <string name="drv_turnip27">Turnip v27.0.0-R3 (gebündelt, Adreno 6xx/7xx/8xx)</string>
+    <string name="drv_qualcomm886">Qualcomm v886.6 (Adreno 7xx, nur Import) %1$s</string>
+    <string name="drv_qualcomm891">Qualcomm v891.17 (Adreno 8xx, nur Import) %1$s</string>
+    <string name="drv_imported_suffix">[importiert]</string>
+    <string name="drv_import_needed_suffix">[zuerst Treiber-ZIP importieren]</string>
     <string name="drv_system">System-Vulkan</string>
     <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0)</string>
     <string name="drv_rc17">PanVK faux123 rc17 (gebündelt, Fallback)</string>
@@ -87,6 +92,16 @@
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
     <string name="dxvk_1103_async">1.10.3 (Async)</string>
     <string name="dxvk_321">3.2.1 (Standard)</string>
+    <string name="dxvk_271">2.7.1 (Test)</string>
+    <string name="dxvk_311">3.1.1 (Test)</string>
+    <string name="dxvk_173">1.7.3 (Test)</string>
+    <string name="dxvk_172">1.7.2 (Test)</string>
+    <string name="dxvk_155">1.5.5 (Test)</string>
+    <string name="dxvk_pan">1.10 Mali (Test)</string>
+    <string name="dxvk_320">3.2.0 (Test)</string>
+    <string name="dxvk_310">3.1.0 (Test)</string>
+    <string name="dxvk_270">2.7.0 (Test)</string>
+    <string name="dxvk_262">2.6.2 (Test)</string>
     <string name="setting_vram">VRAM-Budget: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>
@@ -400,7 +415,7 @@
     <string name="caption_fps">FPS-Obergrenze. 30 ist kühler und stabiler; 60 braucht mehr GPU- und CPU-Reserve.</string>
     <string name="caption_frame_queue">Vorab eingereihte Frames. 1 = geringste Eingabeverzögerung; 3 = flüssiger, aber mehr Verzögerung.</string>
     <string name="caption_tbdr_safe">Sicherer Renderpfad für Mali-Tile-GPUs. An lassen, außer zum Testen.</string>
-    <string name="caption_dxvk">Version des DirectX-zu-Vulkan-Übersetzers. 3.2.1 ist das Standard- und Mali-Preset-Backend; schlägt das Laden fehl, übernimmt 2.6.9 automatisch und bleibt wählbar; 1.9.2 ist der stabile Fallback.</string>
+    <string name="caption_dxvk">Version des DirectX-zu-Vulkan-Übersetzers. 3.2.1 ist das Standard- und Mali-Preset-Backend; schlägt das Laden fehl, übernimmt 2.6.9 automatisch und bleibt wählbar; 1.9.2 ist der stabile Fallback; 2.7.1, 3.1.1, 1.7.3, 1.7.2, 1.5.5, 1.10 Mali, 3.2.0, 3.1.0, 2.7.0 und 2.6.2 sind zusätzliche Testoptionen.</string>
     <string name="caption_async">Kompiliert Shader im Hintergrund gegen Ruckler; kurzes Pop-in möglich.</string>
     <string name="caption_vram">Speicherbudget für das Spiel. 1800 MB ist die validierte Mali-Grenze; mehr kann Druck erzeugen.</string>
     <string name="caption_cpu_cores">Wie viele CPU-Kerne das Spiel nutzen darf. Auto überlässt es dem System.</string>

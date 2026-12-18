@@ -162,14 +162,67 @@ static int phdr_dxvk_cb(struct dl_phdr_info *info, size_t size, void *data)
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
 {
     if (g_dxvk) return 0;
-    /* Parse the request explicitly, most specific first: "3.2.1" and
-     * "1.10.3-async" must never fall through to a default just
-     * because it starts with '1'. Unknown/empty requests get the
-     * 6.0.4 definitive default, 3.2.1 (fallback chain below still
-     * lands on 2.6.9 then 1.9.2 if it cannot load). */
+    /* Parse the request explicitly, most specific first: "3.2.0"
+     * (exact, before generic "3.2"), "3.1.0" (exact, before
+     * generic "3.1"), "3.1.1",
+     * "3.2.1", "2.7.0" (exact, before generic "2.7"), "2.7.1",
+     * "2.6.2" (exact, before generic '2' -> 2.6.9),
+     * "1.10 Mali"/"pan", "1.10.3-async",
+     * "1.7.3", "1.7.2" and "1.5.5" must never fall through to a
+     * default just because
+     * of their first digit -- in particular "3.1.1" must be
+     * matched BEFORE the 3.2.1/default branch below or it would
+     * silently load 3.2.1, "2.7.1" before the generic '2' branch
+     * or it would load 2.6.9, "1.10 Mali"/"pan" before the
+     * generic 1.10 branch or it would load 1.10.3-async (and
+     * "1.10.3-async" contains neither "pan" nor "Mali", so the
+     * two 1.10 backends cannot collide), and
+     * "1.7.3"/"1.7.2"/"1.5.5" before the 1.10/1.9 branches or
+     * they would fall through to the
+     * 3.2.1 default. Those matches are the full "1.7.3"/"173",
+     * "1.7.2"/"172" and "1.5.5"/"155" only, never "1.7"/"1.5",
+     * so the old backends cannot collide with each other.
+     * Unknown/empty requests get the 6.0.4 definitive default,
+     * 3.2.1 (fallback chain below still lands on 2.6.9 then
+     * 1.9.2 if it cannot load; the [dxvk-loader] loaded line
+     * names the backend that really ran, so a fallback never
+     * masquerades as the requested 3.2.0/3.1.0/3.1.1/2.7.0/2.7.1/2.6.2/1.10 Mali/1.7.3/1.7.2/1.5.5). */
     const char *requested = "libhp_dxvk_321.so";
-    if (ver && (strstr(ver, "3.2") || strstr(ver, "321")))
+    if (ver && (strstr(ver, "3.2.0") || strstr(ver, "320")))
+        /* Exact "3.2.0"/"320" FIRST: "3.2.0" contains "3.2", so
+         * matching the generic 3.2.1 branch below first would
+         * silently load the 3.2.1 default instead of 3.2.0. */
+        requested = "libhp_dxvk_320.so";
+    else if (ver && (strstr(ver, "3.1.0") || strstr(ver, "310")))
+        /* Exact "3.1.0"/"310" before generic "3.1"/"311": "3.1.0"
+         * contains "3.1", so matching the 3.1.1 branch below first
+         * would silently load 3.1.1 instead of 3.1.0. */
+        requested = "libhp_dxvk_310.so";
+    else if (ver && (strstr(ver, "3.1") || strstr(ver, "311")))
+        requested = "libhp_dxvk_311.so";
+    else if (ver && (strstr(ver, "3.2") || strstr(ver, "321")))
         requested = "libhp_dxvk_321.so";
+    else if (ver && (strstr(ver, "2.7.0") || strstr(ver, "270")))
+        /* Exact "2.7.0"/"270" before generic "2.7"/"271": "2.7.0"
+         * contains "2.7", so matching the 2.7.1 branch below first
+         * would silently load 2.7.1 instead of 2.7.0. */
+        requested = "libhp_dxvk_270.so";
+    else if (ver && (strstr(ver, "2.7") || strstr(ver, "271")))
+        requested = "libhp_dxvk_271.so";
+    else if (ver && (strstr(ver, "2.6.2") || strstr(ver, "262")))
+        /* Exact "2.6.2"/"262" before generic '2' below: "2.6.2"
+         * starts with '2', so matching the 2.6.9 branch first
+         * would silently load 2.6.9 instead of 2.6.2. "262" does
+         * not collide with "269". */
+        requested = "libhp_dxvk_262.so";
+    else if (ver && (strstr(ver, "1.7.3") || strstr(ver, "173")))
+        requested = "libhp_dxvk_173.so";
+    else if (ver && (strstr(ver, "1.7.2") || strstr(ver, "172")))
+        requested = "libhp_dxvk_172.so";
+    else if (ver && (strstr(ver, "1.5.5") || strstr(ver, "155")))
+        requested = "libhp_dxvk_155.so";
+    else if (ver && (strstr(ver, "pan") || strstr(ver, "Pan") || strstr(ver, "Mali")))
+        requested = "libhp_dxvk_pan.so";
     else if (ver && (strstr(ver, "1.10") || strstr(ver, "1103") || strstr(ver, "async1103")))
         requested = "libhp_dxvk_1103.so";
     else if (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")))

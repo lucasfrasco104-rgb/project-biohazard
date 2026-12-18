@@ -157,7 +157,7 @@ public class Launcher extends Activity {
     static final String PREF_GPU_PROF = "gpu_prof";
     static final String PREF_FRAME_QUEUE = "frame_queue";     // 1 | 2 | 3
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
-    static final String PREF_DXVK_VER = "dxvk_ver";           // 3.2.1 (6.0.4 default + Mali preset) | 2.6.9 (fallback) | 1.9.2 | 1.10.3-async; absent pref = 3.2.1, stored choice always wins
+    static final String PREF_DXVK_VER = "dxvk_ver";           // 3.2.1 (6.0.4 default + Mali preset) | 2.6.9 (fallback) | 1.9.2 | 1.10.3-async | 2.7.1 (test) | 3.1.1 (test) | 1.7.3 (test) | 1.7.2 (test) | 1.5.5 (test) | 1.10 Mali (panDXVK test) | 3.2.0 (test) | 3.1.0 (test) | 2.7.0 (test) | 2.6.2 (test); absent pref = 3.2.1, stored choice always wins
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
@@ -418,7 +418,19 @@ public class Launcher extends Activity {
 
     private String driverLabel(SharedPreferences p) {
         String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+        if (VulkanDriverManager.MODE_TURNIP27.equals(mode))
+            return getString(R.string.drv_turnip27);
         if ("turnip".equals(mode)) return getString(R.string.drv_turnip);
+        if (VulkanDriverManager.MODE_QUALCOMM_886.equals(mode))
+            return getString(R.string.drv_qualcomm886,
+                    VulkanDriverManager.findImportedQualcomm(this, mode) != null
+                            ? getString(R.string.drv_imported_suffix)
+                            : getString(R.string.drv_import_needed_suffix));
+        if (VulkanDriverManager.MODE_QUALCOMM_891.equals(mode))
+            return getString(R.string.drv_qualcomm891,
+                    VulkanDriverManager.findImportedQualcomm(this, mode) != null
+                            ? getString(R.string.drv_imported_suffix)
+                            : getString(R.string.drv_import_needed_suffix));
         if ("system".equals(mode)) return getString(R.string.drv_system);
         if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode))
             return getString(R.string.drv_frist401);
@@ -549,6 +561,16 @@ public class Launcher extends Activity {
         if ("2.6.9".equals(dxvkVer)) dxvkStr = R.string.dxvk_269;
         else if ("1.10.3-async".equals(dxvkVer)) dxvkStr = R.string.dxvk_1103_async;
         else if ("3.2.1".equals(dxvkVer)) dxvkStr = R.string.dxvk_321;
+        else if ("2.7.1".equals(dxvkVer)) dxvkStr = R.string.dxvk_271;
+        else if ("3.1.1".equals(dxvkVer)) dxvkStr = R.string.dxvk_311;
+        else if ("1.7.3".equals(dxvkVer)) dxvkStr = R.string.dxvk_173;
+        else if ("1.7.2".equals(dxvkVer)) dxvkStr = R.string.dxvk_172;
+        else if ("1.5.5".equals(dxvkVer)) dxvkStr = R.string.dxvk_155;
+        else if ("1.10 Mali".equals(dxvkVer)) dxvkStr = R.string.dxvk_pan;
+        else if ("3.2.0".equals(dxvkVer)) dxvkStr = R.string.dxvk_320;
+        else if ("3.1.0".equals(dxvkVer)) dxvkStr = R.string.dxvk_310;
+        else if ("2.7.0".equals(dxvkVer)) dxvkStr = R.string.dxvk_270;
+        else if ("2.6.2".equals(dxvkVer)) dxvkStr = R.string.dxvk_262;
         dxvkBtn.setText(getString(R.string.setting_dxvk, getString(dxvkStr)));
 
         String asyncMode = p.getString(PREF_DXVK_ASYNC, "gpl_async");
@@ -893,7 +915,10 @@ public class Launcher extends Activity {
             String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
             VulkanDriverManager.CustomDriver sel =
                     VulkanDriverManager.findSelected(this, p);
-            String shortDrv = "turnip".equals(mode) ? "Turnip"
+            String shortDrv = VulkanDriverManager.MODE_TURNIP27.equals(mode) ? "Turnip v27 R3"
+                    : "turnip".equals(mode) ? "Turnip v26 R8"
+                    : VulkanDriverManager.MODE_QUALCOMM_886.equals(mode) ? "Qualcomm v886.6"
+                    : VulkanDriverManager.MODE_QUALCOMM_891.equals(mode) ? "Qualcomm v891.17"
                     : "system".equals(mode) ? "System"
                     : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR"
                     : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
@@ -1056,7 +1081,15 @@ public class Launcher extends Activity {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         List<String> modes = new ArrayList<>();
         modes.add("auto");
+        // Adreno options (1.0.13): bundled Turnips first, then the
+        // import-only Qualcomm slots (proprietary, never bundled;
+        // selecting one without a matching import falls back,
+        // logged, at launch). All four are native-gated to Adreno:
+        // on Mali they fall back to the FristOneRR chain.
+        modes.add(VulkanDriverManager.MODE_TURNIP27);
         modes.add("turnip");
+        modes.add(VulkanDriverManager.MODE_QUALCOMM_886);
+        modes.add(VulkanDriverManager.MODE_QUALCOMM_891);
         modes.add("system");
         modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST);
         modes.add(VulkanDriverManager.MODE_BUNDLED_RC17);
@@ -1083,6 +1116,16 @@ public class Launcher extends Activity {
                 + dirSize(new File(u, "dxvk269_cache"))
                 + dirSize(new File(u, "dxvk1103_cache"))
                 + dirSize(new File(u, "dxvk321_cache"))
+                + dirSize(new File(u, "dxvk271_cache"))
+                + dirSize(new File(u, "dxvk311_cache"))
+                + dirSize(new File(u, "dxvk173_cache"))
+                + dirSize(new File(u, "dxvk172_cache"))
+                + dirSize(new File(u, "dxvk155_cache"))
+                + dirSize(new File(u, "dxvkpan_cache"))
+                + dirSize(new File(u, "dxvk320_cache"))
+                + dirSize(new File(u, "dxvk310_cache"))
+                + dirSize(new File(u, "dxvk270_cache"))
+                + dirSize(new File(u, "dxvk262_cache"))
                 + dirSize(new File(u, "app_process64.dxvk-cache"))
                 + dirSize(new File(u, "vk_pipeline.cache"))
                 + dirSize(new File(u, "vk_pipeline.cache.tmp"));
@@ -4225,7 +4268,8 @@ public class Launcher extends Activity {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_DXVK_VER, "3.2.1");
             String next = "1.9.2".equals(cur) ? "2.6.9" : "2.6.9".equals(cur) ? "1.10.3-async"
-                    : "1.10.3-async".equals(cur) ? "3.2.1" : "1.9.2";
+                    : "1.10.3-async".equals(cur) ? "3.2.1" : "3.2.1".equals(cur) ? "2.7.1"
+                    : "2.7.1".equals(cur) ? "3.1.1" : "3.1.1".equals(cur) ? "1.7.3" : "1.7.3".equals(cur) ? "1.7.2" : "1.7.2".equals(cur) ? "1.5.5" : "1.5.5".equals(cur) ? "1.10 Mali" : "1.10 Mali".equals(cur) ? "3.2.0" : "3.2.0".equals(cur) ? "3.1.0" : "3.1.0".equals(cur) ? "2.7.0" : "2.7.0".equals(cur) ? "2.6.2" : "1.9.2";
             p.edit().putString(PREF_DXVK_VER, next).apply();
             updateSettingButtons();
         });
@@ -4303,6 +4347,16 @@ public class Launcher extends Activity {
             deleteRecursive(new File(u, "dxvk269_cache"));
             deleteRecursive(new File(u, "dxvk1103_cache"));
             deleteRecursive(new File(u, "dxvk321_cache"));
+            deleteRecursive(new File(u, "dxvk271_cache"));
+            deleteRecursive(new File(u, "dxvk311_cache"));
+            deleteRecursive(new File(u, "dxvk173_cache"));
+            deleteRecursive(new File(u, "dxvk172_cache"));
+            deleteRecursive(new File(u, "dxvk155_cache"));
+            deleteRecursive(new File(u, "dxvkpan_cache"));
+            deleteRecursive(new File(u, "dxvk320_cache"));
+            deleteRecursive(new File(u, "dxvk310_cache"));
+            deleteRecursive(new File(u, "dxvk270_cache"));
+            deleteRecursive(new File(u, "dxvk262_cache"));
             new File(u, "app_process64.dxvk-cache").delete();
             new File(u, "vk_pipeline.cache").delete();
             new File(u, "vk_pipeline.cache.tmp").delete();
