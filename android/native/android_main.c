@@ -1474,7 +1474,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
     re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
 
-    /* Dynamically load selected DXVK backend (1.9.2, 2.6.9-gplall or 1.10.3-async) with automatic fallback. */
+    /* Dynamically load selected DXVK backend (1.9.2, 2.6.9-gplall,
+     * 1.10.3-async or optional 3.2.1) with automatic fallback to
+     * 2.6.9 then 1.9.2 when the requested .so fails to load. */
     const char *dxvk_req = getenv("RE2_DXVK_BACKEND");
     if (hp_dxvk_load_backend(dxvk_req, w64_userdir, re2GetVulkanInstanceProcAddr()) != 0) {
         w64_log("[android] FATAL: failed to load any DXVK backend");
@@ -1490,21 +1492,33 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     /* Backend identity comes from the LOADED backend's name (after any
      * loader fallback), never from the request: cache dir and dxvk.conf
      * keys must match the code that is actually running. */
-    enum { DXVK_BACKEND_192 = 0, DXVK_BACKEND_269 = 1, DXVK_BACKEND_1103 = 2 };
+    enum { DXVK_BACKEND_192 = 0, DXVK_BACKEND_269 = 1, DXVK_BACKEND_1103 = 2, DXVK_BACKEND_321 = 3 };
     const char *dxvk_loaded_name = hp_dxvk_backend_name();
     int dxvk_backend = DXVK_BACKEND_192;
-    if (strstr(dxvk_loaded_name, "2.6") != NULL)
+    if (strstr(dxvk_loaded_name, "3.2") != NULL)
+        dxvk_backend = DXVK_BACKEND_321;
+    else if (strstr(dxvk_loaded_name, "2.6") != NULL)
         dxvk_backend = DXVK_BACKEND_269;
     else if (strstr(dxvk_loaded_name, "1.10") != NULL)
         dxvk_backend = DXVK_BACKEND_1103;
     int is_dxvk_269 = (dxvk_backend == DXVK_BACKEND_269);
     int is_dxvk_1103 = (dxvk_backend == DXVK_BACKEND_1103);
-    if (is_dxvk_269 || is_dxvk_1103) {
+    int is_dxvk_321 = (dxvk_backend == DXVK_BACKEND_321);
+    /* Boot log of the EFFECTIVE DXVK version (after any loader
+     * fallback), so a phone log always proves which backend ran. */
+    w64_log("[dxvk] effective backend=%s requested=%s (default/preset Mali stays 2.6.9; 3.2.1 is opt-in only)",
+            dxvk_loaded_name, dxvk_req ? dxvk_req : "(null)");
+    if (is_dxvk_269 || is_dxvk_1103 || is_dxvk_321) {
         char cdir[1200];
         snprintf(cdir, sizeof cdir, "%s/%s", w64_userdir,
-                 is_dxvk_269 ? "dxvk269_cache" : "dxvk1103_cache");
+                 is_dxvk_269 ? "dxvk269_cache"
+                 : is_dxvk_321 ? "dxvk321_cache" : "dxvk1103_cache");
         mkdirs(cdir);
         setenv("DXVK_STATE_CACHE_PATH", cdir, 1);
+        /* Upstream 3.2.1 shader cache env (dxvk_shader_cache.cpp);
+         * same separate dir, never mixed with dxvk269_cache. */
+        if (is_dxvk_321)
+            setenv("DXVK_SHADER_CACHE_PATH", cdir, 1);
     }
     const char *async_mode = getenv("RE2_DXVK_ASYNC");
     if (!async_mode || !*async_mode) async_mode = "gpl_async";
@@ -1573,6 +1587,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *fc_env = getenv("HP_DXVK_FLOAT_CONTROLS");
     int float_controls = is_mali_gpu
         && !(fc_env && *fc_env && atoi(fc_env) == 0);
+    if (is_dxvk_321 && gpl_on) {
+        /* 3.2.1: GPL off (owner rule, same as Mali 2.6.9). There is
+         * no gplAsyncCache key upstream; enableGraphicsPipelineLibrary
+         * =False in the 3.2.1 conf block below is the whole control. */
+        gpl_on = 0;
+        w64_log("[dxvk] 3.2.1: GPL off (enableGraphicsPipelineLibrary=False; gplAsyncCache/useEarlyDiscard/framePace/minSwapchainLatency keys do not exist upstream, not emitted)");
+    }
     if (mali_269_no_gpl && gpl_on) {
         gpl_on = 0;
         w64_log("[dxvk] Mali 2.6.9: GPL off (enableGraphicsPipelineLibrary=False, gplAsyncCache=False, dxvk.useEarlyDiscard=%s, enableAsync=%s)",
@@ -1646,11 +1667,17 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 "d3d11.maxFeatureLevel = 11_0\n"
                 "d3d11.maxTessFactor = 8\n"
                 "d3d11.relaxedBarriers = %s\n"
-                "d3d11.floatControls = %s\n"
                 "dxgi.maxFrameLatency = %d\n",
                 relaxed_barriers ? "True" : "False",
-                float_controls ? "True" : "False",
                 frame_q);
+            /* d3d11.floatControls exists in 1.9.2/1.10.3/2.6.9-gplall
+             * but NOT in upstream 3.2.1 (no such config key; float
+             * controls are decided from device features there), so it
+             * is not emitted for 3.2.1 -- a dead key would only look
+             * like control we do not have. */
+            if (!is_dxvk_321)
+                fprintf(cf, "d3d11.floatControls = %s\n",
+                        float_controls ? "True" : "False");
             /* System (stock) driver mode, marked by vk_driver.cpp preflight
              * (RE2_VK_SYSTEM=1): hideNvidiaGpu is a real dxvk.conf key
              * (present since 1.9.2) -- some games take NVIDIA code paths
@@ -1659,7 +1686,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * the common block, so System is already covered. PanVK/custom
              * path does not emit this (proven working, untouched). */
             if (getenv("RE2_VK_SYSTEM") && atoi(getenv("RE2_VK_SYSTEM")) != 0) {
-                fprintf(cf, "dxvk.hideNvidiaGpu = True\n");
+                /* Reviewer fix (6.0.2): upstream 3.2.1 has no
+                 * dxvk.hideNvidiaGpu key -- the real key there is
+                 * dxgi.hideNvidiaGpu (dxgi_options.cpp). Emit the
+                 * real key for 3.2.1 only; older backends keep the
+                 * exact previous line (proven path untouched). */
+                fprintf(cf, is_dxvk_321 ? "dxgi.hideNvidiaGpu = True\n"
+                                        : "dxvk.hideNvidiaGpu = True\n");
                 if (system_mali)
                     /* dxvk.tearFree is a real DXVK key (present since
                      * 1.9.2); False avoids tear-free present paths the
@@ -1678,7 +1711,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
              * class as relaxedBarriers, so it follows the TBDR Safe toggle
              * (default safe = False). Not emitted for 2.6.9: no evidence in
              * prepare_269.py that the key exists there. */
-            if (!is_dxvk_269)
+            /* ignoreGraphicsBarriers also does not exist in 3.2.1. */
+            if (!is_dxvk_269 && !is_dxvk_321)
                 fprintf(cf, "d3d11.ignoreGraphicsBarriers = %s\n",
                         tbdr_safe ? "False" : "True");
             if (is_dxvk_269) {
@@ -1877,6 +1911,78 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     "d3d11.maxQueuedFrames = 1\n"
                     "d3d11.allowMapFlagNoWait = True\n",
                     use_early_discard ? "True" : "False");
+            } else if (is_dxvk_321) {
+                /* DXVK 3.2.1 (upstream doitsujin, opt-in only; default
+                 * and Mali preset stay 2.6.9). Only keys verified in
+                 * the v3.2.1 source (dxvk_options.cpp /
+                 * d3d11_options.cpp / dxgi_options.cpp / dxvk.conf)
+                 * are emitted. Adapted from the validated Mali 2.6.9
+                 * set: GPL off, compiler threads, samplerLodBias
+                 * 0.00 (locked winning value; HP_DXVK_SAMPLER_LOD_BIAS
+                 * A/B override kept, same as 2.6.9),
+                 * forceSampleRateShading=False, VRAM 1800 cap.
+                 * Keys that do NOT exist in 3.2.1 and are therefore
+                 * NOT emitted (gplall-fork only): dxvk.gplAsyncCache,
+                 * dxvk.enableAsync, dxvk.framePace,
+                 * dxvk.minSwapchainLatency, dxvk.useEarlyDiscard
+                 * (locked False on 2.6.9; no equivalent control
+                 * upstream), d3d11.floatControls,
+                 * d3d11.invariantPosition, d3d11.zeroWorkgroupMemory,
+                 * d3d11.ignoreGraphicsBarriers. Async pipeline
+                 * compilation is upstream's own worker model here;
+                 * there is no enableAsync toggle to adapt.
+                 * New 3.x paths pinned off for PanVK/Mali safety:
+                 * descriptor heap/buffer and present timing are
+                 * extension-gated upstream (Auto), pinning False
+                 * keeps the first phone test on the proven binding
+                 * model; NV raw access chains is an NVIDIA extension.
+                 * dxvk.tilerMode=True on Mali is a hypothesis (TBDR
+                 * render-pass/memory hints; upstream Auto only
+                 * auto-detects Turnip), phone test decides. */
+                const char *lb321_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+                double lod_bias_321 = 0.0;
+                if (lb321_env && *lb321_env) {
+                    lod_bias_321 = strtod(lb321_env, NULL);
+                    if (lod_bias_321 < -2.0) lod_bias_321 = -2.0;
+                    if (lod_bias_321 > 1.0) lod_bias_321 = 1.0;
+                }
+                fprintf(cf,
+                    "dxvk.enableGraphicsPipelineLibrary = False\n"
+                    "dxvk.numCompilerThreads = %d\n"
+                    "dxvk.enableDescriptorHeap = False\n"
+                    "dxvk.enableDescriptorBuffer = False\n"
+                    "dxvk.enablePresentTiming = False\n"
+                    "dxvk.zeroShaderScratchMemory = False\n"
+                    "d3d11.samplerLodBias = %.2f\n"
+                    "d3d11.forceSampleRateShading = False\n",
+                    compiler_threads, lod_bias_321);
+                if (is_mali_gpu) {
+                    const char *aniso321_env = getenv("HP_DXVK_SAMPLER_ANISO");
+                    int sampler_aniso_321 = 1;
+                    if (aniso321_env && *aniso321_env) {
+                        char *aniso_end = NULL;
+                        long aniso_val = strtol(aniso321_env, &aniso_end, 10);
+                        if (aniso_end != aniso321_env) {
+                            if (aniso_val < -1) aniso_val = -1;
+                            if (aniso_val > 16) aniso_val = 16;
+                            sampler_aniso_321 = (int)aniso_val;
+                        }
+                    }
+                    fprintf(cf,
+                        "dxvk.tilerMode = True\n"
+                        "dxvk.enableNvRawAccessChains = False\n"
+                        "d3d11.samplerAnisotropy = %d\n",
+                        sampler_aniso_321);
+                    w64_log("[dxvk] Mali 3.2.1: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
+                            sampler_aniso_321, lod_bias_321);
+                }
+                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                    int shared_mb = is_mali_gpu ? 768 : 1024;
+                    fprintf(cf,
+                        "dxgi.maxDeviceMemory = 1800\n"
+                        "dxgi.maxSharedMemory = %d\n", shared_mb);
+                    w64_log("[dxvk] 3.2.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                }
             }
             fclose(cf);
             setenv("DXVK_CONFIG_FILE", confp, 0);
@@ -1884,8 +1990,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     hp_dxvk_backend_name(), frame_q,
                     is_dxvk_269 ? (is_mali_gpu ? "low-latency" : "max-frame-latency") : "(not emitted)",
                     is_dxvk_269 ? ((!is_mali_gpu && frame_q == 1) ? "True" : "False") : "(not emitted)",
-                    float_controls ? "True" : "False",
-                    use_early_discard ? "True" : "False");
+                    /* 3.2.1: neither key exists upstream, neither is
+                     * emitted -- the log must not claim otherwise. */
+                    is_dxvk_321 ? "(not emitted)" : (float_controls ? "True" : "False"),
+                    is_dxvk_321 ? "(not emitted)" : (use_early_discard ? "True" : "False"));
         }
     }
 

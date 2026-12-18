@@ -697,7 +697,20 @@ extern "C" int32_t hp_native_desc_call(int kind, void* self, uint64_t fn, void* 
 
 extern "C" int32_t hp_d3d11_create_device(void* adapter, uint32_t driver, uint32_t flags, const void* levels,
                                           uint32_t nlevels, uint32_t sdk, void** device, void* level, void** context) {
-#if defined(HP_DXVK_VER_1103)
+#if defined(HP_DXVK_VER_321)
+    // 3.2.1 keeps its pipeline + shader caches in their own subdir so
+    // they never mix with the 2.6.9 (dxvk269_cache) or other caches.
+    // Upstream 3.2.1 reads DXVK_SHADER_CACHE_PATH for its shader cache
+    // (dxvk_shader_cache.cpp); DXVK_STATE_CACHE_PATH is where
+    // prepare_321.py's VkPipelineCache patch looks.
+    if (w64_userdir[0]) {
+        static char cachePath[1100];
+        std::snprintf(cachePath, sizeof cachePath, "%s/dxvk321_cache", w64_userdir);
+        mkdir(cachePath, 0777);
+        if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", cachePath, 0);
+        if (!getenv("DXVK_SHADER_CACHE_PATH")) setenv("DXVK_SHADER_CACHE_PATH", cachePath, 0);
+    }
+#elif defined(HP_DXVK_VER_1103)
     // 1.10.3-async keeps its state/pipeline caches in their own subdir so
     // they never mix with the 1.9.2/2.6.9 caches in the user dir root.
     if (!getenv("DXVK_STATE_CACHE_PATH") && w64_userdir[0]) {
@@ -1172,7 +1185,9 @@ static void hp_plugin_save_pipeline_cache(void) {
     if (hp_dxvk_save_pipeline_cache) hp_dxvk_save_pipeline_cache();
 }
 static const hp_dxvk_backend_t g_hp_backend = {
-#if defined(HP_DXVK_VER_1103)
+#if defined(HP_DXVK_VER_321)
+    "3.2.1",
+#elif defined(HP_DXVK_VER_1103)
     "1.10.3-async",
 #elif defined(HP_DXVK_VER_269)
     "2.6.9-gplall",

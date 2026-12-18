@@ -27,7 +27,7 @@ import java.util.zip.ZipOutputStream;
  *   saves/&lt;win64_save_*.bin and every other flat save file&gt;
  *   saves-fallback/&lt;only when the fallback steam_saves dir also has saves&gt;
  *   jit_cache/&lt;whole JIT cache, incl. precompile_all.state/.progress&gt;
- *   dxvk_cache/, dxvk269_cache/, dxvk1103_cache/,
+ *   dxvk_cache/, dxvk269_cache/, dxvk1103_cache/, dxvk321_cache/,
  *   app_process64.dxvk-cache, vk_pipeline.cache
  *   backup-info.txt   (when/why/what, restore instructions)
  * </pre>
@@ -82,7 +82,7 @@ final class AutoBackup {
     private static final String PREFIX = "re7-auto-backup-";
     /** Cache roots under userDir, in backup order. */
     private static final String[] CACHE_DIRS =
-            { "jit_cache", "dxvk269_cache", "dxvk_cache", "dxvk1103_cache" };
+            { "jit_cache", "dxvk269_cache", "dxvk_cache", "dxvk1103_cache", "dxvk321_cache" };
     /** Loose cache files directly under userDir. The ".tmp" sibling
      *  of vk_pipeline.cache is an in-flight write and stays out. */
     private static final String[] LOOSE_CACHE_FILES =

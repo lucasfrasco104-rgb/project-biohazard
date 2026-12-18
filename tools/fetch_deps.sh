@@ -4,6 +4,8 @@
 #   - DXVK 1.10.3 (zlib, doitsujin/dxvk tag v1.10.3) for the 1.10.3-async
 #     backend; its native layer is grafted from dxvk-native by
 #     gfx/dxvk/prepare_1103.py
+#   - DXVK 3.2.1 (zlib, doitsujin/dxvk tag v3.2.1) for the optional
+#     3.2.1 backend; prepared by gfx/dxvk/prepare_321.py
 #   - SDL 3.2.12 (zlib, Android window/input/gamepad/audio)
 #   - libadrenotools (BSD-2-Clause, custom Vulkan driver loader)
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
@@ -53,6 +55,30 @@ if [ ! -d dxvk-1103/.git ]; then
   git clone -q https://github.com/doitsujin/dxvk.git dxvk-1103
   git -C dxvk-1103 checkout -q "$DXVK_1103_SHA"
   echo "dxvk 1.10.3 $DXVK_1103_SHA (tag v1.10.3)"
+fi
+
+# DXVK 3.2.1 upstream (doitsujin/dxvk): pin the exact commit the
+# v3.2.1 tag points at (annotated tag object
+# d04838865fd525ab3509f57174e569422655496b, released 2026-12-08).
+# The official release asset dxvk-3.2.1.tar.gz (sha256
+# 18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c,
+# verified against the GitHub release digest) contains Windows DLLs
+# only, so -- like 1.10.3 -- the source tag is compiled natively.
+# Full clone (not --depth 1) so the pinned commit can be checked out.
+DXVK_321_SHA=83247ae03db742faee609d31619a86dcdbfe0a3e
+if [ ! -d dxvk-321/.git ]; then
+  git clone -q https://github.com/doitsujin/dxvk.git dxvk-321
+  git -C dxvk-321 checkout -q "$DXVK_321_SHA"
+  echo "dxvk 3.2.1 $DXVK_321_SHA (tag v3.2.1)"
+fi
+# 3.2.1 submodules the native build needs: Vulkan/SPIRV headers,
+# mingw-directx-headers and the dxbc-spirv shader compiler (plus its
+# own SPIRV-Headers). libdisplay-info is NOT needed: prepare_321.py
+# stubs wsi_edid.cpp, same as 2.6.9.
+if [ -d dxvk-321/.git ]; then
+  git -C dxvk-321 submodule update --init --depth 1 include/vulkan include/spirv include/native/directx subprojects/dxbc-spirv
+  git -C dxvk-321/subprojects/dxbc-spirv submodule update --init --depth 1
+  echo "dxvk-321 headers + dxbc-spirv ready"
 fi
 
 # DXVK header submodules (run 6 failed at 4/7 without them): the DXVK clones

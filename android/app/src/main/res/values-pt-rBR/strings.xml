@@ -39,6 +39,7 @@
     <string name="drv_failed_warning">Aviso: o driver Vulkan personalizado falhou ao carregar na última inicialização; o Vulkan do sistema foi usado no lugar. Detalhes: %1$s</string>
     <string name="drv_turnip">Turnip embutido</string>
     <string name="drv_system">Vulkan do sistema</string>
+    <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0, teste)</string>
     <string name="drv_custom">Personalizado: %1$s</string>
     <string name="drv_imported">Driver Vulkan personalizado importado: %1$s</string>
     <string name="drv_removed">Driver Vulkan personalizado removido. Voltou para Auto.</string>
@@ -82,6 +83,7 @@
     <string name="dxvk_192">1.9.2 (estável)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
     <string name="dxvk_1103_async">1.10.3 (Async)</string>
+    <string name="dxvk_321">3.2.1 (Teste experimental)</string>
     <string name="setting_vram">Orçamento de VRAM: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>
@@ -388,7 +390,7 @@
     <string name="caption_fps">Teto de FPS. 30 esquenta menos e fica mais estável; 60 pede mais folga de GPU e CPU.</string>
     <string name="caption_frame_queue">Frames enfileirados à frente. 1 é o menor atraso de comando; 3 fica mais liso, mas atrasa mais.</string>
     <string name="caption_tbdr_safe">Caminho de renderização mais seguro pra GPU Mali em tiles. Mantenha ligado, salvo em teste.</string>
-    <string name="caption_dxvk">Versão do tradutor DirectX pra Vulkan. 2.6.9 é o backend de jogo no Mali; 1.9.2 é o reserva estável.</string>
+    <string name="caption_dxvk">Versão do tradutor DirectX pra Vulkan. 2.6.9 é o backend de jogo no Mali; 1.9.2 é o reserva estável; 3.2.1 é opção experimental de teste e pode nem carregar no PanVK.</string>
     <string name="caption_async">Compila shaders em segundo plano pra cortar travadinhas; pode aparecer pop-in rápido.</string>
     <string name="caption_vram">Orçamento de memória que o jogo pode usar. 1800 MB é o teto validado no Mali; maior pode gerar pressão.</string>
     <string name="caption_cpu_cores">Quantos núcleos de CPU o jogo pode usar. Auto deixa o sistema decidir.</string>
@@ -403,7 +405,7 @@
     <string name="caption_jit_precompile_wait">Espera a pré-compilação completa antes de entrar; dá pra entrar antes pela tela de espera.</string>
     <string name="caption_res_idx_fix">Mantém o índice interno de resolução do jogo alinhado com a sua escolha. Deixe ligado.</string>
     <string name="caption_fps_hud">Mostra FPS e tempo de frame sobre o jogo.</string>
-    <string name="caption_driver">Driver Vulkan usado pelo jogo. Auto escolhe o PanVK no Mali.</string>
+    <string name="caption_driver">Driver Vulkan usado pelo jogo. Auto escolhe o PanVK faux123 rc17 embutido no Mali; FristOneRR v4.0.1 é driver opcional de teste.</string>
     <string name="caption_import_driver">Adiciona um driver Vulkan personalizado (.zip/.so) e já seleciona ele. No Mali o validado é o PanVK; driver errado pode impedir o jogo de abrir.</string>
     <string name="caption_touch">Controles na tela. Auto esconde quando um controle está conectado.</string>
     <string name="caption_rumble">Pra onde vai a vibração: controle, celular, os dois ou desligado.</string>

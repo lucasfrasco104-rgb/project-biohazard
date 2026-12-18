@@ -157,7 +157,7 @@ public class Launcher extends Activity {
     static final String PREF_GPU_PROF = "gpu_prof";
     static final String PREF_FRAME_QUEUE = "frame_queue";     // 1 | 2 | 3
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
-    static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async
+    static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async | 3.2.1 (opt-in test; default/preset stay 2.6.9)
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
@@ -419,6 +419,8 @@ public class Launcher extends Activity {
         String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
         if ("turnip".equals(mode)) return getString(R.string.drv_turnip);
         if ("system".equals(mode)) return getString(R.string.drv_system);
+        if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode))
+            return getString(R.string.drv_frist401);
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
         if ("auto".equals(mode)) {
@@ -539,6 +541,7 @@ public class Launcher extends Activity {
         int dxvkStr = R.string.dxvk_192;
         if ("2.6.9".equals(dxvkVer)) dxvkStr = R.string.dxvk_269;
         else if ("1.10.3-async".equals(dxvkVer)) dxvkStr = R.string.dxvk_1103_async;
+        else if ("3.2.1".equals(dxvkVer)) dxvkStr = R.string.dxvk_321;
         dxvkBtn.setText(getString(R.string.setting_dxvk, getString(dxvkStr)));
 
         String asyncMode = p.getString(PREF_DXVK_ASYNC, "gpl_async");
@@ -852,6 +855,7 @@ public class Launcher extends Activity {
                     VulkanDriverManager.findSelected(this, p);
             String shortDrv = "turnip".equals(mode) ? "Turnip"
                     : "system".equals(mode) ? "System"
+                    : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR"
                     : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
                     : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
                     : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK" : "Auto";
@@ -967,6 +971,7 @@ public class Launcher extends Activity {
         modes.add("auto");
         modes.add("turnip");
         modes.add("system");
+        modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST);
         for (VulkanDriverManager.CustomDriver d : VulkanDriverManager.list(this)) {
             modes.add("custom:" + d.id);
         }
@@ -989,6 +994,7 @@ public class Launcher extends Activity {
         long dxvkBytes = dirSize(new File(u, "dxvk_cache"))
                 + dirSize(new File(u, "dxvk269_cache"))
                 + dirSize(new File(u, "dxvk1103_cache"))
+                + dirSize(new File(u, "dxvk321_cache"))
                 + dirSize(new File(u, "app_process64.dxvk-cache"))
                 + dirSize(new File(u, "vk_pipeline.cache"))
                 + dirSize(new File(u, "vk_pipeline.cache.tmp"));
@@ -3780,12 +3786,16 @@ public class Launcher extends Activity {
             android.content.SharedPreferences dp =
                     getSharedPreferences(PREFS, MODE_PRIVATE);
             String dmode = dp.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
-            boolean bundledWanted = !"system".equals(dmode) && !"turnip".equals(dmode)
+            boolean fristWanted = VulkanDriverManager.MODE_BUNDLED_FRIST.equals(dmode);
+            boolean bundledWanted = !fristWanted && !"system".equals(dmode) && !"turnip".equals(dmode)
                     && VulkanDriverManager.findSelected(this, dp) == null;
-            if (bundledWanted) {
+            if (bundledWanted || fristWanted) {
                 android.content.Context appCtx = getApplicationContext();
                 Thread t = new Thread(
-                        () -> VulkanDriverManager.ensureBundledPanVk(appCtx),
+                        () -> {
+                            if (fristWanted) VulkanDriverManager.ensureBundledFristOneRR(appCtx);
+                            else VulkanDriverManager.ensureBundledPanVk(appCtx);
+                        },
                         "bundled-panvk-extract");
                 t.setPriority(Thread.MIN_PRIORITY);
                 t.setDaemon(true);
@@ -4111,7 +4121,8 @@ public class Launcher extends Activity {
         dxvkBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_DXVK_VER, "1.9.2");
-            String next = "1.9.2".equals(cur) ? "2.6.9" : "2.6.9".equals(cur) ? "1.10.3-async" : "1.9.2";
+            String next = "1.9.2".equals(cur) ? "2.6.9" : "2.6.9".equals(cur) ? "1.10.3-async"
+                    : "1.10.3-async".equals(cur) ? "3.2.1" : "1.9.2";
             p.edit().putString(PREF_DXVK_VER, next).apply();
             updateSettingButtons();
         });
@@ -4188,6 +4199,7 @@ public class Launcher extends Activity {
             deleteRecursive(new File(u, "dxvk_cache"));
             deleteRecursive(new File(u, "dxvk269_cache"));
             deleteRecursive(new File(u, "dxvk1103_cache"));
+            deleteRecursive(new File(u, "dxvk321_cache"));
             new File(u, "app_process64.dxvk-cache").delete();
             new File(u, "vk_pipeline.cache").delete();
             new File(u, "vk_pipeline.cache.tmp").delete();

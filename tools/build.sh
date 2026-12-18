@@ -91,7 +91,7 @@ PYEOF
   ls -lh "$AOT_ASSETS"
 fi
 
-echo "== 3/7 prepare DXVK Native 1.9.2, DXVK 2.6.9 (GPLALL) & DXVK 1.10.3-async + compile built-in Vulkan shaders"
+echo "== 3/7 prepare DXVK Native 1.9.2, DXVK 2.6.9 (GPLALL), DXVK 1.10.3-async & DXVK 3.2.1 + compile built-in Vulkan shaders"
 SRC=build/dxvk-src
 if [ ! -f "$SRC/PREPARE_SHA256" ] || [ "$(cat "$SRC/PREPARE_SHA256")" != "$(sha256sum gfx/dxvk/prepare.py | cut -d' ' -f1)" ]; then
   git config --global --add safe.directory '*' 2>/dev/null || true
@@ -108,6 +108,12 @@ if [ ! -f "$SRC1103/PREPARE_1103_SHA256" ] || [ "$(cat "$SRC1103/PREPARE_1103_SH
   git config --global --add safe.directory '*' 2>/dev/null || true
   python3 gfx/dxvk/prepare_1103.py third_party/dxvk-1103 "$SRC1103" third_party/dxvk-native
   python3 gfx/dxvk/shaders.py "$SRC1103"
+fi
+
+SRC321=build/dxvk-321
+if [ ! -f "$SRC321/PREPARE_321_SHA256" ] || [ "$(cat "$SRC321/PREPARE_321_SHA256")" != "$(sha256sum gfx/dxvk/prepare_321.py | cut -d' ' -f1)" ]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  python3 gfx/dxvk/prepare_321.py third_party/dxvk-321 "$SRC321"
 fi
 
 echo "== 4/7 compile native Android libraries (arm64-v8a, 16-KiB aligned)"

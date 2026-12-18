@@ -424,7 +424,7 @@ static void *pf_thread(void *arg)
      * loaded backend's dir is read, the rest are small) + Mesa cache. */
     pf_cat_t dxvk = { .name = "dxvk_cache", .budget = cache_left, .max_files = 96, .gate_budget_ms = &job->gate_budget_ms };
     static const char *const dxvk_dirs[] = {
-        "dxvk269_cache", "dxvk1103_cache", "dxvk_cache",
+        "dxvk269_cache", "dxvk1103_cache", "dxvk321_cache", "dxvk_cache",
     };
     for (size_t i = 0; i < sizeof dxvk_dirs / sizeof dxvk_dirs[0]; i++) {
         snprintf(dir, sizeof dir, "%s/%s", job->userdir, dxvk_dirs[i]);

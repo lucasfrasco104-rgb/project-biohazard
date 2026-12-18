@@ -30,7 +30,10 @@ import java.util.zip.ZipInputStream;
  * PanVK faux123 default driver (see ensureBundledPanVk).
  */
 final class VulkanDriverManager {
-    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | custom:<id>
+    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | bundled:fristonerr-v4.0.1 | custom:<id>
+    /** Explicit opt-in mode for the bundled FristOneRR PanVK test
+     *  driver below. Never the default: auto/Mali stays faux123 rc17. */
+    static final String MODE_BUNDLED_FRIST = "bundled:fristonerr-v4.0.1";
     private static final String META_FILE = "driver_info.json";
 
     /* Bundled default driver: PanVK faux123 universal v2.0.0-rc17 (Mesa
@@ -57,6 +60,50 @@ final class VulkanDriverManager {
             "panvk_rc17.adpkg.zip.b64.part01", "panvk_rc17.adpkg.zip.b64.part02",
             "panvk_rc17.adpkg.zip.b64.part03", "panvk_rc17.adpkg.zip.b64.part04",
             "panvk_rc17.adpkg.zip.b64.part05" };
+
+    /* Bundled OPTIONAL test driver: PanVK FristOneRR v4.0.1 (Mesa
+     * 27.0.0 per its meta.json, minApi 28, author FristOneRR), the
+     * exact .zip the owner supplied (sha256
+     * d047e424f2a12662e35e74d8c6c680756b6dafe163107ab9485e303be743f4a5).
+     * Same base64-asset-parts pattern as rc17; its LICENSE-Mesa.txt
+     * (MIT, Mesa + FristOneRR) is extracted next to the library.
+     * History, honestly: earlier FristOneRR builds did NOT work on
+     * the owner's phone; this one is bundled only as an explicit
+     * launcher option for his test, with no promise. It is extracted
+     * only when selected, lives outside driversRoot like rc17, and
+     * never participates in the auto chain (imported > rc17 >
+     * System): explicit selection wins, auto is untouched. */
+    static final String BUNDLED_FRIST_NAME = "PanVK FristOneRR v4.0.1 (Mesa 27.0.0, bundled test)";
+    private static final String BUNDLED_FRIST_ID = "panvk-fristonerr-v4.0.1";
+    private static final long BUNDLED_FRIST_LIB_BYTES = 30216920L;
+    private static final String BUNDLED_FRIST_LIB_SHA256 =
+            "a2ac19c6e57bcafb2b7b4c879ccf5cadebc9249249515d2c5fd111823423caf0";
+    private static final String[] BUNDLED_FRIST_ASSETS = {
+            "panvk_frist401.adpkg.zip.b64.part01", "panvk_frist401.adpkg.zip.b64.part02",
+            "panvk_frist401.adpkg.zip.b64.part03", "panvk_frist401.adpkg.zip.b64.part04",
+            "panvk_frist401.adpkg.zip.b64.part05", "panvk_frist401.adpkg.zip.b64.part06",
+            "panvk_frist401.adpkg.zip.b64.part07" };
+
+    /** One bundled driver package (rc17 default or FristOneRR test). */
+    private static final class BundledSpec {
+        final String id, name, lib, sha256, logTag;
+        final long libBytes;
+        final String[] assets;
+        BundledSpec(String id, String name, String lib, long libBytes,
+                    String sha256, String[] assets, String logTag) {
+            this.id = id; this.name = name; this.lib = lib;
+            this.libBytes = libBytes; this.sha256 = sha256;
+            this.assets = assets; this.logTag = logTag;
+        }
+    }
+    private static final BundledSpec SPEC_PANVK_RC17 = new BundledSpec(
+            BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME, BUNDLED_PANVK_LIB,
+            BUNDLED_PANVK_LIB_BYTES, BUNDLED_PANVK_LIB_SHA256,
+            BUNDLED_PANVK_ASSETS, "bundled PanVK rc17");
+    private static final BundledSpec SPEC_FRIST = new BundledSpec(
+            BUNDLED_FRIST_ID, BUNDLED_FRIST_NAME, BUNDLED_PANVK_LIB,
+            BUNDLED_FRIST_LIB_BYTES, BUNDLED_FRIST_LIB_SHA256,
+            BUNDLED_FRIST_ASSETS, "bundled PanVK FristOneRR v4.0.1");
 
     static final class CustomDriver {
         final String id;
@@ -128,8 +175,8 @@ final class VulkanDriverManager {
         return !list(ctx).isEmpty();
     }
 
-    private static File bundledPanVkDir(Context ctx) {
-        return new File(new File(ctx.getFilesDir(), "drivers_bundled"), BUNDLED_PANVK_ID);
+    private static File bundledDir(Context ctx, BundledSpec spec) {
+        return new File(new File(ctx.getFilesDir(), "drivers_bundled"), spec.id);
     }
 
     /* A failed extraction is retried at most once per cooldown window
@@ -139,15 +186,15 @@ final class VulkanDriverManager {
      * fresh attempt immediately. */
     private static final long BUNDLED_FAIL_COOLDOWN_MS = 24L * 60L * 60L * 1000L;
 
-    private static File bundledFailMarker(File dir) {
-        return new File(dir.getParentFile(), BUNDLED_PANVK_ID + ".failed");
+    private static File bundledFailMarker(File dir, BundledSpec spec) {
+        return new File(dir.getParentFile(), spec.id + ".failed");
     }
 
-    private static void markBundledFailed(File dir) {
+    private static void markBundledFailed(File dir, BundledSpec spec) {
         try {
             File parent = dir.getParentFile();
             if (parent != null) parent.mkdirs();
-            File marker = bundledFailMarker(dir);
+            File marker = bundledFailMarker(dir, spec);
             try (FileOutputStream out = new FileOutputStream(marker)) {
                 out.write(Long.toString(System.currentTimeMillis())
                         .getBytes(StandardCharsets.UTF_8));
@@ -163,8 +210,8 @@ final class VulkanDriverManager {
      *  hash is cheap and sound; re-hashing 24.6 MB on every launch
      *  (main thread) is not. Same-size corruption after extraction is
      *  still caught by the native load/probe fallback to System. */
-    private static boolean bundledMarkerValid(File dir, File lib) {
-        if (!lib.isFile() || lib.length() != BUNDLED_PANVK_LIB_BYTES) return false;
+    private static boolean bundledMarkerValid(File dir, File lib, BundledSpec spec) {
+        if (!lib.isFile() || lib.length() != spec.libBytes) return false;
         File marker = new File(dir, META_FILE);
         if (!marker.isFile() || marker.length() > 65536) return false;
         try (InputStream in = new java.io.FileInputStream(marker)) {
@@ -172,8 +219,8 @@ final class VulkanDriverManager {
             int n = in.read(b);
             if (n <= 0) return false;
             JSONObject j = new JSONObject(new String(b, 0, n, StandardCharsets.UTF_8));
-            return BUNDLED_PANVK_LIB_SHA256.equals(j.optString("sha256", ""))
-                    && BUNDLED_PANVK_LIB.equals(j.optString("libraryName", ""));
+            return spec.sha256.equals(j.optString("sha256", ""))
+                    && spec.lib.equals(j.optString("libraryName", ""));
         } catch (Exception e) {
             return false;
         }
@@ -192,27 +239,38 @@ final class VulkanDriverManager {
      *  leaves a half driver that later looks valid. Failures leave a
      *  cooldown marker (see above) instead of retrying every launch. */
     static synchronized CustomDriver ensureBundledPanVk(Context ctx) {
-        File dir = bundledPanVkDir(ctx);
-        File lib = new File(dir, BUNDLED_PANVK_LIB);
-        if (bundledMarkerValid(dir, lib)) {
-            bundledFailMarker(dir).delete();
-            return new CustomDriver(BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME,
-                    dir.getAbsolutePath(), BUNDLED_PANVK_LIB);
+        return ensureBundled(ctx, SPEC_PANVK_RC17);
+    }
+
+    /** Extract (once, only when explicitly selected) and return the
+     *  bundled FristOneRR v4.0.1 test driver, or null on failure --
+     *  the caller then falls back to auto (rc17 chain). */
+    static synchronized CustomDriver ensureBundledFristOneRR(Context ctx) {
+        return ensureBundled(ctx, SPEC_FRIST);
+    }
+
+    private static CustomDriver ensureBundled(Context ctx, BundledSpec spec) {
+        File dir = bundledDir(ctx, spec);
+        File lib = new File(dir, spec.lib);
+        if (bundledMarkerValid(dir, lib, spec)) {
+            bundledFailMarker(dir, spec).delete();
+            return new CustomDriver(spec.id, spec.name,
+                    dir.getAbsolutePath(), spec.lib);
         }
-        File failMarker = bundledFailMarker(dir);
+        File failMarker = bundledFailMarker(dir, spec);
         if (failMarker.isFile()) {
             long age = System.currentTimeMillis() - failMarker.lastModified();
             if (age >= 0 && age < BUNDLED_FAIL_COOLDOWN_MS) return null;
         }
-        File tmp = new File(dir.getParentFile(), BUNDLED_PANVK_ID + ".tmp");
+        File tmp = new File(dir.getParentFile(), spec.id + ".tmp");
         try {
             deleteRec(tmp);
             if (!tmp.mkdirs()) {
-                markBundledFailed(dir);
+                markBundledFailed(dir, spec);
                 return null;
             }
             List<InputStream> parts = new ArrayList<>();
-            for (String asset : BUNDLED_PANVK_ASSETS) {
+            for (String asset : spec.assets) {
                 parts.add(new Base64InputStream(ctx.getAssets().open(asset), Base64.DEFAULT));
             }
             boolean wroteLib = false;
@@ -233,7 +291,14 @@ final class VulkanDriverManager {
                         metaName = mj.optString("name", "");
                         metaLib = new File(mj.optString("libraryName", "")
                                 .replace('\\', '/')).getName();
-                    } else if (BUNDLED_PANVK_LIB.equals(bn)) {
+                    } else if (bn.toLowerCase(Locale.ROOT).startsWith("license")) {
+                        // Ship the package license next to the library
+                        // (FristOneRR LICENSE-Mesa.txt, MIT).
+                        try (FileOutputStream out = new FileOutputStream(new File(tmp, bn))) {
+                            int n;
+                            while ((n = zis.read(buf)) > 0) out.write(buf, 0, n);
+                        }
+                    } else if (spec.lib.equals(bn)) {
                         MessageDigest sha = MessageDigest.getInstance("SHA-256");
                         long total = 0L;
                         try (FileOutputStream out = new FileOutputStream(new File(tmp, bn))) {
@@ -246,49 +311,49 @@ final class VulkanDriverManager {
                         }
                         StringBuilder hex = new StringBuilder();
                         for (byte b : sha.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
-                        if (total != BUNDLED_PANVK_LIB_BYTES
-                                || !BUNDLED_PANVK_LIB_SHA256.equals(hex.toString())) {
-                            Log.w("RE7Recomp", "[driver] bundled PanVK sha256/size mismatch: bytes="
+                        if (total != spec.libBytes
+                                || !spec.sha256.equals(hex.toString())) {
+                            Log.w("RE7Recomp", "[driver] " + spec.logTag + " sha256/size mismatch: bytes="
                                     + total + " sha256=" + hex);
                             deleteRec(tmp);
-                            markBundledFailed(dir);
+                            markBundledFailed(dir, spec);
                             return null;
                         }
                         wroteLib = true;
                     }
                 }
             }
-            File tmpLib = new File(tmp, BUNDLED_PANVK_LIB);
+            File tmpLib = new File(tmp, spec.lib);
             if (!wroteLib || !isArm64Elf(tmpLib)
                     || (metaLib != null && !metaLib.isEmpty()
-                            && !BUNDLED_PANVK_LIB.equals(metaLib))) {
-                Log.w("RE7Recomp", "[driver] bundled PanVK package invalid (meta name=" + metaName + ")");
+                            && !spec.lib.equals(metaLib))) {
+                Log.w("RE7Recomp", "[driver] " + spec.logTag + " package invalid (meta name=" + metaName + ")");
                 deleteRec(tmp);
-                markBundledFailed(dir);
+                markBundledFailed(dir, spec);
                 return null;
             }
             JSONObject info = new JSONObject();
-            info.put("name", BUNDLED_PANVK_NAME);
-            info.put("libraryName", BUNDLED_PANVK_LIB);
+            info.put("name", spec.name);
+            info.put("libraryName", spec.lib);
             info.put("bundled", true);
-            info.put("sha256", BUNDLED_PANVK_LIB_SHA256);
+            info.put("sha256", spec.sha256);
             try (FileOutputStream out = new FileOutputStream(new File(tmp, META_FILE))) {
                 out.write(info.toString().getBytes(StandardCharsets.UTF_8));
             }
             deleteRec(dir);
             if (!tmp.renameTo(dir)) {
                 deleteRec(tmp);
-                markBundledFailed(dir);
+                markBundledFailed(dir, spec);
                 return null;
             }
-            bundledFailMarker(dir).delete();
-            Log.i("RE7Recomp", "[driver] bundled PanVK rc17 extracted to " + dir.getAbsolutePath());
-            return new CustomDriver(BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME,
-                    dir.getAbsolutePath(), BUNDLED_PANVK_LIB);
+            bundledFailMarker(dir, spec).delete();
+            Log.i("RE7Recomp", "[driver] " + spec.logTag + " extracted to " + dir.getAbsolutePath());
+            return new CustomDriver(spec.id, spec.name,
+                    dir.getAbsolutePath(), spec.lib);
         } catch (Exception e) {
-            Log.w("RE7Recomp", "[driver] bundled PanVK extraction failed", e);
+            Log.w("RE7Recomp", "[driver] " + spec.logTag + " extraction failed", e);
             deleteRec(tmp);
-            markBundledFailed(dir);
+            markBundledFailed(dir, spec);
             return null;
         }
     }

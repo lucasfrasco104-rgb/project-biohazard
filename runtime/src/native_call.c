@@ -162,11 +162,14 @@ static int phdr_dxvk_cb(struct dl_phdr_info *info, size_t size, void *data)
 int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
 {
     if (g_dxvk) return 0;
-    /* Parse the request explicitly, most specific first: "1.10.3-async" must
+    /* Parse the request explicitly, most specific first: "3.2.1" and
+     * "1.10.3-async" must
      * never fall through to the 1.9.2 default just because it starts with
      * '1'. Unknown/empty requests keep the historical 1.9.2 default. */
     const char *requested = "libhp_dxvk_192.so";
-    if (ver && (strstr(ver, "1.10") || strstr(ver, "1103") || strstr(ver, "async1103")))
+    if (ver && (strstr(ver, "3.2") || strstr(ver, "321")))
+        requested = "libhp_dxvk_321.so";
+    else if (ver && (strstr(ver, "1.10") || strstr(ver, "1103") || strstr(ver, "async1103")))
         requested = "libhp_dxvk_1103.so";
     else if (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")))
         requested = "libhp_dxvk_269.so";

@@ -418,6 +418,28 @@ public class Re7Activity extends SDLActivity {
          * was deleted normalizes to auto here instead of falling
          * through to System on Mali. Native still gates the bundled
          * driver to ARM/Mali vendor GPUs. */
+        /* Explicit bundled FristOneRR v4.0.1 test selection: resolve
+         * to the native custom-driver path with its extracted dir.
+         * Extraction/verification failure falls back to auto (the
+         * imported > bundled rc17 > System chain), never to a
+         * half-extracted driver. Auto/default never reaches here. */
+        if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(effectiveVkMode)) {
+            VulkanDriverManager.CustomDriver frist =
+                    VulkanDriverManager.ensureBundledFristOneRR(this);
+            if (frist != null) {
+                effectiveVkMode = "custom";
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", frist.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", frist.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", frist.name);
+                Log.i("RE7Recomp", "[driver] effective driver selection: "
+                        + frist.name + " (explicit opt-in test; auto/default stays PanVK faux123 rc17)");
+            } else {
+                Log.w("RE7Recomp", "[driver] bundled FristOneRR v4.0.1 extraction failed; falling back to auto");
+                effectiveVkMode = "auto";
+                nativeSetenv("RE2_VK_DRIVER", "auto");
+            }
+        }
         if (!"auto".equals(effectiveVkMode) && !"system".equals(effectiveVkMode)
                 && !"turnip".equals(effectiveVkMode) && !"custom".equals(effectiveVkMode)) {
             effectiveVkMode = "auto";

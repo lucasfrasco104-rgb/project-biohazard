@@ -32,7 +32,12 @@ These rules are fixed for every AI/agent working on this fork; do not relitigate
   not even behind a toggle.
 - **DXVK**: **2.6.9 is the play backend** on Mali. 2.4.1 is proven bad on this phone (recreates the
   surface ~2x/frame, backgrounding crash). 1.10.3-async gave no FPS gain. The launcher default
-  (1.9.2) does not change without the owner's explicit say-so.
+  (1.9.2) does not change without the owner's explicit say-so. DXVK 3.2.1 (6.0.2) is an opt-in
+  experimental test backend only (own `dxvk321_cache`); it needs Vulkan 1.3 + maintenance5/6,
+  load_store_op_none, depth_clip_enable, robustness2 and may not load on PanVK -- never make it
+  the default/preset without the owner's explicit say-so and a passing phone test. Likewise the
+  bundled PanVK FristOneRR v4.0.1 (6.0.2) is an explicit test option only; auto/Mali stays
+  faux123 rc17 (earlier FristOneRR builds did not work on this phone).
 - **Never patch `re7.exe`** (or any game binary): no proven FPS gain, can break the JIT.
   Never commit game files (see clean-room boundary above).
 - **TSO** (x86 total-store-order emulation changes) stays **out** without explicit owner approval,
