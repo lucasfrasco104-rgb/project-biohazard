@@ -170,7 +170,7 @@ jobs:
               echo "ERROR: launcher asset $1 decoded to $got bytes, expected $want (truncated/corrupt base64 part)" >&2; exit 1
             fi
           }
-          check_b64_asset 5524453 launcher_bg.mp4.b64.part01 launcher_bg.mp4.b64.part02 launcher_bg.mp4.b64.part03 launcher_bg.mp4.b64.part04
+          check_b64_asset 2584380 launcher_bg.mp4.b64.part01 launcher_bg.mp4.b64.part02 launcher_bg.mp4.b64.part03 launcher_bg.mp4.b64.part04
           check_b64_asset 896336 hero_house.webp.b64
           check_b64_asset 138424 launcher_piano.ogg.b64
           check_b64_asset 311708 ambient_wind.ogg.b64

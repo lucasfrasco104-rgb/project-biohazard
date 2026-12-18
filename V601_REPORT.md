@@ -119,3 +119,19 @@ e `[io-cache]` voltar a `on` (reativação manual provada no harness).
   out/in de ~0,6 s confirmado.
 - `android_main.c`/Java não compilam no host (SDL3/Android SDK
   ausentes aqui) — mudanças revisáveis no diff; prova é o CI.
+
+## Nota pós-push: falha do CI e correção do gate (mesma 6.0.1/code 68)
+
+O primeiro push da 6.0.1 (`f779611`) falhou no CI run
+`50192150520`, no gate Verify:
+`launcher asset launcher_bg.mp4.b64.part01 decoded to 2584380 bytes, expected 5524453`.
+Causa: `.github/workflows/build-lazy-apk.yml` (`check_b64_asset`
+do fundo) ainda esperava o tamanho do vídeo antigo (5.524.453);
+o Java já estava certo (`EXPECTED_BYTES=2584380`,
+`CACHE_NAME=launcher_bg_v2.mp4`). Correção: gate atualizado para
+`2584380`, conferido localmente decodificando as 4 partes
+(2.584.380 bytes, sha256 idêntico ao da seção 2). Varredura no
+repo por `5524453`/`launcher_bg_v1`: nenhum outro gate/código vivo
+com o tamanho/nome antigo (só relatórios históricos). Versão
+**não** mudou — 6.0.1/code 68 ainda não foi entregue verde, é a
+mesma build; prova continua sendo o próximo CI.
