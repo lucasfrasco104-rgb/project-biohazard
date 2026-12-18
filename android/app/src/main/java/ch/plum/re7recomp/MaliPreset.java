@@ -203,15 +203,23 @@ final class MaliPreset {
     }
 
     /** Hero profile tap cycle: low -> mid -> high -> custom ->
-     *  low. Tapping while diverged (Custom values) applies the
-     *  proven mid preset in one tap, unless the Custom step was
-     *  just selected from high (stored label custom), in which
-     *  case the cycle moves on to low instead of getting stuck.
+     *  low. The custom step only relabels (values stay high), so
+     *  the effective profile is still high on the next tap: a
+     *  stored custom label there means the custom step was
+     *  already taken and the cycle moves on to low -- returning
+     *  custom again would trap the button on high forever.
+     *  Tapping while diverged (Custom values) applies the proven
+     *  mid preset in one tap, unless the Custom step was just
+     *  selected from high (stored label custom), in which case
+     *  the cycle moves on to low instead of getting stuck.
      *  A stored legacy "balanced" label behaves like diverged. */
     static String nextProfile(String effective, String stored) {
         if (PROFILE_LOW.equals(effective)) return PROFILE_MALI;
         if (PROFILE_MALI.equals(effective)) return PROFILE_HIGH;
-        if (PROFILE_HIGH.equals(effective)) return PROFILE_CUSTOM;
+        if (PROFILE_HIGH.equals(effective)) {
+            return PROFILE_CUSTOM.equals(stored)
+                    ? PROFILE_LOW : PROFILE_CUSTOM;
+        }
         return PROFILE_CUSTOM.equals(stored)
                 ? PROFILE_LOW : PROFILE_MALI;
     }

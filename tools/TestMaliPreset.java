@@ -168,6 +168,32 @@ public class TestMaliPreset {
                 next.invoke(null, "custom", "balanced"), "mali_g99");
         check("next from unknown applies mid",
                 next.invoke(null, null, null), "mali_g99");
+        // Regression (1.0.1 button trap): the custom step keeps
+        // the high values, so effective stays mali_high with the
+        // stored label custom; the next tap must move to low,
+        // not return custom forever.
+        check("next from high values + custom label is low",
+                next.invoke(null, "mali_high", "custom"), "mali_low");
+
+        // Full tap-cycle simulation, mirroring Launcher: applying
+        // low/mid/high sets stored+effective to that profile; the
+        // custom step only sets the stored label and leaves the
+        // effective (high) values untouched. Two full turns must
+        // visit low -> mid -> high -> custom -> low -> ...
+        String simEffective = "mali_low";
+        String simStored = "mali_low";
+        String[] cycle = { "mali_g99", "mali_high", "custom",
+                "mali_low", "mali_g99", "mali_high", "custom",
+                "mali_low" };
+        for (int i = 0; i < cycle.length; i++) {
+            String tapped = (String) next.invoke(null,
+                    simEffective, simStored);
+            check("cycle tap " + (i + 1) + " from effective="
+                    + simEffective + " stored=" + simStored,
+                    tapped, cycle[i]);
+            simStored = tapped;
+            if (!"custom".equals(tapped)) simEffective = tapped;
+        }
 
         // Constants the presets write (guards against silent drift
         // of the validated mid values).

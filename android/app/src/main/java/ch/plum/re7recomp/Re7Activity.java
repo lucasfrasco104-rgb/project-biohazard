@@ -526,28 +526,35 @@ public class Re7Activity extends SDLActivity {
         }
 
         if (!"native".equals(resMode) || forceAspect) {
-            int maxW = "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : "1080".equals(resMode) ? 1920 : "native".equals(resMode) ? viewW : 1280;
+            int maxW = "360".equals(resMode) ? 640 : "540".equals(resMode) ? 960 : "900".equals(resMode) ? 1600 : "1080".equals(resMode) ? 1920 : "native".equals(resMode) ? viewW : 1280;
             if ("4_3".equals(aspectMode) && !"native".equals(resMode)) {
-                maxW = "540".equals(resMode) ? 800 : "900".equals(resMode) ? 1200 : "1080".equals(resMode) ? 1440 : 960;
+                maxW = "360".equals(resMode) ? 640 : "540".equals(resMode) ? 800 : "900".equals(resMode) ? 1200 : "1080".equals(resMode) ? 1440 : 960;
             }
             int sw = Math.min(viewW, maxW);
             sw = Math.max(640, (sw / 4) * 4);
-            int sh = Math.max(360, Math.round((float) sw * viewH / viewW / 4f) * 4);
+            /* Floor 240 (was 360): the 360 step is 640 wide, so full
+             * aspect on a 2400x1080 phone is 640x288; a 360 floor
+             * would stretch it. Existing steps are unaffected on
+             * normal aspects (540 full = 960x432 already > 360). */
+            int sh = Math.max(240, Math.round((float) sw * viewH / viewW / 4f) * 4);
             if ("16_9".equals(aspectMode)) {
                 if (sw == 1920) sh = 1080;
                 else if (sw == 1600) sh = 900;
                 else if (sw == 1280) sh = 720;
                 else if (sw == 960) sh = 540;
+                else if (sw == 640) sh = 360;
             } else if ("16_10".equals(aspectMode)) {
                 if (sw == 1920) sh = 1200;
                 else if (sw == 1600) sh = 1000;
                 else if (sw == 1280) sh = 800;
                 else if (sw == 960) sh = 600;
+                else if (sw == 640) sh = 400;
             } else if ("4_3".equals(aspectMode)) {
                 if (sw == 1440) sh = 1080;
                 else if (sw == 1200) sh = 900;
                 else if (sw == 960) sh = 720;
                 else if (sw == 800) sh = 600;
+                else if (sw == 640) sh = 480;
             }
             Log.i("RE7Recomp", "render surface " + sw + "x" + sh + " aspect=" + aspectMode + " view=" + viewW + "x" + viewH + " (display " + dispW + "x" + dispH + ")");
             mSurface.getHolder().setFixedSize(sw, sh);

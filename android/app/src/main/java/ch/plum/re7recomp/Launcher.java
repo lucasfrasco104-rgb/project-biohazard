@@ -138,7 +138,7 @@ public class Launcher extends Activity {
     // below still bound the actual work and disk use.
     private static final int MAX_CACHE_ZIP_ENTRIES = 65536;
     static final String PREFS = "re7recomp";
-    static final String PREF_RES = "res_mode";     // 540 | 720 | 900 | 1080 | native
+    static final String PREF_RES = "res_mode";     // 360 | 540 | 720 | 900 | 1080 | native
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
     static final String PREF_FPS = "fps_cap";      // 30 | 40 | 48 | 60 | 0=Livre (FpsCap)
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
@@ -473,7 +473,8 @@ public class Launcher extends Activity {
 
         String res = p.getString(PREF_RES, defaultRes());
         int resStr = R.string.res_720p;
-        if ("540".equals(res)) resStr = R.string.res_540p;
+        if ("360".equals(res)) resStr = R.string.res_360p;
+        else if ("540".equals(res)) resStr = R.string.res_540p;
         else if ("900".equals(res)) resStr = R.string.res_900p;
         else if ("1080".equals(res)) resStr = R.string.res_1080p;
         else if ("native".equals(res)) resStr = R.string.res_native;
@@ -844,9 +845,25 @@ public class Launcher extends Activity {
                         resIdx, thermal, frameQueue, driver));
     }
 
+    /** Profile name to display. Same as the effective profile,
+     *  except the cycle's custom step: it only relabels (the
+     *  high values stay in effect), so the effective profile
+     *  still reads high and the tap would look like it did
+     *  nothing. A stored custom label therefore displays
+     *  Personalizado until the next tap applies a preset (which
+     *  overwrites the label). Display only: the cycle itself
+     *  keeps deciding from effectiveHeroProfile. */
+    private String displayHeroProfile(SharedPreferences p) {
+        if (MaliPreset.PROFILE_CUSTOM.equals(
+                p.getString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI))) {
+            return MaliPreset.PROFILE_CUSTOM;
+        }
+        return effectiveHeroProfile(p);
+    }
+
     private void updateHero(SharedPreferences p) {
         if (heroProfileBtn == null) return;
-        String profile = effectiveHeroProfile(p);
+        String profile = displayHeroProfile(p);
         int name = MaliPreset.PROFILE_LOW.equals(profile) ? R.string.hero_profile_low
                 : MaliPreset.PROFILE_HIGH.equals(profile) ? R.string.hero_profile_high
                 : MaliPreset.PROFILE_CUSTOM.equals(profile) ? R.string.hero_profile_custom
@@ -3963,7 +3980,7 @@ public class Launcher extends Activity {
         resBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_RES, defaultRes());
-            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "1080" : "1080".equals(cur) ? "native" : "native".equals(cur) ? "540" : "720";
+            String next = "720".equals(cur) ? "900" : "900".equals(cur) ? "1080" : "1080".equals(cur) ? "native" : "native".equals(cur) ? "540" : "540".equals(cur) ? "360" : "720";
             p.edit().putString(PREF_RES, next).apply();
             updateSettingButtons();
         });
@@ -5254,7 +5271,7 @@ public class Launcher extends Activity {
      *  through AMediaCodec (re2_compat.c). Display only. */
     private void updateHeroConfigSummary(SharedPreferences p) {
         if (heroConfigSummary == null) return;
-        String profile = effectiveHeroProfile(p);
+        String profile = displayHeroProfile(p);
         int name = MaliPreset.PROFILE_LOW.equals(profile)
                 ? R.string.hero_profile_low
                 : MaliPreset.PROFILE_HIGH.equals(profile)
