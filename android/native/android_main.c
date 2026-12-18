@@ -10,6 +10,7 @@
 #include "hp_wave7.h"
 #include "prefetch.h"
 #include "aux_gate.h"
+#include "hp_fps_meter.h"
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -60,6 +61,7 @@ void w64_user32_key(int vk, int down);
 void w64_user32_click(int x, int y);
 void w64_user32_hold_frames(int n);
 unsigned long hp_present_count(void);
+int hp_frame_median_ms10(void);
 
 /* Boot stage for the Java loading overlay (polled via JNI, never blocks):
  * 0 starting, 1 Vulkan driver/DXVK backend load, 2 mapping executable +
@@ -553,18 +555,21 @@ static void defaults_on_603(void)
      * re-enables for bisect; k32_sync disables it after the first
      * EPERM so it cannot spam. */
     setenv("HP_UCLAMP", "0", 0);
-    /* HP_TOPO_ADAPT default OFF (launcher pref topo_adapt, exported
-     * as HP_TOPO_ADAPT=1/0 by Re7Activity before SDL_main; explicit
-     * debug.re7recomp.env HP_TOPO_ADAPT=1/0 wins over both). The
-     * setenv overwrite=0 only covers launches without the pref. */
-    setenv("HP_TOPO_ADAPT", "0", 0);
+    /* HP_TOPO_ADAPT default ON since 1.0.0 (owner order; launcher
+     * pref topo_adapt defaults true, a saved choice always wins,
+     * exported as HP_TOPO_ADAPT=1/0 by Re7Activity before SDL_main;
+     * explicit debug.re7recomp.env HP_TOPO_ADAPT=1/0 wins over
+     * both). Protections unchanged: 2+6 topology only, nice
+     * hierarchy, session refused without dynprio. The setenv
+     * overwrite=0 only covers launches without the pref. */
+    setenv("HP_TOPO_ADAPT", "1", 0);
 }
 
 static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
-    /* HP_TOPO_ADAPT (default OFF): decide the adapt session and
+    /* HP_TOPO_ADAPT (default ON since 1.0.0): decide the adapt session and
      * apply the main nice ladder before placement/protect, so
      * guest workers spawned from the entry already see the final
      * mask class and worker cap. No-op with the toggle off. */
@@ -851,20 +856,23 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSetMouseSens(JNI
 JNIEXPORT jint JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetFpsTenths(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
-    static unsigned long s_prev_n = 0;
-    static uint64_t s_prev_ms = 0;
-    static int s_fps10 = 0;
-    unsigned long n = hp_present_count();
-    uint64_t now = mono_ms();
-    if (s_prev_ms == 0) { s_prev_n = n; s_prev_ms = now; return 0; }
-    uint64_t dt = now - s_prev_ms;
-    if (dt >= 400) {
-        unsigned long dn = (n >= s_prev_n) ? (n - s_prev_n) : 0;
-        s_fps10 = (int)((dn * 10000ull + dt / 2) / dt);
-        s_prev_n = n;
-        s_prev_ms = now;
-    }
-    return (jint)s_fps10;
+    /* Sliding ~1 s window (hp_fps_meter.h): the old unbounded
+     * since-last-poll window averaged loading spikes and polling
+     * gaps into the reading long after recovery, so the HUD read
+     * far below the perceived frame rate. Still presents/time,
+     * spikes inside the window still count. */
+    static hp_fps_meter_t s_meter;
+    return (jint)hp_fps_meter_sample(&s_meter, mono_ms(),
+                                     hp_present_count());
+}
+
+/* Typical (median) frame time in tenths of ms, 0 when unknown.
+ * Shown beside the mean FPS so a spike-dragged mean does not
+ * hide the frame time the player is actually feeling. */
+JNIEXPORT jint JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetFrameMedianMsTenths(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jint)hp_frame_median_ms10();
 }
 
 JNIEXPORT jstring JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeGetDxvkName(JNIEnv *env, jclass cls)
@@ -1472,7 +1480,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
-    w64_log("[6.0.4] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_TOPO_ADAPT=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/SWAPCHAIN_MAX3 ON por padrao, UCLAMP OFF (EPERM Android 16; workers nice -8), TOPO_ADAPT OFF por padrao (botao experimental no launcher; vale no proximo inicio do jogo), NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
+    w64_log("[1.0.0] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_TOPO_ADAPT=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/SWAPCHAIN_MAX3 ON por padrao, UCLAMP OFF (EPERM Android 16; workers nice -8), TOPO_ADAPT ON por padrao desde 1.0.0 (botao no launcher desliga; escolha salva vence; vale no proximo inicio do jogo), NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
             getenv("HP_TOPO") ? getenv("HP_TOPO") : "?",
             getenv("HP_SPIN32") ? getenv("HP_SPIN32") : "?",
             getenv("HP_ADPF_MULTI") ? getenv("HP_ADPF_MULTI") : "?",

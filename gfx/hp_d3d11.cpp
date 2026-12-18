@@ -761,6 +761,36 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
+/* Present timestamps (us) ring for the HUD median frame time.
+ * Measurement only: one relaxed store per real present, read at
+ * HUD poll rate. Typical (median) frame time is what smoothness
+ * perception tracks; the mean FPS beside it still counts spikes. */
+static uint64_t mono_us(); /* defined below with mono_ns */
+static uint64_t g_pres_ts[180];
+static std::atomic<unsigned long> g_pres_ts_n{0};
+extern "C" int hp_frame_median_ms10(void) {
+    unsigned long total = g_pres_ts_n.load(std::memory_order_relaxed);
+    if (total < 8) return 0;
+    uint64_t now = mono_us();
+    uint64_t newest = g_pres_ts[(total - 1) % 180];
+    if (now < newest || now - newest > 1000000ull) return 0; /* paused/stale */
+    float dts[120];
+    int cnt = 0;
+    unsigned long avail = total < 180 ? total : 180;
+    for (unsigned long i = 1; i < avail && cnt < 120; i++) {
+        uint64_t cur = g_pres_ts[(total - i) % 180];
+        uint64_t prev = g_pres_ts[(total - i - 1) % 180];
+        if (cur <= prev || now - cur > 2000000ull) break;
+        dts[cnt++] = (float)(cur - prev) / 1000.0f;
+    }
+    if (cnt < 7) return 0;
+    for (int i = 1; i < cnt; i++) { /* insertion sort, HUD rate */
+        float v = dts[i]; int j = i - 1;
+        while (j >= 0 && dts[j] > v) { dts[j + 1] = dts[j]; j--; }
+        dts[j + 1] = v;
+    }
+    return (int)(dts[cnt / 2] * 10.0f + 0.5f);
+}
 /* alignas(64): pipeline-compile/suspend threads add to these while the
  * Present thread exchanges them every frame; one counter per cache line
  * keeps those writers from false-sharing with each other / the reader. */
@@ -986,6 +1016,11 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     static unsigned long n, bad;
     n++;
     __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
+    if (!(flags & DXGI_PRESENT_TEST)) {
+        unsigned long ti = g_pres_ts_n.load(std::memory_order_relaxed);
+        g_pres_ts[ti % 180] = pt_pres ? pt_pres : mono_us();
+        g_pres_ts_n.store(ti + 1, std::memory_order_relaxed);
+    }
     if (st && !(flags & DXGI_PRESENT_TEST)) {
         static uint64_t prev_t = 0;
         static float dts[150];
@@ -1214,6 +1249,7 @@ static const hp_dxvk_backend_t g_hp_backend = {
     hp_spike_set_memory,
     hp_spike_set_prefetch,
     hp_stutter_add_susp,
+    hp_frame_median_ms10,
 };
 extern "C" __attribute__((visibility("default"))) const hp_dxvk_backend_t* hp_dxvk_get_backend(void) {
     return &g_hp_backend;

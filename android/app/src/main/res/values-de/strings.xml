@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Resident Evil 7: Biohazard</string>
+    <string name="app_name">Biohazard 7</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT für Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy-JIT-Fallback für Android (v%1$s)</string>
     <string name="btn_play">Spielen</string>
@@ -14,8 +14,8 @@
     <string name="btn_clear_mesa_cache">Mesa-/Treiber-Cache leeren (%1$s)</string>
     <string name="btn_copy_log">Runtime-Log kopieren</string>
     <string name="btn_export_log">Log für GitHub exportieren</string>
-    <string name="btn_mali_g99_preset">Mali-Helio-G99-Voreinstellung (Empfohlen)</string>
-    <string name="mali_g99_preset_applied">Mali-Helio-G99-Voreinstellung angewendet</string>
+    <string name="btn_mali_g99_preset">Mittelklasse-Preset · Helio G99 (getestet)</string>
+    <string name="mali_g99_preset_applied">Mittelklasse-Preset angewendet (Helio G99, getestet)</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Grafik: %1$s</string>
     <string name="preset_low">Niedrig (Am schnellsten · Normal)</string>
@@ -244,17 +244,24 @@
     <string name="loading_wait_skip">Warten abbrechen und Spiel starten</string>
     <string name="loading_wait_complete">Vollständige Vorkompilierung abgeschlossen.</string>
     <string name="loading_wait_failed">Die Vorkompilierung wurde nicht abgeschlossen — das Spiel startet trotzdem. Sie wird beim nächsten Start fortgesetzt.</string>
-    <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
+    <string name="hero_title">BIOHAZARD 7 | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT-Cache: %1$s</string>
     <string name="hero_export_log">Log exportieren</string>
-    <string name="hero_profile_mali">Mali Helio G99</string>
-    <string name="hero_profile_balanced">Ausgewogen</string>
+    <string name="hero_profile_mid">Mittelklasse-Handy</string>
+    <string name="hero_profile_low">Schwaches Handy</string>
+    <string name="hero_profile_high">High-End-Handy</string>
     <string name="hero_profile_custom">Benutzerdefiniert</string>
     <string name="hero_profile_summary">%1$sp %2$s  |  %3$d FPS fixiert</string>
     <string name="hero_profile_summary_free">%1$sp %2$s  |  FPS unbegrenzt (Frei)</string>
-    <string name="hero_profile_balanced_applied">Ausgewogenes Profil angewendet</string>
+    <string name="hero_profile_low_applied">Preset für schwaches Handy angewendet</string>
+    <string name="hero_profile_high_applied">High-End-Preset angewendet</string>
     <string name="hero_profile_custom_hint">Benutzerdefiniertes Profil: alles in den Einstellungen anpassen</string>
+    <string name="hero_profile_rec_low">G85/G88 · D700/810</string>
+    <string name="hero_profile_rec_mid">G99 (getestet) · D1080/1100</string>
+    <string name="hero_profile_rec_high">D1300/8100/8200+</string>
+    <string name="preset_guide">Welches Preset für dein Handy?\n• Schwaches Handy — Helio G85/G88, Dimensity 700/810: leichteste Einstellungen, 30-FPS-Limit.\n• Mittelklasse-Handy — Helio G99 (einziger getesteter Chip), Dimensity 1080/1100: bewährte Konfiguration, 30-FPS-Limit.\n• High-End-Handy — Dimensity 1300/8100/8200 oder stärker: höhere Qualität, 48-FPS-Limit, kein FPS-Versprechen.\nFür Mali-GPUs gemacht. Nur der Helio G99 wurde getestet; andere Mali-Chips und Adreno können funktionieren, sind aber ungetestet. Tippe auf die Profil-Schaltfläche auf dem Hauptbildschirm, um das Preset zu wechseln.</string>
+    <string name="btn_repo_github">GitHub · RE7-Mali-Android ↗</string>
     <string name="hero_cache_pdata">Cache (.pdata)</string>
     <string name="hero_advanced_settings">Einstellungen</string>
     <string name="hero_music">Musik</string>
@@ -398,7 +405,7 @@
     <string name="caption_cpu_cores">Wie viele CPU-Kerne das Spiel nutzen darf. Auto überlässt es dem System.</string>
     <string name="caption_shader_threads">Parallele Shader-Kompilier-Threads. 2 ist im Spiel schonender; 4 kompiliert schneller, kann aber ruckeln.</string>
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
-    <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
+    <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>

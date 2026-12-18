@@ -10,9 +10,9 @@ package ch.plum.re7recomp;
  * manual change after applying the preset, e.g. VRAM 1800 -> 2048)
  * still showed "✓ Mali Helio G99" while the real preferences were
  * something else. The label now derives from the stored values
- * themselves: the Mali profile is shown only while every value the
- * preset writes still matches, Balanced only while every value it
- * writes matches, and anything else is Custom. A manual choice
+ * themselves: each of the three Mali levels (low / mid = proven G99 / high)
+ * is shown only while every value it writes still matches, and
+ * anything else is Custom. A manual choice
  * therefore always wins outside the preset tap, and the interface
  * never claims a profile that is not in effect.
  *
@@ -37,11 +37,18 @@ package ch.plum.re7recomp;
 final class MaliPreset {
     private MaliPreset() { }
 
+    /* 1.0.0 three Mali levels. PROFILE_MALI keeps its stored id
+     * ("mali_g99") so existing installs keep matching: it is the
+     * mid-range level and its values are the proven G99 config,
+     * unchanged. Low/high are new one-tap levels built only from
+     * existing preferences; only the G99 was ever phone-tested. */
+    static final String PROFILE_LOW = "mali_low";
     static final String PROFILE_MALI = "mali_g99";
-    static final String PROFILE_BALANCED = "balanced";
+    static final String PROFILE_HIGH = "mali_high";
     static final String PROFILE_CUSTOM = "custom";
 
-    /* Mali Helio G99 one-tap preset: every preference it writes. */
+    /* Mid-range (Celular intermediario): the proven Helio G99 /
+     * Mali-G57 combination, every preference it writes. */
     static final String GFX_PRESET = "low";
     static final String RES = "540";           // 960-wide surface
     static final String ASPECT = "full";       // 960x432 on 2400x1080
@@ -56,18 +63,58 @@ final class MaliPreset {
     static final String VRAM_MB = "1800";
     static final boolean FPS_HUD = true;
     static final boolean RES_IDX_FIX = true;
+    /* Proven session had thermal-adaptive OFF and frame queue 1;
+     * the mid preset writes them explicitly so coming from the
+     * low level (thermal on) or high level (queue 2) cannot keep
+     * a divergent value under the "tested" label. Driver Auto
+     * resolves to bundled FristOneRR on Mali (proven pairing);
+     * all three levels write it, so a manual driver choice moves
+     * the label to Custom instead of riding under a preset. */
+    static final boolean THERMAL = false;
+    static final int FRAME_QUEUE = 1;
+    static final String DRIVER = "auto";
 
-    /* Balanced profile: the subset of preferences it writes. The
-     * values it does not write (aspect, async, TBDR, HUD, res-idx)
-     * are not part of its match, so changing them does not knock
-     * the label to Custom. */
-    static final String B_GFX_PRESET = "balanced";
-    static final String B_RES = "720";
-    static final String B_INTERLACED = "auto";
-    static final String B_DXVK_VER = "2.6.9";
-    static final int B_FPS = 48;
-    static final String B_SHADER_THREADS = "2";
-    static final String B_VRAM_MB = "2048";
+    /* Low-end (Celular fraco; Helio G85/G88, Dimensity 700/810
+     * class): same lightest gfx/res/interlaced base as the proven
+     * config (already the floor of the existing options), plus
+     * gentler shader compiling (2 threads), HUD off, frame queue
+     * 1 and thermal-adaptive cap on. No FPS promise: untested. */
+    static final String L_GFX_PRESET = "low";
+    static final String L_RES = "540";
+    static final String L_ASPECT = "full";
+    static final String L_INTERLACED = "on";
+    static final String L_DXVK_VER = "3.2.1";
+    static final String L_DXVK_ASYNC = "gpl_async";
+    static final boolean L_TBDR_SAFE = true;
+    static final int L_FPS = 30;
+    static final String L_SHADER_THREADS = "2";
+    static final String L_VRAM_MB = "1800";
+    static final boolean L_FPS_HUD = false;
+    static final boolean L_RES_IDX_FIX = true;
+    static final boolean L_THERMAL = true;
+    static final int L_FRAME_QUEUE = 1;
+    static final String L_DRIVER = "auto";
+
+    /* High-end (Celular de alto nivel; Dimensity 1300/8100/8200+
+     * class): balanced gfx, 720 (1280-wide), interlaced auto,
+     * 48 FPS cap, VRAM 3072, frame queue 2. Higher quality only;
+     * no FPS promise: untested, CPU translation stays the
+     * bottleneck. DXVK/driver defaults identical to mid. */
+    static final String H_GFX_PRESET = "balanced";
+    static final String H_RES = "720";
+    static final String H_ASPECT = "full";
+    static final String H_INTERLACED = "auto";
+    static final String H_DXVK_VER = "3.2.1";
+    static final String H_DXVK_ASYNC = "gpl_async";
+    static final boolean H_TBDR_SAFE = true;
+    static final int H_FPS = 48;
+    static final String H_SHADER_THREADS = "3";
+    static final String H_VRAM_MB = "3072";
+    static final boolean H_FPS_HUD = true;
+    static final boolean H_RES_IDX_FIX = true;
+    static final boolean H_THERMAL = false;
+    static final int H_FRAME_QUEUE = 2;
+    static final String H_DRIVER = "auto";
 
     /** True only while every value the Mali preset writes is still
      *  in effect. Nulls (a pref stored as null) never match. */
@@ -75,7 +122,8 @@ final class MaliPreset {
             String aspect, String interlaced, String dxvkVer,
             String dxvkAsync, boolean tbdrSafe, int fps,
             String shaderThreads, String vramMb, boolean fpsHud,
-            boolean resIdxFix) {
+            boolean resIdxFix, boolean thermal, int frameQueue,
+            String driver) {
         return GFX_PRESET.equals(gfxPreset)
                 && RES.equals(res)
                 && ASPECT.equals(aspect)
@@ -87,46 +135,84 @@ final class MaliPreset {
                 && SHADER_THREADS.equals(shaderThreads)
                 && VRAM_MB.equals(vramMb)
                 && fpsHud == FPS_HUD
-                && resIdxFix == RES_IDX_FIX;
+                && resIdxFix == RES_IDX_FIX
+                && thermal == THERMAL
+                && frameQueue == FRAME_QUEUE
+                && DRIVER.equals(driver);
     }
 
-    /** True only while every value the Balanced profile writes is
-     *  still in effect. */
-    static boolean matchesBalanced(String gfxPreset, String res,
-            String interlaced, String dxvkVer, int fps,
-            String shaderThreads, String vramMb) {
-        return B_GFX_PRESET.equals(gfxPreset)
-                && B_RES.equals(res)
-                && B_INTERLACED.equals(interlaced)
-                && B_DXVK_VER.equals(dxvkVer)
-                && fps == B_FPS
-                && B_SHADER_THREADS.equals(shaderThreads)
-                && B_VRAM_MB.equals(vramMb);
+    /** True only while every value the low-end preset writes is
+     *  in effect (mid set plus thermal-adaptive + frame queue). */
+    static boolean matchesLow(String gfxPreset, String res,
+            String aspect, String interlaced, String dxvkVer,
+            String dxvkAsync, boolean tbdrSafe, int fps,
+            String shaderThreads, String vramMb, boolean fpsHud,
+            boolean resIdxFix, boolean thermal, int frameQueue,
+            String driver) {
+        return L_GFX_PRESET.equals(gfxPreset)
+                && L_RES.equals(res)
+                && L_ASPECT.equals(aspect)
+                && L_INTERLACED.equals(interlaced)
+                && L_DXVK_VER.equals(dxvkVer)
+                && L_DXVK_ASYNC.equals(dxvkAsync)
+                && tbdrSafe == L_TBDR_SAFE
+                && fps == L_FPS
+                && L_SHADER_THREADS.equals(shaderThreads)
+                && L_VRAM_MB.equals(vramMb)
+                && fpsHud == L_FPS_HUD
+                && resIdxFix == L_RES_IDX_FIX
+                && thermal == L_THERMAL
+                && frameQueue == L_FRAME_QUEUE
+                && L_DRIVER.equals(driver);
+    }
+
+    /** True only while every value the high-end preset writes is
+     *  in effect. */
+    static boolean matchesHigh(String gfxPreset, String res,
+            String aspect, String interlaced, String dxvkVer,
+            String dxvkAsync, boolean tbdrSafe, int fps,
+            String shaderThreads, String vramMb, boolean fpsHud,
+            boolean resIdxFix, boolean thermal, int frameQueue,
+            String driver) {
+        return H_GFX_PRESET.equals(gfxPreset)
+                && H_RES.equals(res)
+                && H_ASPECT.equals(aspect)
+                && H_INTERLACED.equals(interlaced)
+                && H_DXVK_VER.equals(dxvkVer)
+                && H_DXVK_ASYNC.equals(dxvkAsync)
+                && tbdrSafe == H_TBDR_SAFE
+                && fps == H_FPS
+                && H_SHADER_THREADS.equals(shaderThreads)
+                && H_VRAM_MB.equals(vramMb)
+                && fpsHud == H_FPS_HUD
+                && resIdxFix == H_RES_IDX_FIX
+                && thermal == H_THERMAL
+                && frameQueue == H_FRAME_QUEUE
+                && H_DRIVER.equals(driver);
     }
 
     /** The profile the interface may claim as active, derived from
      *  the real values -- never from the stored hero_profile label
-     *  alone. Mali wins a (currently impossible) double match. */
-    static String effectiveProfile(boolean matchesMali,
-            boolean matchesBalanced) {
+     *  alone. Mid (proven) wins any double match. */
+    static String effectiveProfile(boolean matchesLow,
+            boolean matchesMali, boolean matchesHigh) {
         if (matchesMali) return PROFILE_MALI;
-        if (matchesBalanced) return PROFILE_BALANCED;
+        if (matchesLow) return PROFILE_LOW;
+        if (matchesHigh) return PROFILE_HIGH;
         return PROFILE_CUSTOM;
     }
 
-    /** Hero profile tap cycle, from the effective profile: tapping
-     *  while diverged (Custom) applies the Mali preset in one tap
-     *  instead of first landing on Balanced. The Custom step writes
-     *  no values (it only records the label), so while Balanced
-     *  values are in effect with the Custom label already stored,
-     *  the next tap must move on to Mali -- otherwise the cycle
-     *  would be stuck re-selecting Custom forever. */
+    /** Hero profile tap cycle: low -> mid -> high -> custom ->
+     *  low. Tapping while diverged (Custom values) applies the
+     *  proven mid preset in one tap, unless the Custom step was
+     *  just selected from high (stored label custom), in which
+     *  case the cycle moves on to low instead of getting stuck.
+     *  A stored legacy "balanced" label behaves like diverged. */
     static String nextProfile(String effective, String stored) {
-        if (PROFILE_MALI.equals(effective)) return PROFILE_BALANCED;
-        if (PROFILE_BALANCED.equals(effective)) {
-            return PROFILE_CUSTOM.equals(stored)
-                    ? PROFILE_MALI : PROFILE_CUSTOM;
-        }
-        return PROFILE_MALI;
+        if (PROFILE_LOW.equals(effective)) return PROFILE_MALI;
+        if (PROFILE_MALI.equals(effective)) return PROFILE_HIGH;
+        if (PROFILE_HIGH.equals(effective)) return PROFILE_CUSTOM;
+        return PROFILE_CUSTOM.equals(stored)
+                ? PROFILE_LOW : PROFILE_MALI;
     }
 }

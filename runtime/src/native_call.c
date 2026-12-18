@@ -265,6 +265,8 @@ void hp_wsi_set_hz(uint32_t hz) { if (g_dxvk) g_dxvk->wsi_set_hz(hz); }
 void hp_wsi_pause(int paused, int wait_ms) { if (g_dxvk) g_dxvk->wsi_pause(paused, wait_ms); }
 void hp_dxvk_save_pipeline_cache(void) { if (g_dxvk && g_dxvk->save_pipeline_cache) g_dxvk->save_pipeline_cache(); }
 unsigned long hp_present_count(void) { return g_dxvk ? g_dxvk->present_count() : 0; }
+int hp_frame_median_ms10(void)
+{ return (g_dxvk && g_dxvk->frame_median_ms10) ? g_dxvk->frame_median_ms10() : 0; }
 void hp_spike_add(int cat, uint64_t us, uint64_t bytes)
 { if (g_dxvk && g_dxvk->spike_add) g_dxvk->spike_add(cat, us, bytes); }
 void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap)

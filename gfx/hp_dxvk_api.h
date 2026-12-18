@@ -49,6 +49,9 @@ typedef struct hp_dxvk_backend {
      * is dlopen RTLD_LOCAL), so susp= always read 0 there. Routed
      * through the vtable like the spike producers above. */
     void (*stutter_add_susp)(uint64_t us);
+    /* Median frame time (tenths of ms) over recent presents, for
+     * the HUD's typical-frame readout. Appended at the end. */
+    int (*frame_median_ms10)(void);
 } hp_dxvk_backend_t;
 
 typedef const hp_dxvk_backend_t *(*hp_dxvk_get_backend_fn)(void);

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Resident Evil 7: Biohazard</string>
+    <string name="app_name">Biohazard 7</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT 安卓版 (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy JIT 备选 安卓版 (v%1$s)</string>
     <string name="btn_play">开始游戏</string>
@@ -14,8 +14,8 @@
     <string name="btn_clear_mesa_cache">清除 Mesa/驱动缓存 (%1$s)</string>
     <string name="btn_copy_log">复制运行日志</string>
     <string name="btn_export_log">导出日志 (GitHub)</string>
-    <string name="btn_mali_g99_preset">Mali Helio G99 预设 (推荐)</string>
-    <string name="mali_g99_preset_applied">已应用 Mali Helio G99 预设</string>
+    <string name="btn_mali_g99_preset">中端手机预设 · Helio G99 (已测试)</string>
+    <string name="mali_g99_preset_applied">已应用中端预设 (Helio G99, 已测试)</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">画质: %1$s</string>
     <string name="preset_low">低 (最快 · 普通)</string>
@@ -244,17 +244,24 @@
     <string name="loading_wait_skip">取消等待并进入游戏</string>
     <string name="loading_wait_complete">全部预编译已完成。</string>
     <string name="loading_wait_failed">预编译未完成 — 仍将进入游戏。下次启动时会继续。</string>
-    <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
+    <string name="hero_title">BIOHAZARD 7 | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT 缓存: %1$s</string>
     <string name="hero_export_log">导出日志</string>
-    <string name="hero_profile_mali">Mali Helio G99</string>
-    <string name="hero_profile_balanced">均衡</string>
+    <string name="hero_profile_mid">中端手机</string>
+    <string name="hero_profile_low">低端手机</string>
+    <string name="hero_profile_high">高端手机</string>
     <string name="hero_profile_custom">自定义</string>
     <string name="hero_profile_summary">%1$sp %2$s  |  锁定 %3$d FPS</string>
     <string name="hero_profile_summary_free">%1$sp %2$s  |  FPS 无限制（自由）</string>
-    <string name="hero_profile_balanced_applied">已应用均衡配置</string>
+    <string name="hero_profile_low_applied">已应用低端手机预设</string>
+    <string name="hero_profile_high_applied">已应用高端手机预设</string>
     <string name="hero_profile_custom_hint">自定义配置: 在设置中调整全部选项</string>
+    <string name="hero_profile_rec_low">G85/G88 · D700/810</string>
+    <string name="hero_profile_rec_mid">G99 (已测试) · D1080/1100</string>
+    <string name="hero_profile_rec_high">D1300/8100/8200+</string>
+    <string name="preset_guide">你的手机适合哪个预设?\n• 低端手机 — Helio G85/G88、Dimensity 700/810: 最轻设置, 锁定 30 FPS。\n• 中端手机 — Helio G99 (唯一测试过的芯片)、Dimensity 1080/1100: 已验证配置, 锁定 30 FPS。\n• 高端手机 — Dimensity 1300/8100/8200 或更强: 更高画质, 锁定 48 FPS, 不保证帧率。\n为 Mali GPU 打造。只有 Helio G99 经过测试; 其他 Mali 和 Adreno 可能可用, 但未经测试。点主屏幕的配置按钮切换预设。</string>
+    <string name="btn_repo_github">GitHub · RE7-Mali-Android ↗</string>
     <string name="hero_cache_pdata">缓存 (.pdata)</string>
     <string name="hero_advanced_settings">设置</string>
     <string name="hero_music">音乐</string>
@@ -398,7 +405,7 @@
     <string name="caption_cpu_cores">游戏可使用的 CPU 核心数。自动由系统决定。</string>
     <string name="caption_shader_threads">并行着色器编译线程。2 在游戏中更轻；4 编译更快但可能卡顿。</string>
     <string name="caption_thermal_adaptive">手机发热时降低帧率上限，避免突然大幅掉帧。</string>
-    <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。下次启动游戏时生效；请在同一场景对比开关效果。</string>
+    <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。默认开启；下次启动游戏时生效；请在同一场景对比开关效果。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>

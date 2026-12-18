@@ -346,12 +346,21 @@ public class PadView extends View {
         if (showFpsOverlay) {
             readBattery();
             int fps10 = 0;
-            try { fps10 = Re7Activity.nativeGetFpsTenths(); }
-            catch (Throwable ignored) { }
+            int medianMs10 = 0;
+            try {
+                fps10 = Re7Activity.nativeGetFpsTenths();
+                medianMs10 = Re7Activity.nativeGetFrameMedianMsTenths();
+            } catch (Throwable ignored) { }
             float fps = fps10 / 10.0f;
+            /* ms = median (typical) frame time, not 1000/mean:
+             * loading spikes drag the mean FPS, the median is the
+             * frame time actually being felt. Falls back to the
+             * mean-derived value when no median is available. */
+            float frameMs = medianMs10 > 0 ? medianMs10 / 10.0f
+                    : (fps > 0.5f ? 1000.0f / fps : 0f);
             String label = fps > 0.5f
                     ? String.format(Locale.US, "%.0f FPS | %.1f ms",
-                            fps, 1000.0f / fps)
+                            fps, frameMs)
                     : "-- FPS | -- ms";
             if (qBatteryTempC >= 0) label += " | " + qBatteryTempC + "°C";
             float u = Math.min(viewW, viewH) / 12f;

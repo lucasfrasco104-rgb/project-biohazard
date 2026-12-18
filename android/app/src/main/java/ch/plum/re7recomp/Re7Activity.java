@@ -218,6 +218,7 @@ public class Re7Activity extends SDLActivity {
     static native void nativeSetRumbleMode(int mode);
     static native void nativeSetMouseSens(float sens);
     static native int nativeGetFpsTenths();
+    static native int nativeGetFrameMedianMsTenths();
     static native String nativeGetDxvkName();
     static native void nativeSyncCaches();
     static native void nativeSetFpsCap(int cap);
@@ -270,7 +271,7 @@ public class Re7Activity extends SDLActivity {
         int fpsCap = FpsCap.normalize((in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60));
         if (padView != null) padView.setFpsCap(fpsCap);
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
-        boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", false) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, false);
+        boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", true) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, true);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -338,7 +339,7 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("HP_GPU_PROF", gpuProf ? "1" : "0");
         nativeSetenv("HP_MAX_FRAME_LATENCY", String.valueOf(frameQueue));
         nativeSetenv("HP_TBDR_SAFE", tbdrSafe ? "1" : "0");
-        // HP_TOPO_ADAPT (default OFF): exported once at game-process
+        // HP_TOPO_ADAPT (default ON since 1.0.0; saved choice wins): exported once at game-process
         // boot; toggling in the launcher applies next game start.
         // debug.re7recomp.env HP_TOPO_ADAPT=1/0 still wins natively.
         nativeSetenv("HP_TOPO_ADAPT", topoAdapt ? "1" : "0");

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Resident Evil 7: Biohazard</string>
+    <string name="app_name">Biohazard 7</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT para Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy JIT de reserva para Android (v%1$s)</string>
     <string name="btn_play">Jogar</string>
@@ -14,8 +14,8 @@
     <string name="btn_clear_mesa_cache">Limpar cache Mesa/Driver (%1$s)</string>
     <string name="btn_copy_log">Copiar log de execução</string>
     <string name="btn_export_log">Exportar log (GitHub)</string>
-    <string name="btn_mali_g99_preset">Preset Mali Helio G99 (recomendado)</string>
-    <string name="mali_g99_preset_applied">Preset Mali Helio G99 aplicado</string>
+    <string name="btn_mali_g99_preset">Preset celular intermediário · Helio G99 (testado)</string>
+    <string name="mali_g99_preset_applied">Preset intermediário aplicado (Helio G99, testado)</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
     <string name="preset_low">Baixo (mais rápido · Normal)</string>
@@ -244,17 +244,24 @@
     <string name="loading_wait_skip">Cancelar espera e entrar no jogo</string>
     <string name="loading_wait_complete">Pré-compilação completa concluída.</string>
     <string name="loading_wait_failed">A pré-compilação não terminou — entrando no jogo mesmo assim. Ela continua na próxima abertura.</string>
-    <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
+    <string name="hero_title">BIOHAZARD 7 | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">Cache JIT: %1$s</string>
     <string name="hero_export_log">Exportar log</string>
-    <string name="hero_profile_mali">Mali Helio G99</string>
-    <string name="hero_profile_balanced">Equilibrado</string>
+    <string name="hero_profile_mid">Celular intermediário</string>
+    <string name="hero_profile_low">Celular fraco</string>
+    <string name="hero_profile_high">Celular de alto nível</string>
     <string name="hero_profile_custom">Personalizado</string>
     <string name="hero_profile_summary">%1$sp %2$s  |  Trava de %3$d FPS</string>
     <string name="hero_profile_summary_free">%1$sp %2$s  |  FPS Livre (sem trava)</string>
-    <string name="hero_profile_balanced_applied">Perfil equilibrado aplicado</string>
+    <string name="hero_profile_low_applied">Preset celular fraco aplicado</string>
+    <string name="hero_profile_high_applied">Preset celular de alto nível aplicado</string>
     <string name="hero_profile_custom_hint">Perfil personalizado: ajuste tudo nas Configurações</string>
+    <string name="hero_profile_rec_low">G85/G88 · D700/810</string>
+    <string name="hero_profile_rec_mid">G99 (testado) · D1080/1100</string>
+    <string name="hero_profile_rec_high">D1300/8100/8200+</string>
+    <string name="preset_guide">Qual preset pro seu celular?\n• Celular fraco — Helio G85/G88, Dimensity 700/810: config mais leve, trava em 30 FPS.\n• Celular intermediário — Helio G99 (único testado), Dimensity 1080/1100: config provada, trava em 30 FPS.\n• Celular de alto nível — Dimensity 1300/8100/8200 ou mais forte: qualidade maior, trava em 48 FPS, sem promessa de FPS.\nFeito pra GPU Mali. Só o Helio G99 foi testado; outros Mali e Adreno podem funcionar, mas não foram testados. Toque no botão de perfil da tela principal pra trocar de preset.</string>
+    <string name="btn_repo_github">GitHub · RE7-Mali-Android ↗</string>
     <string name="hero_cache_pdata">Cache (.pdata)</string>
     <string name="hero_advanced_settings">Configurações</string>
     <string name="hero_music">Música</string>
@@ -398,7 +405,7 @@
     <string name="caption_cpu_cores">Quantos núcleos de CPU o jogo pode usar. Auto deixa o sistema decidir.</string>
     <string name="caption_shader_threads">Threads paralelas de compilação de shader. 2 é mais leve durante o jogo; 4 compila mais rápido, mas pode travar.</string>
     <string name="caption_thermal_adaptive">Baixa o teto de FPS quando o celular esquenta, pra evitar uma queda brusca.</string>
-    <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>
+    <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Ligado por padrão; vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>
     <string name="caption_turbo">Impulso só pra Adreno. Sem efeito no Mali.</string>
     <string name="caption_perf_log">Grava telemetria detalhada de desempenho no log pra diagnóstico.</string>
     <string name="caption_gpu_prof">Grava tempos de GPU no log pra diagnóstico; custo pequeno.</string>

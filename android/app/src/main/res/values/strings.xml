@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Resident Evil 7: Biohazard</string>
+    <string name="app_name">Biohazard 7</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT for Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy JIT Fallback for Android (v%1$s)</string>
     <string name="btn_play">Play</string>
@@ -14,8 +14,8 @@
     <string name="btn_clear_mesa_cache">Clear Mesa/Driver Cache (%1$s)</string>
     <string name="btn_copy_log">Copy Runtime Log</string>
     <string name="btn_export_log">Export Log (GitHub)</string>
-    <string name="btn_mali_g99_preset">Mali Helio G99 Preset (Recommended)</string>
-    <string name="mali_g99_preset_applied">Mali Helio G99 preset applied</string>
+    <string name="btn_mali_g99_preset">Mid-range phone preset · Helio G99 (tested)</string>
+    <string name="mali_g99_preset_applied">Mid-range preset applied (Helio G99, tested)</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Graphics: %1$s</string>
     <string name="preset_low">Low (Fastest · Normal)</string>
@@ -244,17 +244,24 @@
     <string name="loading_wait_skip">Cancel wait and enter game</string>
     <string name="loading_wait_complete">Full precompilation complete.</string>
     <string name="loading_wait_failed">Precompilation did not finish — entering the game anyway. It will resume next launch.</string>
-    <string name="hero_title">PROJECT BIOHAZARD | MALI EDITION</string>
+    <string name="hero_title">BIOHAZARD 7 | MALI EDITION</string>
     <string name="hero_gpu_pill">GPU: Mali-G57</string>
     <string name="hero_cache_pill">JIT Cache: %1$s</string>
     <string name="hero_export_log">Export Log</string>
-    <string name="hero_profile_mali">Mali Helio G99</string>
-    <string name="hero_profile_balanced">Balanced</string>
+    <string name="hero_profile_mid">Mid-range phone</string>
+    <string name="hero_profile_low">Low-end phone</string>
+    <string name="hero_profile_high">High-end phone</string>
     <string name="hero_profile_custom">Custom</string>
     <string name="hero_profile_summary">%1$sp %2$s  |  %3$d FPS Lock</string>
     <string name="hero_profile_summary_free">%1$sp %2$s  |  FPS Uncapped (Free)</string>
-    <string name="hero_profile_balanced_applied">Balanced profile applied</string>
+    <string name="hero_profile_low_applied">Low-end phone preset applied</string>
+    <string name="hero_profile_high_applied">High-end phone preset applied</string>
     <string name="hero_profile_custom_hint">Custom profile: adjust everything in Settings</string>
+    <string name="hero_profile_rec_low">G85/G88 · D700/810</string>
+    <string name="hero_profile_rec_mid">G99 (tested) · D1080/1100</string>
+    <string name="hero_profile_rec_high">D1300/8100/8200+</string>
+    <string name="preset_guide">Which preset for your phone?\n• Low-end phone — Helio G85/G88, Dimensity 700/810: lightest settings, 30 FPS cap.\n• Mid-range phone — Helio G99 (the only tested chip), Dimensity 1080/1100: proven config, 30 FPS cap.\n• High-end phone — Dimensity 1300/8100/8200 or stronger: higher quality, 48 FPS cap, no FPS promise.\nMade for Mali GPUs. Only the Helio G99 was tested; other Mali chips and Adreno may work but are untested. Tap the profile button on the main screen to switch presets.</string>
+    <string name="btn_repo_github">GitHub · RE7-Mali-Android ↗</string>
     <string name="hero_cache_pdata">Cache (.pdata)</string>
     <string name="hero_advanced_settings">Settings</string>
     <string name="hero_music">Music</string>
@@ -398,7 +405,7 @@
     <string name="caption_cpu_cores">How many CPU cores the game may use. Auto lets the system decide.</string>
     <string name="caption_shader_threads">Parallel shader compilation threads. 2 is gentler during gameplay; 4 compiles faster but can hitch.</string>
     <string name="caption_thermal_adaptive">Lowers the FPS cap when the phone heats up, to avoid a hard slowdown.</string>
-    <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. Applies on next game start; test the same scene on/off.</string>
+    <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

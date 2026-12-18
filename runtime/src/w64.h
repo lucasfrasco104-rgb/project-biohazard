@@ -263,7 +263,7 @@ void w64_thread_affinity_reset(void);
  * worker mask; no-op otherwise (workers stay unrestricted). */
 void w64_thread_affinity_topo_worker(const char *role);
 /* HP_TOPO_ADAPT (core.c/hp_sched.h, launcher pref topo_adapt,
- * default OFF): adaptive worker spill on proven 2+6 topologies.
+ * default ON since 1.0.0): adaptive worker spill on proven 2+6 topologies.
  * boost_self runs the game-main/present-submit nice ladder (-12,
  * fallback -8/-4, achieved value logged) and decides the session
  * on game-main: main above -8, non-2+6, HP_TOPO/HP_AFFINITY off

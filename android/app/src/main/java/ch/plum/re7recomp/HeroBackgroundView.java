@@ -20,12 +20,11 @@ import android.view.View;
 import java.io.InputStream;
 
 /**
- * Animated hero backdrop: the owner's own Baker-house photo
- * (820x500 original, house + silhouette at sunset), used EXACTLY
- * as supplied — only upscaled offline to 3840x2341 (staged
- * Lanczos + unsharp/detail enhancement; upscale cannot invent
- * real detail, but the large sharpened asset avoids scaling
- * blur full-screen) and stored as assets/hero_house.webp.b64
+ * Animated hero backdrop: since 1.0.0 the approved Biohazard 7
+ * cover art (2400x1080, dark swamp + BIOHAZARD 7 wordmark),
+ * stored as assets/hero_house.webp.b64 (asset name kept). It is
+ * the photo layer under the type-2 looping video backdrop and
+ * takes over whenever the video cannot cover.
  * (WebP as base64 text so it survives text-only push tooling,
  * decoded at runtime via Base64InputStream). No UI/text baked in.
  *
@@ -39,8 +38,8 @@ import java.io.InputStream;
  *  - Fog: 7 layered ground-fog banks drifting visibly across the
  *    yard (a full crossing in ~25-45 s), breathing alpha.
  *  - Particles: 70 warm motes rising and swaying with halos.
- *  - Sun glow: soft warm breathing glow pinned to the sunset
- *    behind the roof (tracks the Ken Burns transform).
+ *  - Glow: soft warm breathing glow over the cover art's light
+ *    (tracks the Ken Burns transform; kept faint since 1.0.0).
  *
  * Cheap for a Mali-G57 launcher screen: ~30 fps cap, preallocated
  * paints/rects/tables, no allocation in onDraw, bitmap decoded
@@ -60,17 +59,11 @@ public final class HeroBackgroundView extends View {
     // Ken Burns ping-pong: 16 s in (1.00 -> 1.12), 16 s back out.
     private static final float ZOOM_PERIOD_S = 16f;
     private static final float ZOOM_MAX = 0.12f;
-    // Focal point of the photo (house/silhouette sit just right of
-    // centre); cover-crop overflow is taken mostly from the dark
-    // edge trees instead of the porch. FOCAL_Y 0.46 (not centre):
-    // on the 2400x1080 target the cover crop shows photo y
-    // ~0.10-0.84 at rest, so the sunset/roofline (y ~0.10) is in
-    // frame instead of cropped above it, while the silhouette
-    // (head y ~0.58) still sits well above the bottom dock even
-    // at the 1.12x zoom peak; only her feet fall behind the
-    // dock/ground shade, as before.
+    // Focal point: centre -- the 2400x1080 cover art already
+    // matches the target display ratio, so cover-crop is minimal
+    // and the wordmark stays centred at rest and at zoom peak.
     private static final float FOCAL_X = 0.50f;
-    private static final float FOCAL_Y = 0.46f;
+    private static final float FOCAL_Y = 0.50f;
     private static final int FALLBACK = Color.rgb(13, 16, 13);
     // Sunset glow centre in normalized photo coordinates (sun
     // breaking behind the roof, upper right of the owner's photo).
@@ -308,7 +301,7 @@ public final class HeroBackgroundView extends View {
     }
 
     /**
-     * Soft breathing glow over the sunset behind the roof.
+     * Soft breathing glow over the cover art (faint).
      * Pinned to the photo rect (dest), so it tracks zoom/drift.
      */
     private void drawSunGlow(Canvas canvas, float t) {
@@ -320,7 +313,7 @@ public final class HeroBackgroundView extends View {
         glowMatrix.setScale(r, r * 0.72f);
         glowMatrix.postTranslate(cx, cy);
         glowShader.setLocalMatrix(glowMatrix);
-        glowPaint.setAlpha(clampInt((int) (86f * breathe), 0, 255));
+        glowPaint.setAlpha(clampInt((int) (30f * breathe), 0, 255));
         canvas.drawCircle(cx, cy, r, glowPaint);
         glowPaint.setShader(null);
         glowPaint.setAlpha(255);

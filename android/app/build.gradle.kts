@@ -9,8 +9,8 @@ android {
         applicationId = "ch.plum.re7recomp"
         minSdk = 29
         targetSdk = 35
-        versionCode = 71
-        versionName = "6.0.4"
+        versionCode = 72
+        versionName = "1.0.0"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -49,5 +49,102 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// Launcher icons are pushed as base64 TEXT (tools/launcher-icons/*.png.b64)
+// because the owner's push tooling only carries UTF-8 files; the PNGs under
+// src/main/res are generated output of this task, not the source of truth.
+// It runs before every *Resources task (and preBuild), decodes each .b64,
+// verifies PNG signature + IHDR dimensions + SHA-256, and overwrites the
+// res PNG only when the bytes differ (idempotent, no mtime churn locally).
+// A missing/corrupt/mismatched .b64 fails the build instead of silently
+// shipping whatever stale icon happened to be in the checkout. When the
+// approved artwork changes, regenerate the .b64 files AND the hashes below
+// (see tools/launcher-icons/README.md); never edit the res PNGs directly.
+val launcherIconSpecs = mapOf(
+    // b64 file -> (res-relative PNG, width to height, sha256 of PNG bytes)
+    "mipmap-mdpi_ic_launcher.png.b64" to Triple(
+        "mipmap-mdpi/ic_launcher.png", 48 to 48,
+        "5af3950ac6a48b774ca4adc43f98c24301fcd5198511ea65035010c14c89553a"),
+    "mipmap-hdpi_ic_launcher.png.b64" to Triple(
+        "mipmap-hdpi/ic_launcher.png", 72 to 72,
+        "550e9fc275459fad3c71f46f423a6b159a16b7d3accd6b91585e257170c3c160"),
+    "mipmap-xhdpi_ic_launcher.png.b64" to Triple(
+        "mipmap-xhdpi/ic_launcher.png", 96 to 96,
+        "09ae869bdaef278a78c059622a9630054c739a54b571c8c0de35e6f704a7be6c"),
+    "mipmap-xxhdpi_ic_launcher.png.b64" to Triple(
+        "mipmap-xxhdpi/ic_launcher.png", 144 to 144,
+        "3e547d5f563cb288f52716be19201814f3ca4ded1e14bb552beabfc23b0654bb"),
+    "mipmap-xxxhdpi_ic_launcher.png.b64" to Triple(
+        "mipmap-xxxhdpi/ic_launcher.png", 192 to 192,
+        "9d6a037fe9b1c39750d4a2abd57201da587772eb629c4fb546d4331ebd8580e2"),
+    "drawable-xxxhdpi_ic_launcher_foreground.png.b64" to Triple(
+        "drawable-xxxhdpi/ic_launcher_foreground.png", 432 to 432,
+        "1b1d16505ea9cb8b90a83edef097a8fae3d86e124b9797307e4ad5a4f28541a8"),
+)
+val launcherIconsB64Dir = rootProject.file("../tools/launcher-icons")
+val launcherIconsResDir = file("src/main/res")
+val materializeLauncherIcons by tasks.registering {
+    description = "Decodes tools/launcher-icons/*.png.b64 over the res launcher PNGs."
+    group = "build"
+    inputs.dir(launcherIconsB64Dir)
+    outputs.files(launcherIconSpecs.values.map { File(launcherIconsResDir, it.first) })
+    // Always verify: the res PNGs may be stale (old checkout) even when the
+    // .b64 inputs are unchanged, and the check itself is six small files.
+    outputs.upToDateWhen { false }
+    doLast {
+        val pngSignature = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        for ((b64Name, spec) in launcherIconSpecs) {
+            val (destRel, dims, expectedSha256) = spec
+            val b64File = File(launcherIconsB64Dir, b64Name)
+            if (!b64File.isFile) {
+                throw GradleException(
+                    "Launcher icon source missing: $b64File " +
+                        "(regenerate it per tools/launcher-icons/README.md)")
+            }
+            val bytes = try {
+                java.util.Base64.getDecoder()
+                    .decode(b64File.readText().filter { !it.isWhitespace() })
+            } catch (e: IllegalArgumentException) {
+                throw GradleException("Launcher icon $b64Name is not valid base64: ${e.message}")
+            }
+            fun fail(reason: String): Nothing = throw GradleException(
+                "Launcher icon $b64Name $reason; refusing to build with a " +
+                    "corrupt or wrong icon (see tools/launcher-icons/README.md)")
+            if (bytes.size < 33 ||
+                !bytes.copyOfRange(0, 8).contentEquals(pngSignature) ||
+                String(bytes, 12, 4, Charsets.US_ASCII) != "IHDR"
+            ) fail("did not decode to a PNG")
+            fun be32(offset: Int): Int =
+                ((bytes[offset].toInt() and 0xFF) shl 24) or
+                    ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+                    ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+                    (bytes[offset + 3].toInt() and 0xFF)
+            if (be32(16) != dims.first || be32(20) != dims.second) {
+                fail("decoded to ${be32(16)}x${be32(20)}, expected ${dims.first}x${dims.second}")
+            }
+            val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            if (sha256 != expectedSha256) {
+                fail("sha256 $sha256 does not match the pinned $expectedSha256")
+            }
+            val dest = File(launcherIconsResDir, destRel)
+            if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
+                dest.parentFile.mkdirs()
+                dest.writeBytes(bytes)
+                logger.lifecycle("materializeLauncherIcons: wrote $destRel from $b64Name")
+            }
+        }
+    }
+}
+tasks.configureEach {
+    // Every *Resources task (merge/process/package/compile/generate, all
+    // variants) plus preBuild: with org.gradle.parallel=true an explicit
+    // dependency is the only ordering guarantee before AAPT reads res/.
+    if (name.endsWith("Resources") || name == "preBuild") {
+        dependsOn(materializeLauncherIcons)
     }
 }

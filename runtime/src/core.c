@@ -374,7 +374,7 @@ static int aff_nice_now(void)
     return (v == -1 && errno != 0) ? 20 /* unknown, as hp_audio_prio.h */ : v;
 }
 
-/* ---- HP_TOPO_ADAPT session state (hp_sched.h, default OFF) ----
+/* ---- HP_TOPO_ADAPT session state (hp_sched.h, default ON since 1.0.0) ----
  * Requested only by exact HP_TOPO_ADAPT=1 (launcher pref topo_adapt
  * exported by Re7Activity, or debug.re7recomp.env override). The
  * session is decided on game-main, before any guest worker exists:

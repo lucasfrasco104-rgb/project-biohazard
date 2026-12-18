@@ -163,7 +163,7 @@ public class Launcher extends Activity {
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
-    static final String PREF_TOPO_ADAPT = "topo_adapt"; // opt-in, default OFF: HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
+    static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -233,7 +233,7 @@ public class Launcher extends Activity {
     private final List<Button> settingRowBtns = new ArrayList<>();
     private int selectedSettingsTab;
     private OnBackInvokedCallback backCallback;
-    static final String PREF_HERO_PROFILE = "hero_profile"; // mali_g99 | balanced | custom
+    static final String PREF_HERO_PROFILE = "hero_profile"; // mali_low | mali_g99 (mid, proven) | mali_high | custom
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
     private volatile boolean cacheImporting;
@@ -540,7 +540,7 @@ public class Launcher extends Activity {
         tbdrSafeBtn.setText(getString(R.string.setting_tbdr_safe, getString(tbdrSafe ? R.string.opt_on : R.string.opt_off)));
         boolean thermalAdaptive = p.getBoolean(PREF_THERMAL_ADAPTIVE, false);
         if (thermalBtn != null) thermalBtn.setText(getString(R.string.setting_thermal_adaptive, getString(thermalAdaptive ? R.string.opt_on : R.string.opt_off)));
-        boolean topoAdapt = p.getBoolean(PREF_TOPO_ADAPT, false);
+        boolean topoAdapt = p.getBoolean(PREF_TOPO_ADAPT, true);
         if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
@@ -823,23 +823,38 @@ public class Launcher extends Activity {
         int fps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
         String shader = p.getString(PREF_SHADER_THREADS, "3");
         String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
+        String aspect = p.getString(PREF_ASPECT, "full");
+        String async = p.getString(PREF_DXVK_ASYNC, "gpl_async");
+        boolean tbdr = p.getBoolean(PREF_TBDR_SAFE, true);
+        boolean hud = p.getBoolean(PREF_FPS_HUD, false);
+        boolean resIdx = p.getBoolean(PREF_RES_IDX_FIX, true);
+        boolean thermal = p.getBoolean(PREF_THERMAL_ADAPTIVE, false);
+        int frameQueue = p.getInt(PREF_FRAME_QUEUE, 1);
+        String driver = p.getString(
+                VulkanDriverManager.PREF_DRIVER_MODE, "auto");
         return MaliPreset.effectiveProfile(
-                MaliPreset.matchesMali(gfx, res,
-                        p.getString(PREF_ASPECT, "full"), interlaced,
-                        dxvk, p.getString(PREF_DXVK_ASYNC, "gpl_async"),
-                        p.getBoolean(PREF_TBDR_SAFE, true), fps, shader,
-                        vram, p.getBoolean(PREF_FPS_HUD, false),
-                        p.getBoolean(PREF_RES_IDX_FIX, true)),
-                MaliPreset.matchesBalanced(gfx, res, interlaced, dxvk,
-                        fps, shader, vram));
+                MaliPreset.matchesLow(gfx, res, aspect, interlaced,
+                        dxvk, async, tbdr, fps, shader, vram, hud,
+                        resIdx, thermal, frameQueue, driver),
+                MaliPreset.matchesMali(gfx, res, aspect, interlaced,
+                        dxvk, async, tbdr, fps, shader, vram, hud,
+                        resIdx, thermal, frameQueue, driver),
+                MaliPreset.matchesHigh(gfx, res, aspect, interlaced,
+                        dxvk, async, tbdr, fps, shader, vram, hud,
+                        resIdx, thermal, frameQueue, driver));
     }
 
     private void updateHero(SharedPreferences p) {
         if (heroProfileBtn == null) return;
         String profile = effectiveHeroProfile(p);
-        int name = MaliPreset.PROFILE_BALANCED.equals(profile) ? R.string.hero_profile_balanced
+        int name = MaliPreset.PROFILE_LOW.equals(profile) ? R.string.hero_profile_low
+                : MaliPreset.PROFILE_HIGH.equals(profile) ? R.string.hero_profile_high
                 : MaliPreset.PROFILE_CUSTOM.equals(profile) ? R.string.hero_profile_custom
-                : R.string.hero_profile_mali;
+                : R.string.hero_profile_mid;
+        int rec = MaliPreset.PROFILE_LOW.equals(profile) ? R.string.hero_profile_rec_low
+                : MaliPreset.PROFILE_HIGH.equals(profile) ? R.string.hero_profile_rec_high
+                : MaliPreset.PROFILE_CUSTOM.equals(profile) ? 0
+                : R.string.hero_profile_rec_mid;
         int heroFps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
         String heroRes = p.getString(PREF_RES, defaultRes());
         String heroMode = "on".equals(p.getString(PREF_INTERLACED, "auto"))
@@ -848,7 +863,8 @@ public class Launcher extends Activity {
         String summary = heroFps == 0
                 ? getString(R.string.hero_profile_summary_free, heroRes, heroMode)
                 : getString(R.string.hero_profile_summary, heroRes, heroMode, heroFps);
-        heroProfileBtn.setText(twoLineText("✓  " + getString(name), summary,
+        heroProfileBtn.setText(twoLineText("✓  " + getString(name),
+                rec != 0 ? summary + "  ·  " + getString(rec) : summary,
                 17f, 11f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
         updateHeroMusicButton(p);
@@ -916,31 +932,73 @@ public class Launcher extends Activity {
 
     private void cycleHeroProfile() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        /* Cycle from the profile actually in effect: while diverged
-         * (Custom -- fresh install or a manual change) one tap
-         * applies the Mali preset, instead of landing on Balanced
-         * first because the stored label still said "mali_g99". */
+        /* Cycle from the profile actually in effect:
+         * low -> mid (proven G99) -> high -> custom -> low.
+         * While diverged (Custom values -- fresh install or a
+         * manual change) one tap applies the proven mid preset,
+         * instead of landing elsewhere first because the stored
+         * label still said something else. */
         String next = MaliPreset.nextProfile(effectiveHeroProfile(p),
                 p.getString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI));
         p.edit().putString(PREF_HERO_PROFILE, next).apply();
         if (MaliPreset.PROFILE_MALI.equals(next)) {
             applyMaliG99Preset();
-        } else if (MaliPreset.PROFILE_BALANCED.equals(next)) {
-            p.edit()
-                .putString(PREF_PRESET, MaliPreset.B_GFX_PRESET)
-                .putString(PREF_RES, MaliPreset.B_RES)
-                .putString(PREF_INTERLACED, MaliPreset.B_INTERLACED)
-                .putString(PREF_DXVK_VER, MaliPreset.B_DXVK_VER)
-                .putInt(PREF_FPS, MaliPreset.B_FPS)
-                .putString(PREF_SHADER_THREADS, MaliPreset.B_SHADER_THREADS)
-                .putString(PREF_VRAM_MB, MaliPreset.B_VRAM_MB)
-                .apply();
-            updateSettingButtons();
-            if (status != null) status.setText(R.string.hero_profile_balanced_applied);
+        } else if (MaliPreset.PROFILE_LOW.equals(next)) {
+            applyMaliLevelPreset(true);
+        } else if (MaliPreset.PROFILE_HIGH.equals(next)) {
+            applyMaliLevelPreset(false);
         } else {
             updateSettingButtons();
             if (status != null) status.setText(R.string.hero_profile_custom_hint);
         }
+    }
+
+    /** One-tap low/high Mali levels (1.0.0). Same contract as the
+     *  proven mid preset: explicit tap only, writes only existing
+     *  preferences, everything stays adjustable afterwards and any
+     *  manual change moves the hero label to Custom. Only the
+     *  Helio G99 (mid) was phone-tested; these levels carry no
+     *  FPS promise. */
+    private void applyMaliLevelPreset(boolean low) {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        p.edit()
+            .putString(PREF_HERO_PROFILE, low
+                    ? MaliPreset.PROFILE_LOW : MaliPreset.PROFILE_HIGH)
+            .putString(PREF_PRESET, low
+                    ? MaliPreset.L_GFX_PRESET : MaliPreset.H_GFX_PRESET)
+            .putString(PREF_RES, low
+                    ? MaliPreset.L_RES : MaliPreset.H_RES)
+            .putString(PREF_ASPECT, low
+                    ? MaliPreset.L_ASPECT : MaliPreset.H_ASPECT)
+            .putString(PREF_INTERLACED, low
+                    ? MaliPreset.L_INTERLACED : MaliPreset.H_INTERLACED)
+            .putString(PREF_DXVK_VER, low
+                    ? MaliPreset.L_DXVK_VER : MaliPreset.H_DXVK_VER)
+            .putString(PREF_DXVK_ASYNC, low
+                    ? MaliPreset.L_DXVK_ASYNC : MaliPreset.H_DXVK_ASYNC)
+            .putBoolean(PREF_TBDR_SAFE, low
+                    ? MaliPreset.L_TBDR_SAFE : MaliPreset.H_TBDR_SAFE)
+            .putInt(PREF_FPS, low ? MaliPreset.L_FPS : MaliPreset.H_FPS)
+            .putString(PREF_SHADER_THREADS, low
+                    ? MaliPreset.L_SHADER_THREADS
+                    : MaliPreset.H_SHADER_THREADS)
+            .putString(PREF_VRAM_MB, low
+                    ? MaliPreset.L_VRAM_MB : MaliPreset.H_VRAM_MB)
+            .putBoolean(PREF_FPS_HUD, low
+                    ? MaliPreset.L_FPS_HUD : MaliPreset.H_FPS_HUD)
+            .putBoolean(PREF_RES_IDX_FIX, low
+                    ? MaliPreset.L_RES_IDX_FIX : MaliPreset.H_RES_IDX_FIX)
+            .putBoolean(PREF_THERMAL_ADAPTIVE, low
+                    ? MaliPreset.L_THERMAL : MaliPreset.H_THERMAL)
+            .putInt(PREF_FRAME_QUEUE, low
+                    ? MaliPreset.L_FRAME_QUEUE : MaliPreset.H_FRAME_QUEUE)
+            .putString(VulkanDriverManager.PREF_DRIVER_MODE, low
+                    ? MaliPreset.L_DRIVER : MaliPreset.H_DRIVER)
+            .apply();
+        updateSettingButtons();
+        if (status != null) status.setText(low
+                ? R.string.hero_profile_low_applied
+                : R.string.hero_profile_high_applied);
     }
 
     /** One-tap Mali Helio G99 preset (explicit tap only; never auto-applied,
@@ -968,6 +1026,10 @@ public class Launcher extends Activity {
             .putString(PREF_VRAM_MB, MaliPreset.VRAM_MB)
             .putBoolean(PREF_FPS_HUD, MaliPreset.FPS_HUD)
             .putBoolean(PREF_RES_IDX_FIX, MaliPreset.RES_IDX_FIX)
+            .putBoolean(PREF_THERMAL_ADAPTIVE, MaliPreset.THERMAL)
+            .putInt(PREF_FRAME_QUEUE, MaliPreset.FRAME_QUEUE)
+            .putString(VulkanDriverManager.PREF_DRIVER_MODE,
+                    MaliPreset.DRIVER)
             .apply();
         updateSettingButtons();
         if (status != null) status.setText(R.string.mali_g99_preset_applied);
@@ -4121,14 +4183,15 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_THERMAL_ADAPTIVE, !p.getBoolean(PREF_THERMAL_ADAPTIVE, false)).apply();
             updateSettingButtons();
         });
-        // HP_TOPO_ADAPT toggle (default OFF): only records the pref;
+        // HP_TOPO_ADAPT toggle (default ON since 1.0.0; a saved
+        // choice always wins, only no-pref installs get ON):
         // Re7Activity exports it as env at game-process boot, so it
         // applies from the next game start (caption says so), never
         // live to threads that already exist.
         topoAdaptBtn = new Button(this);
         topoAdaptBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_TOPO_ADAPT, !p.getBoolean(PREF_TOPO_ADAPT, false)).apply();
+            p.edit().putBoolean(PREF_TOPO_ADAPT, !p.getBoolean(PREF_TOPO_ADAPT, true)).apply();
             updateSettingButtons();
         });
         settingsRow6.addView(frameQueueBtn, wp);
@@ -4485,6 +4548,30 @@ public class Launcher extends Activity {
         cfgLp.topMargin = dp(8);
         hero.addView(heroConfigSummary, cfgLp);
 
+        // Public repository link (1.0.0): slim glass pill under
+        // the config summary; opens the browser, nothing else.
+        Button repoBtn = new Button(this);
+        repoBtn.setAllCaps(false);
+        repoBtn.setSingleLine(true);
+        repoBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        repoBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        repoBtn.setPadding(dp(14), 0, dp(14), 0);
+        repoBtn.setBackground(heroBg(COL_PILL_GLASS, COL_MOSS_STROKE, 14));
+        repoBtn.setTextColor(COL_TEXT);
+        repoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        repoBtn.setText(R.string.btn_repo_github);
+        repoBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
+                        "https://github.com/lucasfrasco104-rgb/RE7-Mali-Android")));
+            } catch (Exception ignored) { }
+        });
+        LinearLayout.LayoutParams repoLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        repoLp.gravity = Gravity.START;
+        repoLp.topMargin = dp(8);
+        hero.addView(repoBtn, repoLp);
+
         // Launch-mode segmented control, directly above the dock so
         // the Play now / Wait for compile choice is visible next to
         // PLAY on the main screen (see setLaunchMode). Selection is
@@ -4820,6 +4907,20 @@ public class Launcher extends Activity {
 
         // Graphics (maliPresetBtn lives in the action bar below as
         // Reset Preset -- same object, same listener).
+        // Preset guide (1.0.0): which Mali level for which chip,
+        // honest about the single tested device.
+        TextView presetGuide = new TextView(this);
+        presetGuide.setText(R.string.preset_guide);
+        presetGuide.setTextColor(COL_MUTED);
+        presetGuide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        presetGuide.setPadding(dp(14), dp(10), dp(14), dp(10));
+        presetGuide.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 10));
+        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        guideLp.topMargin = dp(6);
+        guideLp.bottomMargin = dp(6);
+        pages[0].addView(presetGuide, guideLp);
         addSettingRow(pages[0], presetBtn, R.string.caption_preset);
         addSettingRow(pages[0], resBtn, R.string.caption_res);
         addSettingRow(pages[0], aspectBtn, R.string.caption_aspect);
@@ -5154,11 +5255,13 @@ public class Launcher extends Activity {
     private void updateHeroConfigSummary(SharedPreferences p) {
         if (heroConfigSummary == null) return;
         String profile = effectiveHeroProfile(p);
-        int name = MaliPreset.PROFILE_BALANCED.equals(profile)
-                ? R.string.hero_profile_balanced
-                : MaliPreset.PROFILE_CUSTOM.equals(profile)
-                        ? R.string.hero_profile_custom
-                        : R.string.hero_profile_mali;
+        int name = MaliPreset.PROFILE_LOW.equals(profile)
+                ? R.string.hero_profile_low
+                : MaliPreset.PROFILE_HIGH.equals(profile)
+                        ? R.string.hero_profile_high
+                        : MaliPreset.PROFILE_CUSTOM.equals(profile)
+                                ? R.string.hero_profile_custom
+                                : R.string.hero_profile_mid;
         String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
         String vramLabel = "auto".equals(vram)
                 ? getString(R.string.config_vram_auto)

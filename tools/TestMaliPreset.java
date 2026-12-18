@@ -22,16 +22,25 @@ public class TestMaliPreset {
         Method matchesMali = cls.getDeclaredMethod("matchesMali",
                 String.class, String.class, String.class, String.class,
                 String.class, String.class, boolean.class, int.class,
-                String.class, String.class, boolean.class, boolean.class);
-        Method matchesBalanced = cls.getDeclaredMethod("matchesBalanced",
+                String.class, String.class, boolean.class, boolean.class,
+                boolean.class, int.class, String.class);
+        Method matchesLow = cls.getDeclaredMethod("matchesLow",
                 String.class, String.class, String.class, String.class,
-                int.class, String.class, String.class);
+                String.class, String.class, boolean.class, int.class,
+                String.class, String.class, boolean.class, boolean.class,
+                boolean.class, int.class, String.class);
+        Method matchesHigh = cls.getDeclaredMethod("matchesHigh",
+                String.class, String.class, String.class, String.class,
+                String.class, String.class, boolean.class, int.class,
+                String.class, String.class, boolean.class, boolean.class,
+                boolean.class, int.class, String.class);
         Method effective = cls.getDeclaredMethod("effectiveProfile",
-                boolean.class, boolean.class);
+                boolean.class, boolean.class, boolean.class);
         Method next = cls.getDeclaredMethod("nextProfile",
                 String.class, String.class);
         matchesMali.setAccessible(true);
-        matchesBalanced.setAccessible(true);
+        matchesLow.setAccessible(true);
+        matchesHigh.setAccessible(true);
         effective.setAccessible(true);
         next.setAccessible(true);
 
@@ -40,9 +49,11 @@ public class TestMaliPreset {
         // interlaced on / DXVK 3.2.1 (6.0.4 definitive; 2.6.9 is
         // the fallback) / gpl_async (GPL forced off natively on
         // Mali) / TBDR on / 30 FPS / 3 shader threads /
-        // VRAM 1800 / HUD on / res-idx fix on.
+        // VRAM 1800 / HUD on / res-idx fix on / thermal OFF /
+        // frame queue 1 / driver Auto (FristOneRR on Mali).
         Object[] mali = { "low", "540", "full", "on", "3.2.1",
-                "gpl_async", true, 30, "3", "1800", true, true };
+                "gpl_async", true, 30, "3", "1800", true, true,
+                false, 1, "auto" };
         check("exact Mali combo matches",
                 matchesMali.invoke(null, mali), true);
 
@@ -50,9 +61,10 @@ public class TestMaliPreset {
         // hero label falls to Custom instead of claiming Mali.
         String[] names = { "gfx", "res", "aspect", "interlaced",
                 "dxvk", "async", "tbdr", "fps", "shader", "vram",
-                "hud", "resIdx" };
+                "hud", "resIdx", "thermal", "frameQueue", "driver" };
         Object[] diverged = { "balanced", "720", "16_9", "auto",
-                "1.9.2", "off", false, 60, "4", "2048", false, false };
+                "1.9.2", "off", false, 60, "4", "2048", false, false,
+                true, 2, "system" };
         for (int i = 0; i < mali.length; i++) {
             Object[] copy = mali.clone();
             copy[i] = diverged[i];
@@ -67,48 +79,98 @@ public class TestMaliPreset {
         // Null prefs never match (and never NPE).
         check("nulls do not match Mali", matchesMali.invoke(null,
                 null, null, null, null, null, null, false, 0,
-                null, null, false, false), false);
+                null, null, false, false, false, 0, null), false);
 
-        // Balanced subset, exactly as its apply path writes it.
-        check("exact Balanced combo matches",
-                matchesBalanced.invoke(null, "balanced", "720", "auto",
-                        "2.6.9", 48, "2", "2048"), true);
-        check("Balanced with VRAM 1800 does not match",
-                matchesBalanced.invoke(null, "balanced", "720", "auto",
-                        "2.6.9", 48, "2", "1800"), false);
-        check("Mali combo is not Balanced",
-                matchesBalanced.invoke(null, "low", "540", "on",
-                        "2.6.9", 30, "2", "1800"), false);
-        check("nulls do not match Balanced",
-                matchesBalanced.invoke(null, null, null, null, null,
-                        0, null, null), false);
+        // Transitions into mid (review defect): leftovers from the
+        // low level (thermal on) or high level (frame queue 2), or
+        // a manual driver, must NOT read as the tested mid preset;
+        // the mid apply path now writes thermal=false/fq=1/Auto.
+        Object[] fromLow = mali.clone(); fromLow[12] = true;
+        check("low->mid leftover thermal on is not mid",
+                matchesMali.invoke(null, fromLow), false);
+        Object[] fromHigh = mali.clone(); fromHigh[13] = 2;
+        check("high->mid leftover fq2 is not mid",
+                matchesMali.invoke(null, fromHigh), false);
+        Object[] manualDrv = mali.clone();
+        manualDrv[14] = "bundled:panvk-faux123-rc17";
+        check("manual driver is not mid",
+                matchesMali.invoke(null, manualDrv), false);
+
+        // Low-end level, exactly as its apply path writes it:
+        // proven base + shader 2 / HUD off / thermal on / fq 1.
+        Object[] low = { "low", "540", "full", "on", "3.2.1",
+                "gpl_async", true, 30, "2", "1800", false, true,
+                true, 1, "auto" };
+        check("exact low combo matches",
+                matchesLow.invoke(null, low), true);
+        check("mid combo is not low",
+                matchesLow.invoke(null, "low", "540", "full", "on",
+                        "3.2.1", "gpl_async", true, 30, "3", "1800",
+                        true, true, false, 1, "auto"), false);
+        check("low with thermal off does not match",
+                matchesLow.invoke(null, "low", "540", "full", "on",
+                        "3.2.1", "gpl_async", true, 30, "2", "1800",
+                        false, true, false, 1, "auto"), false);
+        check("nulls do not match low",
+                matchesLow.invoke(null, null, null, null, null, null,
+                        null, false, 0, null, null, false, false,
+                        false, 0, null), false);
+        Object[] lowDrv = low.clone(); lowDrv[14] = "turnip";
+        check("manual driver is not low",
+                matchesLow.invoke(null, lowDrv), false);
+
+        // High-end level: balanced / 720 / full / auto / 3.2.1 /
+        // gpl_async / TBDR on / 48 / shader 3 / VRAM 3072 / HUD
+        // on / res-idx on / thermal off / frame queue 2.
+        Object[] high = { "balanced", "720", "full", "auto",
+                "3.2.1", "gpl_async", true, 48, "3", "3072", true,
+                true, false, 2, "auto" };
+        check("exact high combo matches",
+                matchesHigh.invoke(null, high), true);
+        check("high with VRAM 2048 does not match",
+                matchesHigh.invoke(null, "balanced", "720", "full",
+                        "auto", "3.2.1", "gpl_async", true, 48, "3",
+                        "2048", true, true, false, 2, "auto"), false);
+        check("old balanced combo is not high",
+                matchesHigh.invoke(null, "balanced", "720", "full",
+                        "auto", "2.6.9", "gpl_async", true, 48, "2",
+                        "2048", true, true, false, 1, "auto"), false);
+        Object[] highDrv = high.clone(); highDrv[14] = "custom:x";
+        check("manual driver is not high",
+                matchesHigh.invoke(null, highDrv), false);
 
         // Effective label: only a real match may claim a profile;
-        // fresh-install defaults (neither match) read as Custom.
-        check("effective Mali", effective.invoke(null, true, false),
-                "mali_g99");
-        check("effective Balanced",
-                effective.invoke(null, false, true), "balanced");
-        check("effective neither is Custom",
-                effective.invoke(null, false, false), "custom");
-        check("effective double match prefers Mali",
-                effective.invoke(null, true, true), "mali_g99");
+        // fresh-install defaults (no match) read as Custom.
+        check("effective low", effective.invoke(null, true, false,
+                false), "mali_low");
+        check("effective mid", effective.invoke(null, false, true,
+                false), "mali_g99");
+        check("effective high", effective.invoke(null, false, false,
+                true), "mali_high");
+        check("effective none is Custom",
+                effective.invoke(null, false, false, false), "custom");
+        check("effective double match prefers mid",
+                effective.invoke(null, true, true, true), "mali_g99");
 
-        // Tap cycle from the effective profile: diverged (Custom)
-        // applies Mali in one tap.
-        check("next from Mali", next.invoke(null, "mali_g99",
-                "mali_g99"), "balanced");
-        check("next from Balanced", next.invoke(null, "balanced",
-                "balanced"), "custom");
-        check("next from Balanced values + Custom label is Mali",
-                next.invoke(null, "balanced", "custom"), "mali_g99");
-        check("next from Custom applies Mali",
+        // Tap cycle: low -> mid -> high -> custom -> low; diverged
+        // (Custom values, other label) applies mid in one tap.
+        check("next from low", next.invoke(null, "mali_low",
+                "mali_low"), "mali_g99");
+        check("next from mid", next.invoke(null, "mali_g99",
+                "mali_g99"), "mali_high");
+        check("next from high", next.invoke(null, "mali_high",
+                "mali_high"), "custom");
+        check("next from custom step is low",
+                next.invoke(null, "custom", "custom"), "mali_low");
+        check("next from diverged applies mid",
                 next.invoke(null, "custom", "mali_g99"), "mali_g99");
-        check("next from unknown applies Mali",
+        check("next from legacy balanced label applies mid",
+                next.invoke(null, "custom", "balanced"), "mali_g99");
+        check("next from unknown applies mid",
                 next.invoke(null, null, null), "mali_g99");
 
-        // Constants the preset writes (guards against silent drift
-        // of the validated values).
+        // Constants the presets write (guards against silent drift
+        // of the validated mid values).
         check("VRAM_MB is 1800", field(cls, "VRAM_MB"), "1800");
         check("RES is 540 (960 wide)", field(cls, "RES"), "540");
         check("FPS is 30", field(cls, "FPS"), 30);
@@ -117,7 +179,16 @@ public class TestMaliPreset {
         check("INTERLACED is on", field(cls, "INTERLACED"), "on");
         check("TBDR_SAFE is true", field(cls, "TBDR_SAFE"), true);
         check("FPS_HUD is true", field(cls, "FPS_HUD"), true);
-        check("B_VRAM_MB stays 2048", field(cls, "B_VRAM_MB"), "2048");
+        check("L_SHADER_THREADS is 2", field(cls, "L_SHADER_THREADS"), "2");
+        check("L_THERMAL is true", field(cls, "L_THERMAL"), true);
+        check("H_RES is 720", field(cls, "H_RES"), "720");
+        check("H_FPS is 48", field(cls, "H_FPS"), 48);
+        check("H_VRAM_MB is 3072", field(cls, "H_VRAM_MB"), "3072");
+        check("THERMAL is false", field(cls, "THERMAL"), false);
+        check("FRAME_QUEUE is 1", field(cls, "FRAME_QUEUE"), 1);
+        check("DRIVER is auto", field(cls, "DRIVER"), "auto");
+        check("L_DRIVER is auto", field(cls, "L_DRIVER"), "auto");
+        check("H_DRIVER is auto", field(cls, "H_DRIVER"), "auto");
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");

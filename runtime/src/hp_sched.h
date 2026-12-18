@@ -81,7 +81,7 @@ static inline int hp_sched_refresh_due(uint64_t now_ns, uint64_t last_ns,
 enum { HP_TOPO_BIG = 0, HP_TOPO_WORKER = 1, HP_TOPO_AUDIO_IO = 2,
        HP_TOPO_WORKER_ADAPT = 3 };
 
-/* HP_TOPO_ADAPT=1 (launcher toggle "topo_adapt", default OFF):
+/* HP_TOPO_ADAPT=1 (launcher toggle "topo_adapt", default ON since 1.0.0):
  * adaptive worker spill for 2+6 SoCs without uclamp. The disjoint
  * HP_TOPO worker mask traps guest workers on the little cluster
  * even when the big cores are momentarily idle (frame-end join /
