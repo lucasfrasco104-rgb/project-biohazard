@@ -254,10 +254,11 @@ static void *xa_mixer_thread(void *arg)
      * HP_AUDIO_LOOKAHEAD_BP=0 restores target_q exactly. */
     hp_w6_bp_t bp;
     hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d nice %d->%d prio_tgt %d prio_err %d aff %d)",
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d nice %d->%d nice_achieved=%d adapt=%s prio_tgt %d prio_err %d aff %d)",
             XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, bp.enabled,
-            audio_prio.before, audio_prio.after, audio_prio.target,
-            audio_prio.err, audio_aff);
+            audio_prio.before, audio_prio.after, audio_prio.after,
+            w64_topo_adapt_session_on() ? "on" : "off",
+            audio_prio.target, audio_prio.err, audio_aff);
     float mix[256 * 2];
     float peak = 0.0f;
     unsigned long stat_frames = 0, stat_cbs = 0, stat_waits = 0, stat_underruns = 0, stat_qlow = 0;

@@ -33,13 +33,14 @@
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>
-    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK faux123 auf Mali)</string>
-    <string name="drv_auto_bundled">Auto (gebündeltes PanVK faux123 rc17 auf Mali · Turnip auf Adreno)</string>
+    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK FristOneRR auf Mali)</string>
+    <string name="drv_auto_bundled">Auto (gebündeltes PanVK FristOneRR v4.0.1 auf Mali · Turnip auf Adreno)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
     <string name="drv_turnip">Gebündeltes Turnip</string>
     <string name="drv_system">System-Vulkan</string>
-    <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0, Test)</string>
+    <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0)</string>
+    <string name="drv_rc17">PanVK faux123 rc17 (gebündelt, Fallback)</string>
     <string name="drv_custom">Benutzerdefiniert: %1$s</string>
     <string name="drv_imported">Vulkan-Treiber importiert: %1$s</string>
     <string name="drv_removed">Eigener Vulkan-Treiber entfernt. Zurück auf Auto.</string>
@@ -79,11 +80,12 @@
     <string name="fq_3">3 (Flüssig)</string>
     <string name="setting_tbdr_safe">TBDR-Sicherheitsmodus: %1$s</string>
     <string name="setting_thermal_adaptive">Thermisches FPS-Limit: %1$s</string>
+    <string name="setting_topo_adapt">Worker auf starken Kernen (experimentell): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
     <string name="dxvk_1103_async">1.10.3 (Async)</string>
-    <string name="dxvk_321">3.2.1 (Experimenteller Test)</string>
+    <string name="dxvk_321">3.2.1 (Standard)</string>
     <string name="setting_vram">VRAM-Budget: %1$s</string>
     <string name="vram_auto">Auto</string>
     <string name="vram_2g">2 GB</string>
@@ -390,12 +392,13 @@
     <string name="caption_fps">FPS-Obergrenze. 30 ist kühler und stabiler; 60 braucht mehr GPU- und CPU-Reserve.</string>
     <string name="caption_frame_queue">Vorab eingereihte Frames. 1 = geringste Eingabeverzögerung; 3 = flüssiger, aber mehr Verzögerung.</string>
     <string name="caption_tbdr_safe">Sicherer Renderpfad für Mali-Tile-GPUs. An lassen, außer zum Testen.</string>
-    <string name="caption_dxvk">Version des DirectX-zu-Vulkan-Übersetzers. 2.6.9 ist das Mali-Spiel-Backend; 1.9.2 ist der stabile Fallback; 3.2.1 ist eine experimentelle Testoption und lädt auf PanVK möglicherweise nicht.</string>
+    <string name="caption_dxvk">Version des DirectX-zu-Vulkan-Übersetzers. 3.2.1 ist das Standard- und Mali-Preset-Backend; schlägt das Laden fehl, übernimmt 2.6.9 automatisch und bleibt wählbar; 1.9.2 ist der stabile Fallback.</string>
     <string name="caption_async">Kompiliert Shader im Hintergrund gegen Ruckler; kurzes Pop-in möglich.</string>
     <string name="caption_vram">Speicherbudget für das Spiel. 1800 MB ist die validierte Mali-Grenze; mehr kann Druck erzeugen.</string>
     <string name="caption_cpu_cores">Wie viele CPU-Kerne das Spiel nutzen darf. Auto überlässt es dem System.</string>
     <string name="caption_shader_threads">Parallele Shader-Kompilier-Threads. 2 ist im Spiel schonender; 4 kompiliert schneller, kann aber ruckeln.</string>
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
+    <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>
@@ -405,7 +408,7 @@
     <string name="caption_jit_precompile_wait">Wartet auf die volle Vorkompilierung vor dem Start; früher Einstieg über den Wartebildschirm möglich.</string>
     <string name="caption_res_idx_fix">Hält den internen Auflösungsindex des Spiels auf deiner Wahl. An lassen.</string>
     <string name="caption_fps_hud">Zeigt FPS und Frame-Zeit über dem Spiel.</string>
-    <string name="caption_driver">Vulkan-Treiber für das Spiel. Auto wählt das gebündelte PanVK faux123 rc17 auf Mali; FristOneRR v4.0.1 ist ein optionaler Testtreiber.</string>
+    <string name="caption_driver">Vulkan-Treiber für das Spiel. Auto wählt das gebündelte PanVK FristOneRR v4.0.1 auf Mali, mit faux123 rc17 als automatischem Fallback; beide bleiben wählbar.</string>
     <string name="caption_import_driver">Fügt einen eigenen Vulkan-Treiber (.zip/.so) hinzu und wählt ihn sofort aus. Auf Mali ist PanVK der validierte; ein falscher Treiber kann den Spielstart verhindern.</string>
     <string name="caption_touch">Bildschirmsteuerung. Auto versteckt sie bei verbundenem Gamepad.</string>
     <string name="caption_rumble">Wohin die Vibration geht: Gamepad, Handy, beides oder aus.</string>

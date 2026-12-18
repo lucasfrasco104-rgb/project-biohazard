@@ -536,10 +536,11 @@ static void *pump_thread(void *arg)
      * restores q_cap exactly. */
     hp_w6_bp_t bp;
     hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
-    w64_log("[wasapi] output %s q_mult %d period %u frames bp %d nice %d->%d prio_tgt %d prio_err %d aff %d",
+    w64_log("[wasapi] output %s q_mult %d period %u frames bp %d nice %d->%d nice_achieved=%d adapt=%s prio_tgt %d prio_err %d aff %d",
             have_sink ? "to the platform sink" : "discarded (no sink)", q_mult, cl->period_frames, bp.enabled,
-            audio_prio.before, audio_prio.after, audio_prio.target,
-            audio_prio.err, audio_aff);
+            audio_prio.before, audio_prio.after, audio_prio.after,
+            w64_topo_adapt_session_on() ? "on" : "off",
+            audio_prio.target, audio_prio.err, audio_aff);
     float *out = malloc(sizeof(float) * CH * cl->period_frames);
     /* Raw-frame snapshot for the fast path: one period in client format
      * (fmt is fixed at Initialize, before the pump starts). */

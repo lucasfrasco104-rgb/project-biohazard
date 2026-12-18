@@ -78,7 +78,52 @@ static inline int hp_sched_refresh_due(uint64_t now_ns, uint64_t last_ns,
  * trap a class on a saturated cluster (that is the risk being A/B'd),
  * so default stays legacy. Masks are derived from cpu_capacity, never
  * hard-coded cpu numbers, and intersected with the allowed mask. */
-enum { HP_TOPO_BIG = 0, HP_TOPO_WORKER = 1, HP_TOPO_AUDIO_IO = 2 };
+enum { HP_TOPO_BIG = 0, HP_TOPO_WORKER = 1, HP_TOPO_AUDIO_IO = 2,
+       HP_TOPO_WORKER_ADAPT = 3 };
+
+/* HP_TOPO_ADAPT=1 (launcher toggle "topo_adapt", default OFF):
+ * adaptive worker spill for 2+6 SoCs without uclamp. The disjoint
+ * HP_TOPO worker mask traps guest workers on the little cluster
+ * even when the big cores are momentarily idle (frame-end join /
+ * present wait); the adapt class widens the worker mask to
+ * workers|big (Helio G99: 0x3c|0xc0 = 0xfc) so EAS may spill a
+ * worker onto a free A76. Audio/IO stays on its own little pair
+ * (0x03). The spill is only safe together with the nice hierarchy
+ * audio -16 > game-main/present-submit -12 > workers capped -8
+ * (today workers at -8 outrank game-main at ~0, so an uncapped
+ * spill would preempt the serial frame path on the big cores);
+ * core.c/k32_sync.c enforce that hierarchy and disable the adapt
+ * session when game-main cannot reach nice -8. Everything here is
+ * pure/host-tested; with HP_TOPO_ADAPT unset/0 none of it runs and
+ * behaviour is exactly the 6.0.4 default.
+ *
+ * Exactly 2 big + >=4 little, counted over the ALLOWED mask only
+ * (a cpuset without one A76 must not adapt), and any intermediate
+ * cluster refuses: hp_topo_mask() only sees min/max capacity, so a
+ * 2+2+4 part would silently fold the middle cluster into neither
+ * mask. Missing capacity data on an allowed cpu also refuses --
+ * the topology is then unproven, not 2+6. */
+static inline int hp_topo_is_2plus6(const long *cap, int ncpu,
+                                    uint64_t allowed)
+{
+    long mn = -1, mx = -1;
+    int nbig = 0, nlittle = 0, nother = 0;
+    if (!cap || ncpu <= 0 || ncpu > 64 || !allowed) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (!(allowed & (1ull << cpu))) continue;
+        if (cap[cpu] <= 0) return 0; /* allowed cpu, unknown capacity */
+        if (mn < 0 || cap[cpu] < mn) mn = cap[cpu];
+        if (cap[cpu] > mx) mx = cap[cpu];
+    }
+    if (mn < 0 || mn == mx) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (!(allowed & (1ull << cpu))) continue;
+        if (cap[cpu] == mx) nbig++;
+        else if (cap[cpu] == mn) nlittle++;
+        else nother++; /* intermediate cluster: refuse */
+    }
+    return nbig == 2 && nlittle >= 4 && nother == 0;
+}
 
 static inline uint64_t hp_topo_mask(const long *cap, int ncpu,
                                     uint64_t allowed, int cls)
@@ -86,6 +131,14 @@ static inline uint64_t hp_topo_mask(const long *cap, int ncpu,
     long mn = -1, mx = -1;
     int nlittle = 0;
     if (!cap || ncpu <= 0 || ncpu > 64) return 0;
+    if (cls == HP_TOPO_WORKER_ADAPT) {
+        /* Spill mask only on a proven 2+6; anything else is the
+         * exact normal worker mask (no widening, no narrowing). */
+        if (!hp_topo_is_2plus6(cap, ncpu, allowed))
+            return hp_topo_mask(cap, ncpu, allowed, HP_TOPO_WORKER);
+        return hp_topo_mask(cap, ncpu, allowed, HP_TOPO_WORKER)
+             | hp_topo_mask(cap, ncpu, allowed, HP_TOPO_BIG);
+    }
     for (int cpu = 0; cpu < ncpu; cpu++) {
         if (cap[cpu] <= 0 || !(allowed & (1ull << cpu))) continue;
         if (mn < 0 || cap[cpu] < mn) mn = cap[cpu];
@@ -124,13 +177,90 @@ static inline uint64_t hp_topo_mask(const long *cap, int ncpu,
  *
  * HP_UCLAMP=1 sets sched_util_min (default 768/1024, override
  * HP_UCLAMP_MIN clamped 0..1024) on guest workers via sched_setattr
- * at registration. Android may deny uclamp to apps (EPERM/EINVAL):
- * failure is logged once and execution continues unclamped. Risk:
- * util_min=768 on A55 workers can pin clocks high -> heat/throttle;
- * opt-in only, no FPS claim. */
+ * at registration. Since 6.0.4 it defaults OFF (android_main sets
+ * HP_UCLAMP=0): on the owner's Android 16 it always failed EPERM.
+ * Re-enabled manually, the first EPERM/EACCES/EINVAL disables it
+ * for the process (k32_sync.c) instead of retrying per worker.
+ *
+ * Worker nice boost (6.0.4, replaces uclamp): guest workers with a
+ * normal-or-above guest base nice (<= 0) are applied at nice -8
+ * (mask 0x3c CPUs 2..5 already comes from HP_TOPO) so the frame's
+ * synchronous worker join is not starved by background work.
+ * Below-normal/idle guest bases (> 0) are respected exactly -- the
+ * game asked for those threads to be deprioritised. Kill-switch
+ * HP_WORKER_BOOST=0; a permission failure (EPERM/EACCES) disables
+ * the boost for the process and falls back to the base nice. */
 static inline int hp_sched_spin_limit(const char *e, int legacy)
 {
     return hp_sched_env_on(e) ? 32 : legacy;
+}
+
+#define HP_WORKER_BOOST_NICE (-8)
+static inline int hp_worker_nice(int base_nice, const char *boost_env)
+{
+    if (boost_env && boost_env[0] == '0' && boost_env[1] == '\0')
+        return base_nice; /* HP_WORKER_BOOST=0 kill-switch */
+    if (base_nice > 0) return base_nice; /* guest asked lower: respect */
+    return base_nice < HP_WORKER_BOOST_NICE ? base_nice
+                                            : HP_WORKER_BOOST_NICE;
+}
+
+/* HP_TOPO_ADAPT nice hierarchy (see hp_topo_is_2plus6 above):
+ * game-main/present-submit target -12 via a verified ladder
+ * (-12 -> -8 -> -4, same shape as the audio ladder); the adapt
+ * session only stays on when game-main actually reaches -8.
+ * Workers are then capped at achieved+4, never below -8: a guest
+ * HIGHEST (-10) / TIME_CRITICAL (-16) worker must not outrank the
+ * serial frame path on a big core it spilled onto. NO_CAP means
+ * "adapt off": hp_worker_nice_adapt() is then hp_worker_nice()
+ * exactly, so the default path is bit-identical. */
+#define HP_TOPO_ADAPT_MAIN_NICE (-12)
+#define HP_TOPO_ADAPT_MIN_MAIN_NICE (-8)
+#define HP_TOPO_ADAPT_NO_CAP 1000 /* outside [-20,19]: no cap */
+
+static inline int hp_topo_adapt_ladder(int *out, int cap)
+{
+    static const int steps[3] = { -12, -8, -4 };
+    if (!out || cap <= 0) return 0;
+    int n = cap < 3 ? cap : 3;
+    for (int i = 0; i < n; i++) out[i] = steps[i];
+    return n;
+}
+
+/* Session gate: game-main achieved nice must be at least -8. */
+static inline int hp_topo_adapt_session_ok(int main_achieved_nice)
+{
+    return main_achieved_nice <= HP_TOPO_ADAPT_MIN_MAIN_NICE;
+}
+
+/* Worker cap for a given achieved main/present nice (the worse of
+ * the two): achieved+4, floored at -8 so workers never go below
+ * the 6.0.4 boost level even if main inherited something deeper. */
+static inline int hp_topo_adapt_cap_for_achieved(int achieved_nice)
+{
+    int cap = achieved_nice + 4;
+    return cap < HP_WORKER_BOOST_NICE ? HP_WORKER_BOOST_NICE : cap;
+}
+
+static inline int hp_worker_nice_adapt(int base_nice,
+                                       const char *boost_env, int cap)
+{
+    int v = hp_worker_nice(base_nice, boost_env);
+    if (cap != HP_TOPO_ADAPT_NO_CAP && v < cap) v = cap;
+    return v;
+}
+
+/* Clamp an inherited nice to the adapt cap: threads created by
+ * game-main/present-submit after their -12 ladder inherit -12, and
+ * worker-class/callback threads among them (tp-worker, timer/wait
+ * callbacks, profiler) must not run below the worker cap on the
+ * widened mask. Only ever lowers priority (raises nice); NO_CAP
+ * (adapt off) and already-at-or-above-cap values pass through. */
+static inline int hp_topo_adapt_clamp_nice(int current_nice, int cap)
+{
+    if (cap == HP_TOPO_ADAPT_NO_CAP || current_nice >= cap)
+        return current_nice;
+    return cap;
 }
 
 static inline int hp_sched_uclamp_min(const char *on_env,

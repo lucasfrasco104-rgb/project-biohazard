@@ -634,6 +634,166 @@ replace_all(
     expected=1,
 )
 
+
+# 14. kfail470 Kraid guard (6.0.4, owner-mandated): PanVK
+# FristOneRR's Kraid shader compiler panics compiling a fragment
+# shader with a VK_FORMAT_B10G11R11_UFLOAT_PACK32 color attachment
+# (owner log: fs.55f71f17a25975ca39e75dfbfc7c9d8c, error -13,
+# "Kraid off for this process"). When HP_R11G11B10_RGBA16F=1 --
+# set by android_main only for Mali + effective FristOneRR +
+# DXVK 3.2.1, kill-switch =0 -- remap
+# DXGI_FORMAT_R11G11B10_FLOAT to VK_FORMAT_R16G16B16A16_SFLOAT in
+# DXGIVkFormatTable's constructor, the same RemapColorFormat
+# mechanism upstream uses for A8_UNORM -> R8_UNORM right above the
+# anchor. Alpha swizzle ONE preserves R11G11B10's implicit alpha=1
+# on sampled reads. FormatRaw moves R32_UINT ->
+# R16G16B16A16_UINT so raw/UAV-clear views stay texel-size
+# compatible with the 8-byte image (an R32_UINT view of an
+# RGBA16F image is invalid Vulkan); zero and float UAV clears
+# stay exact, a non-zero ClearUnorderedAccessViewUint bit-pattern
+# clear is the one imperfect case. GetPackedFormatInfo still
+# reports the packed 4-byte format, so CPU-side layouts (initial
+# data, UpdateSubresource staging, Map readback, typed-buffer and
+# vertex-attribute elements) keep the packed 4 B/texel the game
+# supplied. Upstream assumes packed texel size == image texel
+# size (true for its own A8->R8 remap), so the 4->8 B/texel remap
+# needs the companion patches below (review fix, same step):
+# formatsAreBufferCopyCompatible must reject the B10G11R11 <->
+# RGBA16F pair or upload/readback take the hardware copy path and
+# read/write 8 B/texel against 4 B/texel staging buffers
+# (corruption/overrun); rejecting it routes them through the
+# framebuffer/compute conversion paths. Typed-buffer SRV/UAV
+# views and vertex attributes must likewise use the packed
+# format when its element size differs from the remapped color
+# format, or their offsets/sizes double. Cost, accepted: those
+# targets use 8 B/texel instead of 4 (2x memory/bandwidth).
+# Gate off (rc17, 2.6.9, non-Mali) = upstream mapping untouched;
+# the companion patches are inert then (packed == color format
+# element size everywhere upstream remaps).
+replace(
+    "src/dxgi/dxgi_format.cpp",
+    '#include "dxgi_format.h"\n\n#include <array>',
+    '#include "dxgi_format.h"\n\n#include <array>\n#include <cstdlib>',
+)
+replace(
+    "src/dxgi/dxgi_format.cpp",
+    """    if (!CheckImageFormatSupport(device, VK_FORMAT_A8_UNORM_KHR,
+          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+          VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+      Logger::info("DXGI: VK_FORMAT_A8_UNORM_KHR -> VK_FORMAT_R8_UNORM");
+      RemapColorFormat(DXGI_FORMAT_A8_UNORM, VK_FORMAT_R8_UNORM, {
+          VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+          VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R });
+    }
+  }""",
+    """    if (!CheckImageFormatSupport(device, VK_FORMAT_A8_UNORM_KHR,
+          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+          VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+      Logger::info("DXGI: VK_FORMAT_A8_UNORM_KHR -> VK_FORMAT_R8_UNORM");
+      RemapColorFormat(DXGI_FORMAT_A8_UNORM, VK_FORMAT_R8_UNORM, {
+          VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+          VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R });
+    }
+
+    // HP kfail470 Kraid guard (see prepare_321.py step 14): env
+    // gate set by the host only for Mali + FristOneRR + 3.2.1.
+    {
+      const char* hpR11 = std::getenv("HP_R11G11B10_RGBA16F");
+      if (hpR11 && hpR11[0] && hpR11[0] != '0') {
+        Logger::info("DXGI: DXGI_FORMAT_R11G11B10_FLOAT -> VK_FORMAT_R16G16B16A16_SFLOAT (HP_R11G11B10_RGBA16F, Kraid guard)");
+        RemapColorFormat(DXGI_FORMAT_R11G11B10_FLOAT,
+          VK_FORMAT_R16G16B16A16_SFLOAT, {
+            VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+            VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE });
+        m_dxgiFormats[uint32_t(DXGI_FORMAT_R11G11B10_FLOAT)].FormatRaw =
+          VK_FORMAT_R16G16B16A16_UINT;
+      }
+    }
+  }""",
+)
+# 14b. Buffer<->image copies across the remap must convert, not
+# hardware-copy (see step 14 comment). Narrow pair check: every
+# other format pair keeps upstream behaviour exactly.
+replace(
+    "src/dxvk/dxvk_context.cpp",
+    """    // Depth-stencil data is packed differently in client APIs than what
+    // we can do in Vulkan, and these formats cannot be reinterpreted.
+    auto imageFormatInfo = lookupFormatInfo(imageFormat);
+    auto bufferFormatInfo = lookupFormatInfo(bufferFormat);
+
+    return !((imageFormatInfo->aspectMask | bufferFormatInfo->aspectMask) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));""",
+    """    // Depth-stencil data is packed differently in client APIs than what
+    // we can do in Vulkan, and these formats cannot be reinterpreted.
+    auto imageFormatInfo = lookupFormatInfo(imageFormat);
+    auto bufferFormatInfo = lookupFormatInfo(bufferFormat);
+
+    // HP kfail470 guard (prepare_321.py step 14): when the host
+    // remaps R11G11B10_FLOAT images to RGBA16F, the packed buffer
+    // format stays B10G11R11 (4 B/texel vs 8 B/texel image), so a
+    // hardware buffer copy would read/write twice the staging
+    // size. Force the framebuffer/compute conversion paths for
+    // exactly this pair; inert when the remap gate is off.
+    if ((imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT
+        && bufferFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+      || (imageFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        && bufferFormat == VK_FORMAT_R16G16B16A16_SFLOAT))
+      return false;
+
+    return !((imageFormatInfo->aspectMask | bufferFormatInfo->aspectMask) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));""",
+)
+# 14c. Typed-buffer SRV/UAV views and vertex attributes keep the
+# packed element layout when the color format was remapped to a
+# different texel size (step 14 comment). Generic size check:
+# upstream remaps (A8->R8) keep the same element size, so this
+# only fires for the R11G11B10 -> RGBA16F guard.
+for _rel, _first, _num in (
+    ("src/d3d11/d3d11_view_srv.cpp", "bufInfo.FirstElement", "bufInfo.NumElements"),
+    ("src/d3d11/d3d11_view_uav.cpp", "pDesc->Buffer.FirstElement", "pDesc->Buffer.NumElements"),
+):
+    replace(
+        _rel,
+        """        viewInfo.format = pDevice->LookupFormat(pDesc->Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+        
+        const DxvkFormatInfo* formatInfo = lookupFormatInfo(viewInfo.format);
+        viewInfo.offset = formatInfo->elementSize * %s;
+        viewInfo.size = formatInfo->elementSize * %s;""" % (_first, _num),
+        """        viewInfo.format = pDevice->LookupFormat(pDesc->Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+
+        // HP kfail470 guard (prepare_321.py step 14): buffer
+        // elements keep the packed layout the game allocated;
+        // if the color format was remapped to another texel
+        // size (R11G11B10 -> RGBA16F), view the buffer packed.
+        VkFormat hpPackedFormat = pDevice->LookupPackedFormat(pDesc->Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+        if (hpPackedFormat && hpPackedFormat != viewInfo.format
+         && lookupFormatInfo(hpPackedFormat)->elementSize
+              != lookupFormatInfo(viewInfo.format)->elementSize)
+          viewInfo.format = hpPackedFormat;
+
+        const DxvkFormatInfo* formatInfo = lookupFormatInfo(viewInfo.format);
+        viewInfo.offset = formatInfo->elementSize * %s;
+        viewInfo.size = formatInfo->elementSize * %s;""" % (_first, _num),
+    )
+replace(
+    "src/d3d11/d3d11_device.cpp",
+    """        attrib.format   = LookupFormat(pInputElementDescs[i].Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+        attrib.offset   = pInputElementDescs[i].AlignedByteOffset;""",
+    """        attrib.format   = LookupFormat(pInputElementDescs[i].Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+
+        // HP kfail470 guard (prepare_321.py step 14): vertex
+        // elements keep the packed layout in the game's buffer;
+        // if the color format was remapped to another texel
+        // size (R11G11B10 -> RGBA16F), read them packed.
+        VkFormat hpPackedFormat = LookupPackedFormat(pInputElementDescs[i].Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
+        if (hpPackedFormat && hpPackedFormat != attrib.format
+         && lookupFormatInfo(hpPackedFormat)->elementSize
+              != lookupFormatInfo(attrib.format)->elementSize)
+          attrib.format = hpPackedFormat;
+
+        attrib.offset   = pInputElementDescs[i].AlignedByteOffset;""",
+)
+
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE
 # as the pipeline cache (same guard as prepare_269.py).
 _unwired = []

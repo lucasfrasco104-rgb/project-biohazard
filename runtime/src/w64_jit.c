@@ -92,6 +92,7 @@ extern int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn);
 extern uint64_t w64_qpc(void);
 extern uint32_t w64_ucrt_rand_fast(void);
 extern void w64_cs_enter_fast(uint64_t cs);
+extern int w64_user32_peek_empty_fast(void);
 extern int w64_cs_tryenter_fast(uint64_t cs);
 extern uint64_t w64_fls_get_fast(uint32_t i);
 extern int w64_fls_set_fast(uint32_t i, uint64_t v);
@@ -320,6 +321,12 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     case W64_HLE_FAST_FLS_GET:     sc->r[0] = w64_fls_get_fast((uint32_t)sc->r[1]); break;
     case W64_HLE_FAST_FLS_SET:     sc->r[0] = (uint64_t)w64_fls_set_fast((uint32_t)sc->r[1], sc->r[2]); break;
     case W64_HLE_FAST_TRY_ENTER_CS: sc->r[0] = (uint64_t)w64_cs_tryenter_fast(sc->r[1]); break;
+    case W64_HLE_FAST_PEEK_MSG:
+        /* Empty queue only: any message/quit/timer/host-pump doubt
+         * falls through to the full HLE dispatch (return 0). */
+        if (!w64_user32_peek_empty_fast()) return 0;
+        sc->r[0] = 0;
+        break;
     case W64_HLE_FAST_QPC:
         if (__builtin_expect(&g_w64_paused && g_w64_paused, 0))
             usleep(2000);

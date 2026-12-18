@@ -27,16 +27,23 @@ import java.util.zip.ZipInputStream;
 /**
  * Manages user-imported custom Vulkan drivers (standard Adrenotools .zip with meta.json + .so,
  * or raw .so files) stored inside app-private filesDir/drivers/, plus the bundled
- * PanVK faux123 default driver (see ensureBundledPanVk).
+ * PanVK drivers: FristOneRR v4.0.1 (Auto default on Mali since 6.0.4) and
+ * faux123 rc17 (automatic fallback + explicit option).
  */
 final class VulkanDriverManager {
-    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | bundled:fristonerr-v4.0.1 | custom:<id>
-    /** Explicit opt-in mode for the bundled FristOneRR PanVK test
-     *  driver below. Never the default: auto/Mali stays faux123 rc17. */
+    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | custom:<id>
+    /** Explicit mode for the bundled FristOneRR PanVK driver below.
+     *  Since 6.0.4 it is also what Auto resolves to on Mali (with
+     *  faux123 rc17 as automatic fallback); the explicit mode pins
+     *  it even when an imported driver exists. */
     static final String MODE_BUNDLED_FRIST = "bundled:fristonerr-v4.0.1";
+    /** Explicit mode for the bundled faux123 rc17 driver: the
+     *  pre-6.0.4 Mali default, kept selectable and as the Auto /
+     *  FristOneRR fallback. */
+    static final String MODE_BUNDLED_RC17 = "bundled:panvk-faux123-rc17";
     private static final String META_FILE = "driver_info.json";
 
-    /* Bundled default driver: PanVK faux123 universal v2.0.0-rc17 (Mesa
+    /* Bundled fallback driver: PanVK faux123 universal v2.0.0-rc17 (Mesa
      * 26.3.0-devel, meta.json minApi 29, Mali G52/G57/G610/G615/G710/G77),
      * the exact .adpkg the owner supplied. It ships as base64 asset parts
      * (the project's pattern for embedded binaries: audit_clean_tree
@@ -44,9 +51,9 @@ final class VulkanDriverManager {
      * stable upstream URL for rc17 to fetch in CI) and is extracted once
      * into filesDir/drivers_bundled/, OUTSIDE driversRoot, so it never
      * appears as an imported driver and can never shadow one: in auto
-     * mode on Mali the native chain is imported > bundled > System, so
-     * it is the default with no imported driver and the fallback when
-     * an imported driver fails to load/probe. Explicit
+     * mode on Mali the native chain is imported > FristOneRR > this
+     * rc17 > System, so it is the fallback when the primary fails to
+     * load/probe (or lacks the DXVK 3.2.1 requirements). Explicit
      * system/turnip/custom selections never reach it. Extraction
      * verifies the library sha256 pinned below before the driver is
      * handed to native code. */
@@ -61,19 +68,20 @@ final class VulkanDriverManager {
             "panvk_rc17.adpkg.zip.b64.part03", "panvk_rc17.adpkg.zip.b64.part04",
             "panvk_rc17.adpkg.zip.b64.part05" };
 
-    /* Bundled OPTIONAL test driver: PanVK FristOneRR v4.0.1 (Mesa
+    /* Bundled DEFAULT driver (6.0.4): PanVK FristOneRR v4.0.1 (Mesa
      * 27.0.0 per its meta.json, minApi 28, author FristOneRR), the
      * exact .zip the owner supplied (sha256
      * d047e424f2a12662e35e74d8c6c680756b6dafe163107ab9485e303be743f4a5).
      * Same base64-asset-parts pattern as rc17; its LICENSE-Mesa.txt
      * (MIT, Mesa + FristOneRR) is extracted next to the library.
      * History, honestly: earlier FristOneRR builds did NOT work on
-     * the owner's phone; this one is bundled only as an explicit
-     * launcher option for his test, with no promise. It is extracted
-     * only when selected, lives outside driversRoot like rc17, and
-     * never participates in the auto chain (imported > rc17 >
-     * System): explicit selection wins, auto is untouched. */
-    static final String BUNDLED_FRIST_NAME = "PanVK FristOneRR v4.0.1 (Mesa 27.0.0, bundled test)";
+     * the owner's phone; this v4.0.1 proved itself in his 6.0.3
+     * session (DXVK 3.2.1 + FristOneRR, ~5.7 min gameplay, no
+     * crash), so on his order it became the Auto default on Mali
+     * in 6.0.4, with rc17 as automatic fallback if it fails to
+     * load/probe or lacks the DXVK 3.2.1 requirements. It lives
+     * outside driversRoot like rc17. */
+    static final String BUNDLED_FRIST_NAME = "PanVK FristOneRR v4.0.1 (Mesa 27.0.0, bundled)";
     private static final String BUNDLED_FRIST_ID = "panvk-fristonerr-v4.0.1";
     private static final long BUNDLED_FRIST_LIB_BYTES = 30216920L;
     private static final String BUNDLED_FRIST_LIB_SHA256 =
@@ -84,7 +92,7 @@ final class VulkanDriverManager {
             "panvk_frist401.adpkg.zip.b64.part05", "panvk_frist401.adpkg.zip.b64.part06",
             "panvk_frist401.adpkg.zip.b64.part07" };
 
-    /** One bundled driver package (rc17 default or FristOneRR test). */
+    /** One bundled driver package (FristOneRR default or rc17 fallback). */
     private static final class BundledSpec {
         final String id, name, lib, sha256, logTag;
         final long libBytes;

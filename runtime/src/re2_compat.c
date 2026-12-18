@@ -1679,6 +1679,36 @@ static uint64_t mf_fnv1a64_update(uint64_t h, const uint8_t *p, size_t n)
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h;
 }
+/* Consolidated missing-MP4 list for batch conversion by the owner.
+ * Diagnostic only: playback path unchanged (shim fallback). One line
+ * per unique hash16 name, appended to <userdir>/videos_mp4_faltantes.txt
+ * (outside videos_mp4/ so it is never mistaken for an override).
+ * Dedup is in-memory per session, capped at 64 names; beyond the cap
+ * nothing more is appended. Kill-switch HP_MF_MISSING_LIST=0.
+ * mf can be entered from more than one guest thread, so the dedup
+ * table and the append are serialized by g_mf_missing_mu. */
+static pthread_mutex_t g_mf_missing_mu = PTHREAD_MUTEX_INITIALIZER;
+static void mf_note_missing_mp4(const char *name, uint64_t stream_size)
+{
+    const char *kill = getenv("HP_MF_MISSING_LIST");
+    if (kill && strcmp(kill, "0") == 0) return;
+    if (!w64_userdir[0]) return;
+    static char seen[64][40];
+    static int nseen;
+    pthread_mutex_lock(&g_mf_missing_mu);
+    for (int i = 0; i < nseen; i++)
+        if (strcmp(seen[i], name) == 0) { pthread_mutex_unlock(&g_mf_missing_mu); return; }
+    if (nseen >= 64) { pthread_mutex_unlock(&g_mf_missing_mu); return; }
+    snprintf(seen[nseen++], sizeof seen[0], "%s", name);
+    char path[1400];
+    snprintf(path, sizeof path, "%s/videos_mp4_faltantes.txt", w64_userdir);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s size=%llu\n", name, (unsigned long long)stream_size);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_mf_missing_mu);
+}
 static mf_vid_t *mf_try_mp4_override(uint64_t hash, uint64_t stream_size, void *reader_ptr)
 {
     const char *kill = getenv("HP_MF_MP4_OVERRIDE");
@@ -1713,6 +1743,7 @@ static mf_vid_t *mf_try_mp4_override(uint64_t hash, uint64_t stream_size, void *
         w64_log("[mf-codec] reader %p: MP4 override %s failed to decode, shim fallback", reader_ptr, names[i]);
         return NULL;
     }
+    mf_note_missing_mp4(names[0], stream_size);
     w64_log("[mf-codec] reader %p: MP4 override miss (place conversion at user/videos_mp4/%s), shim fallback",
             reader_ptr, names[0]);
     return NULL;

@@ -37,11 +37,12 @@ public class TestMaliPreset {
 
         // The winning combination the one-tap preset writes:
         // low / 540 (=960 wide) / full (=960x432 on 2400x1080) /
-        // interlaced on / DXVK 2.6.9 / gpl_async (GPL forced off
-        // natively on Mali) / TBDR on / 30 FPS / 2 shader threads /
+        // interlaced on / DXVK 3.2.1 (6.0.4 definitive; 2.6.9 is
+        // the fallback) / gpl_async (GPL forced off natively on
+        // Mali) / TBDR on / 30 FPS / 3 shader threads /
         // VRAM 1800 / HUD on / res-idx fix on.
-        Object[] mali = { "low", "540", "full", "on", "2.6.9",
-                "gpl_async", true, 30, "2", "1800", true, true };
+        Object[] mali = { "low", "540", "full", "on", "3.2.1",
+                "gpl_async", true, 30, "3", "1800", true, true };
         check("exact Mali combo matches",
                 matchesMali.invoke(null, mali), true);
 
@@ -111,7 +112,8 @@ public class TestMaliPreset {
         check("VRAM_MB is 1800", field(cls, "VRAM_MB"), "1800");
         check("RES is 540 (960 wide)", field(cls, "RES"), "540");
         check("FPS is 30", field(cls, "FPS"), 30);
-        check("DXVK_VER is 2.6.9", field(cls, "DXVK_VER"), "2.6.9");
+        check("DXVK_VER is 3.2.1", field(cls, "DXVK_VER"), "3.2.1");
+        check("SHADER_THREADS is 3", field(cls, "SHADER_THREADS"), "3");
         check("INTERLACED is on", field(cls, "INTERLACED"), "on");
         check("TBDR_SAFE is true", field(cls, "TBDR_SAFE"), true);
         check("FPS_HUD is true", field(cls, "FPS_HUD"), true);

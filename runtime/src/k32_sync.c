@@ -1586,13 +1586,33 @@ typedef struct {
     int active;
 } dynp_ent_t;
 static dynp_ent_t g_dynp[DYNP_MAX];
+/* Overflow registry: workers beyond DYNP_MAX stay tracked here so a
+ * later cap tightening (present-submit landing worse than game-main)
+ * is re-applied to them by the dynprio sweep too, not only to the
+ * first DYNP_MAX. Same entry shape/locking as g_dynp. */
+#define DYNP_OVERFLOW_MAX 128
+static dynp_ent_t g_dynp_overflow[DYNP_OVERFLOW_MAX];
 static pid_t g_dynp_protected[8];
+/* HP_TOPO_ADAPT: nice achieved by each protected thread
+ * (game-main/present-submit ladder, core.c), recorded at
+ * protect-self time. While the adapt session is on this is the
+ * value re-applied on the protected path, immune to guest
+ * SetThreadPriority overwriting the -12 hierarchy. Unused with
+ * the toggle off. 1000 = not recorded. */
+static int g_dynp_protected_nice[8] = { 1000, 1000, 1000, 1000,
+                                        1000, 1000, 1000, 1000 };
 static pthread_mutex_t g_dynp_mu = PTHREAD_MUTEX_INITIALIZER;
 static hp_dynp_t g_dynp_machine;
 static int g_dynp_cfg = -1;        /* -1 unknown, else enum hp_dynp_mode */
 static int g_dynp_delta = HP_DYNP_DELTA_DEFAULT;
 static int g_dynp_logged;
 static int g_dynp_sweep_failed_logged;   /* under g_dynp_mu */
+/* 6.0.4 worker nice boost: set under g_dynp_mu on the first
+ * EPERM/EACCES applying nice -8 (unprivileged negative nice can be
+ * denied); afterwards targets fall back to the exact guest base
+ * and no further boost attempt is made. */
+static int g_worker_boost_denied;        /* under g_dynp_mu */
+static int g_worker_boost_logged;        /* under g_dynp_mu */
 
 static void dynp_cfg_init(void)
 {
@@ -1625,6 +1645,36 @@ static int dynp_is_protected_locked(pid_t ktid)
         if (g_dynp_protected[i] == ktid) return 1;
     return 0;
 }
+static int dynp_protected_nice_locked(pid_t ktid)
+{
+    for (int i = 0; i < 8; i++)
+        if (g_dynp_protected[i] == ktid)
+            return g_dynp_protected_nice[i] != 1000
+                ? g_dynp_protected_nice[i]
+                : HP_TOPO_ADAPT_MAIN_NICE;
+    return HP_TOPO_ADAPT_MAIN_NICE;
+}
+/* Worker nice target: 6.0.4 boost, plus the HP_TOPO_ADAPT cap
+ * while the adapt session is on (NO_CAP when off, so the default
+ * target is bit-identical). capped base = guest base held at the
+ * cap, used as the EPERM fallback so a denied boost can never
+ * land a TIME_CRITICAL worker below the cap. */
+static int worker_want_nice(int base_nice)
+{
+    return hp_worker_nice_adapt(base_nice, getenv("HP_WORKER_BOOST"),
+                                w64_topo_adapt_worker_cap());
+}
+static int worker_capped_base(int base_nice)
+{
+    return hp_worker_nice_adapt(base_nice, "0",
+                                w64_topo_adapt_worker_cap());
+}
+static int ktid_nice_now(pid_t ktid)
+{
+    errno = 0;
+    int v = getpriority(PRIO_PROCESS, (id_t)ktid);
+    return (v == -1 && errno != 0) ? 20 : v;
+}
 /* Nice to apply to an entry right now, given machine state. In the
  * default protect-only mode this is always the exact base nice, so
  * spawn / SetThreadPriority / protect / phase-note sweep can never
@@ -1632,12 +1682,26 @@ static int dynp_is_protected_locked(pid_t ktid)
 static int dynp_applied_for_locked(const dynp_ent_t *e)
 {
     /* g_dynp_cfg is already parsed: every registry caller checked
-     * dynp_enabled() first, so no pthread_once under g_dynp_mu. */
-    if (g_dynp_cfg != HP_DYNP_MODE_DEMOTE) return e->base_nice;
-    if (g_dynp_machine.state != HP_DYNP_DEMOTED) return e->base_nice;
-    if (dynp_is_protected_locked(e->ktid)) return e->base_nice;
+     * dynp_enabled() first, so no pthread_once under g_dynp_mu.
+     * Protect-only (default): guest base boosted to nice -8 for
+     * normal-or-above workers (hp_worker_nice, HP_WORKER_BOOST=0
+     * kill-switch, permission denial falls back to base). Demote
+     * bisect mode keeps its exact previous base-based targets. */
+    /* HP_TOPO_ADAPT protected path: a registered game-main/
+     * present-submit entry keeps its achieved ladder nice; guest
+     * SetThreadPriority (recorded as base) never overwrites it
+     * while the adapt session is on. */
+    if (w64_topo_adapt_session_on() && dynp_is_protected_locked(e->ktid))
+        return dynp_protected_nice_locked(e->ktid);
+    if (g_dynp_cfg != HP_DYNP_MODE_DEMOTE)
+        return g_worker_boost_denied ? worker_capped_base(e->base_nice)
+            : worker_want_nice(e->base_nice);
+    if (g_dynp_machine.state != HP_DYNP_DEMOTED)
+        return worker_capped_base(e->base_nice);
+    if (dynp_is_protected_locked(e->ktid))
+        return worker_capped_base(e->base_nice);
     int t = hp_dynp_target_nice(e->base_nice, g_dynp_delta);
-    return t == HP_DYNP_PROTECTED ? e->base_nice : t;
+    return worker_capped_base(t == HP_DYNP_PROTECTED ? e->base_nice : t);
 }
 /* Apply `want` to a tracked entry. Caller holds g_dynp_mu (see the
  * locking invariant above). applied_nice moves only on success; on
@@ -1645,10 +1709,37 @@ static int dynp_applied_for_locked(const dynp_ent_t *e)
  * reused by an unrelated thread. */
 static void dynp_apply_locked(dynp_ent_t *e, int want)
 {
-    if (setpriority(PRIO_PROCESS, (id_t)e->ktid, want) == 0)
+    if (setpriority(PRIO_PROCESS, (id_t)e->ktid, want) == 0) {
         e->applied_nice = want;
-    else if (errno == ESRCH)
-        e->active = 0;
+        if ((want < e->base_nice || w64_topo_adapt_session_on())
+                && !g_worker_boost_logged) {
+            g_worker_boost_logged = 1;
+            int cap = w64_topo_adapt_worker_cap();
+            char cap_buf[16];
+            if (cap == HP_TOPO_ADAPT_NO_CAP) snprintf(cap_buf, sizeof cap_buf, "none");
+            else snprintf(cap_buf, sizeof cap_buf, "%d", cap);
+            w64_log("[worker-boost] guest workers adapt=%s nice=%d nice_achieved=%d worker_cap=%s (base %d, mask %s via HP_TOPO; HP_WORKER_BOOST=0 disables boost, cap vale com adapt ligado)",
+                    w64_topo_adapt_session_on() ? "on" : "off",
+                    want, ktid_nice_now(e->ktid), cap_buf,
+                    e->base_nice,
+                    w64_topo_adapt_session_on() ? "workers|big" : "0x3c");
+        }
+        return;
+    }
+    if (errno == ESRCH) { e->active = 0; return; }
+    if (want < e->base_nice && (errno == EPERM || errno == EACCES)) {
+        /* Negative nice denied: disable boost process-wide, log
+         * once, and apply the exact guest base instead. Never
+         * crash, never retry the denied boost per worker. */
+        if (!g_worker_boost_denied) {
+            g_worker_boost_denied = 1;
+            w64_log("[worker-boost] setpriority(%d) denied errno=%d; boost disabled for process, workers keep guest base nice",
+                    want, errno);
+        }
+        int fb = worker_capped_base(e->base_nice);
+        if (setpriority(PRIO_PROCESS, (id_t)e->ktid, fb) == 0)
+            e->applied_nice = fb;
+    }
 }
 /* Register a guest worker and apply its current nice (covers
  * spawn-while-demoted and inherited demoted nice from a demoted
@@ -1666,6 +1757,12 @@ static void dynp_register_and_apply(pid_t ktid, int base_nice)
         if (g_dynp[i].active && g_dynp[i].ktid == ktid) { slot = &g_dynp[i]; fresh = 0; break; }
         if (!slot && !g_dynp[i].active) slot = &g_dynp[i];
     }
+    if (!slot) {
+        for (int i = 0; i < DYNP_OVERFLOW_MAX; i++) {
+            if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid == ktid) { slot = &g_dynp_overflow[i]; fresh = 0; break; }
+            if (!slot && !g_dynp_overflow[i].active) slot = &g_dynp_overflow[i];
+        }
+    }
     if (slot) {
         slot->ktid = ktid;
         slot->base_nice = base_nice;
@@ -1673,15 +1770,27 @@ static void dynp_register_and_apply(pid_t ktid, int base_nice)
         if (fresh) slot->applied_nice = DYNP_APPLIED_UNKNOWN;
         dynp_apply_locked(slot, dynp_applied_for_locked(slot));
     } else {
-        setpriority(PRIO_PROCESS, (id_t)ktid, base_nice);
+        int want = g_worker_boost_denied ? worker_capped_base(base_nice)
+            : worker_want_nice(base_nice);
+        if (setpriority(PRIO_PROCESS, (id_t)ktid, want) != 0
+                && want < base_nice && (errno == EPERM || errno == EACCES)) {
+            if (!g_worker_boost_denied) {
+                g_worker_boost_denied = 1;
+                w64_log("[worker-boost] setpriority(%d) denied errno=%d; boost disabled for process, workers keep guest base nice (adapt cap still applies)",
+                        want, errno);
+            }
+            setpriority(PRIO_PROCESS, (id_t)ktid, worker_capped_base(base_nice));
+        }
     }
     /* HP_UCLAMP=1 (hp_sched.h item 3): sched_util_min on the worker,
      * applied under g_dynp_mu with the nice apply above so it cannot
      * race a restore. Best-effort: Android may deny uclamp to apps. */
     {
         static int uclamp_logged;
-        int umin = hp_sched_uclamp_min(getenv("HP_UCLAMP"),
-                                       getenv("HP_UCLAMP_MIN"));
+        static int uclamp_disabled; /* first EPERM/EACCES/EINVAL */
+        int umin = uclamp_disabled ? -1
+            : hp_sched_uclamp_min(getenv("HP_UCLAMP"),
+                                  getenv("HP_UCLAMP_MIN"));
         if (umin >= 0) {
             struct hp_sched_attr {
                 uint32_t size, policy;
@@ -1695,7 +1804,15 @@ static void dynp_register_and_apply(pid_t ktid, int base_nice)
             attr.size = sizeof attr;
             attr.policy = 0; /* SCHED_OTHER */
             attr.flags = 0x20; /* SCHED_FLAG_UTIL_CLAMP_MIN */
-            attr.nice = base_nice;
+            /* sched_setattr also applies attr.nice for SCHED_OTHER:
+             * it must be the capped/boosted target, never the raw
+             * guest base (a TIME_CRITICAL base would undo the
+             * HP_TOPO_ADAPT cap and the registry would believe the
+             * capped value was still applied). */
+            attr.nice = slot ? dynp_applied_for_locked(slot)
+                        : (g_worker_boost_denied
+                               ? worker_capped_base(base_nice)
+                               : worker_want_nice(base_nice));
             attr.util_min = (uint32_t)umin;
             attr.util_max = 1024;
 #ifdef SYS_sched_setattr
@@ -1703,25 +1820,42 @@ static void dynp_register_and_apply(pid_t ktid, int base_nice)
 #else
             long rc = -1; errno = ENOSYS;
 #endif
+            if (rc != 0 && (errno == EPERM || errno == EACCES || errno == EINVAL))
+                uclamp_disabled = 1;
             if (!uclamp_logged) {
                 uclamp_logged = 1;
-                w64_log("[uclamp] workers util_min=%d first_apply rc=%ld errno=%d (HP_UCLAMP=1; failure = unclamped, execution continues)",
-                        umin, rc, rc ? errno : 0);
+                w64_log("[uclamp] workers util_min=%d first_apply rc=%ld errno=%d (HP_UCLAMP=1; failure = unclamped%s, execution continues)",
+                        umin, rc, rc ? errno : 0,
+                        uclamp_disabled ? ", uclamp disabled for process" : "");
             }
         }
     }
     pthread_mutex_unlock(&g_dynp_mu);
     if (!slot) {
         static int warned;
-        if (!warned) { warned = 1; w64_log("[dynprio] registry full (%d), extra workers untracked", DYNP_MAX); }
+        if (!warned) { warned = 1; w64_log("[dynprio] registry+overflow full (%d+%d), extra workers untracked", DYNP_MAX, DYNP_OVERFLOW_MAX); }
     }
 }
 static void dynp_unregister(pid_t ktid)
 {
-    if (!dynp_enabled()) return;
+    /* Runs before exit is published (thread_main), so the ktid
+     * cannot have been reused yet. Also drop any protected marking:
+     * a present-submit thread that exits must not leave a stale
+     * protected slot that a later worker reusing the ktid would
+     * inherit (under HP_TOPO_ADAPT that meant nice -12 uncapped).
+     * Protected cleanup runs even with HP_DYNPRIO=0, where
+     * protect-self still marks when adapt is requested. */
     pthread_mutex_lock(&g_dynp_mu);
     for (int i = 0; i < DYNP_MAX; i++)
         if (g_dynp[i].active && g_dynp[i].ktid == ktid) g_dynp[i].active = 0;
+    for (int i = 0; i < DYNP_OVERFLOW_MAX; i++)
+        if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid == ktid)
+            g_dynp_overflow[i].active = 0;
+    for (int i = 0; i < 8; i++)
+        if (g_dynp_protected[i] == ktid) {
+            g_dynp_protected[i] = 0;
+            g_dynp_protected_nice[i] = 1000;
+        }
     pthread_mutex_unlock(&g_dynp_mu);
 }
 /* Guest SetThreadPriority: record the new base and apply the nice for
@@ -1735,16 +1869,70 @@ static void dynp_unregister(pid_t ktid)
  * HP_DYNPRIO=0 this is exactly the old direct setpriority. */
 static void dynp_set_base_and_apply(pid_t ktid, int base_nice)
 {
-    if (!dynp_enabled()) { setpriority(PRIO_PROCESS, (id_t)ktid, base_nice); return; }
+    /* HP_TOPO_ADAPT protected path, checked before the registry
+     * branches (and before the HP_DYNPRIO=0 direct path): guest
+     * SetThreadPriority on game-main/present-submit must not
+     * overwrite the achieved ladder nice while the adapt session
+     * is on -- that would silently break the hierarchy the spill
+     * depends on. The guest base is still recorded on a tracked
+     * entry, and protect-only sweep keeps re-applying the stored
+     * value. With adapt off this block never runs. */
+    if (w64_topo_adapt_session_on()) {
+        pthread_mutex_lock(&g_dynp_mu);
+        if (dynp_is_protected_locked(ktid)) {
+            int want = dynp_protected_nice_locked(ktid);
+            dynp_ent_t *pent = NULL;
+            for (int i = 0; i < DYNP_MAX && !pent; i++)
+                if (g_dynp[i].active && g_dynp[i].ktid == ktid) pent = &g_dynp[i];
+            for (int i = 0; i < DYNP_OVERFLOW_MAX && !pent; i++)
+                if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid == ktid) pent = &g_dynp_overflow[i];
+            if (pent) {
+                pent->base_nice = base_nice;
+                dynp_apply_locked(pent, want);
+            }
+            if (ktid_nice_now(ktid) != want)
+                setpriority(PRIO_PROCESS, (id_t)ktid, want);
+            static int adapt_protect_logged;
+            int log_it = !adapt_protect_logged;
+            adapt_protect_logged = 1;
+            int achieved = ktid_nice_now(ktid);
+            pthread_mutex_unlock(&g_dynp_mu);
+            if (log_it)
+                w64_log("[dynprio] protected ktid=%d adapt=on guest SetThreadPriority base=%d ignored, nice_achieved=%d (hierarquia HP_TOPO_ADAPT)",
+                        (int)ktid, base_nice, achieved);
+            return;
+        }
+        pthread_mutex_unlock(&g_dynp_mu);
+    }
+    if (!dynp_enabled()) {
+        int want = worker_want_nice(base_nice);
+        if (setpriority(PRIO_PROCESS, (id_t)ktid, want) != 0
+                && want < base_nice && (errno == EPERM || errno == EACCES))
+            setpriority(PRIO_PROCESS, (id_t)ktid, worker_capped_base(base_nice));
+        return;
+    }
     pthread_mutex_lock(&g_dynp_mu);
     dynp_ent_t *ent = NULL;
     for (int i = 0; i < DYNP_MAX; i++)
         if (g_dynp[i].active && g_dynp[i].ktid == ktid) { ent = &g_dynp[i]; break; }
+    if (!ent)
+        for (int i = 0; i < DYNP_OVERFLOW_MAX; i++)
+            if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid == ktid) { ent = &g_dynp_overflow[i]; break; }
     if (ent) {
         ent->base_nice = base_nice;
         dynp_apply_locked(ent, dynp_applied_for_locked(ent));
     } else {
-        setpriority(PRIO_PROCESS, (id_t)ktid, base_nice);
+        int want = g_worker_boost_denied ? worker_capped_base(base_nice)
+            : worker_want_nice(base_nice);
+        if (setpriority(PRIO_PROCESS, (id_t)ktid, want) != 0
+                && want < base_nice && (errno == EPERM || errno == EACCES)) {
+            if (!g_worker_boost_denied) {
+                g_worker_boost_denied = 1;
+                w64_log("[worker-boost] setpriority(%d) denied errno=%d; boost disabled for process, workers keep guest base nice (adapt cap still applies)",
+                        want, errno);
+            }
+            setpriority(PRIO_PROCESS, (id_t)ktid, worker_capped_base(base_nice));
+        }
     }
     pthread_mutex_unlock(&g_dynp_mu);
 }
@@ -1752,25 +1940,53 @@ static void dynp_set_base_and_apply(pid_t ktid, int base_nice)
  * demoted, even if it is also a registered guest worker. */
 void w64_dynprio_protect_self(const char *role)
 {
-    if (!dynp_enabled()) return;
+    /* HP_TOPO_ADAPT needs the protected marking (and the achieved
+     * nice recorded below) even with HP_DYNPRIO=0, or guest
+     * SetThreadPriority could overwrite the ladder nice through
+     * the direct path. Adapt off + dynprio off = old early return. */
+    if (!dynp_enabled() && !w64_topo_adapt_requested()) return;
     pid_t ktid = (pid_t)syscall(SYS_gettid);
-    pthread_mutex_lock(&g_dynp_mu);
-    if (!dynp_is_protected_locked(ktid)) {
-        for (int i = 0; i < 8; i++)
-            if (!g_dynp_protected[i]) { g_dynp_protected[i] = ktid; break; }
+    int self_nice = ktid_nice_now(ktid);
+    /* Under an active adapt session record the ladder-achieved
+     * nice, not the current one: a guest SetThreadPriority between
+     * the present ladder and this marking would otherwise be
+     * recorded as the hierarchy value and re-applied forever. */
+    if (w64_topo_adapt_session_on()) {
+        int achieved = w64_topo_adapt_achieved_for(role);
+        if (achieved != 1000) self_nice = achieved;
     }
+    pthread_mutex_lock(&g_dynp_mu);
+    int slot = -1;
+    for (int i = 0; i < 8; i++)
+        if (g_dynp_protected[i] == ktid) { slot = i; break; }
+    if (slot < 0)
+        for (int i = 0; i < 8; i++)
+            if (!g_dynp_protected[i]) { g_dynp_protected[i] = ktid; slot = i; break; }
+    if (slot >= 0) g_dynp_protected_nice[slot] = self_nice;
     /* If it was already demoted as a worker, restore it now -- under
      * the lock, so a concurrent SetThreadPriority/transition cannot
      * be overwritten by a stale restore value. On apply failure
      * applied_nice stays demoted and the next transition retries
      * (protected entries want base). */
-    for (int i = 0; i < DYNP_MAX; i++)
-        if (g_dynp[i].active && g_dynp[i].ktid == ktid &&
-            g_dynp[i].applied_nice != g_dynp[i].base_nice)
-            dynp_apply_locked(&g_dynp[i], g_dynp[i].base_nice);
+    if (dynp_enabled()) {
+        for (int i = 0; i < DYNP_MAX; i++)
+            if (g_dynp[i].active && g_dynp[i].ktid == ktid &&
+                g_dynp[i].applied_nice != dynp_applied_for_locked(&g_dynp[i]))
+                dynp_apply_locked(&g_dynp[i], dynp_applied_for_locked(&g_dynp[i]));
+        for (int i = 0; i < DYNP_OVERFLOW_MAX; i++)
+            if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid == ktid &&
+                g_dynp_overflow[i].applied_nice != dynp_applied_for_locked(&g_dynp_overflow[i]))
+                dynp_apply_locked(&g_dynp_overflow[i], dynp_applied_for_locked(&g_dynp_overflow[i]));
+    }
+    /* Restore the ladder nice if a guest SetThreadPriority landed
+     * before the marking (no registry entry needed for this). */
+    if (w64_topo_adapt_session_on() && ktid_nice_now(ktid) != self_nice)
+        setpriority(PRIO_PROCESS, (id_t)ktid, self_nice);
     pthread_mutex_unlock(&g_dynp_mu);
-    w64_log("[dynprio] protected role=%s ktid=%d demote=%s", role,
-            (int)ktid, dynp_demote_enabled() ? "on(bisect)" : "off");
+    w64_log("[dynprio] protected role=%s ktid=%d adapt=%s nice_achieved=%d demote=%s", role,
+            (int)ktid, w64_topo_adapt_session_on() ? "on" : "off",
+            ktid_nice_now(ktid),
+            dynp_demote_enabled() ? "on(bisect)" : "off");
 }
 /* HP_ADPF_MULTI=1 snapshot (hp_sched.h): protected threads first
  * (game-main/present-submit), then active guest workers, deduped and
@@ -1816,20 +2032,22 @@ void w64_dynprio_note(unsigned long long presents, int paused)
         pthread_mutex_lock(&g_dynp_mu);
         int log_first = !g_dynp_logged;
         g_dynp_logged = 1;
-        for (int i = 0; i < DYNP_MAX; i++) {
-            if (!g_dynp[i].active) continue;
-            workers++;
-            if (g_dynp[i].base_nice < 0 ||
-                dynp_is_protected_locked(g_dynp[i].ktid)) protected_n++;
-            if (g_dynp[i].applied_nice == g_dynp[i].base_nice) continue;
-            if (setpriority(PRIO_PROCESS, (id_t)g_dynp[i].ktid,
-                            g_dynp[i].base_nice) == 0) {
-                g_dynp[i].applied_nice = g_dynp[i].base_nice;
-                restored++;
-            } else if (errno == ESRCH) {
-                g_dynp[i].active = 0;   /* thread already gone */
-            } else {
-                failed++;   /* applied stays stale: next note retries */
+        for (int pass = 0; pass < 2; pass++) {
+            dynp_ent_t *reg = pass ? g_dynp_overflow : g_dynp;
+            int nreg = pass ? DYNP_OVERFLOW_MAX : DYNP_MAX;
+            for (int i = 0; i < nreg; i++) {
+                if (!reg[i].active) continue;
+                workers++;
+                if (reg[i].base_nice < 0 ||
+                    dynp_is_protected_locked(reg[i].ktid)) protected_n++;
+                int want = dynp_applied_for_locked(&reg[i]);
+                if (reg[i].applied_nice == want) continue;
+                /* dynp_apply_locked handles ESRCH + boost denial. */
+                int before = reg[i].applied_nice;
+                dynp_apply_locked(&reg[i], want);
+                if (!reg[i].active) continue;
+                if (reg[i].applied_nice != before) restored++;
+                else failed++;   /* applied stays stale: next note retries */
             }
         }
         int log_sweep = restored > 0 ||
@@ -1854,22 +2072,31 @@ void w64_dynprio_note(unsigned long long presents, int paused)
     uint32_t fps_x10 = g_dynp_machine.fps_x10;
     uint64_t demotes = g_dynp_machine.demotes, reliefs = g_dynp_machine.reliefs;
     uint64_t demoted_ms = g_dynp_machine.demoted_total_ms;
-    if (action != HP_DYNP_NONE) {
-        for (int i = 0; i < DYNP_MAX; i++) {
-            if (!g_dynp[i].active) continue;
-            workers++;
-            int want = dynp_applied_for_locked(&g_dynp[i]);
-            if (want != g_dynp[i].base_nice) demoted++;
-            else if (g_dynp[i].base_nice < 0 ||
-                     dynp_is_protected_locked(g_dynp[i].ktid)) protected_n++;
-            if (want == g_dynp[i].applied_nice) continue;
-            if (setpriority(PRIO_PROCESS, (id_t)g_dynp[i].ktid, want) == 0) {
-                g_dynp[i].applied_nice = want;
-                changed++;
-            } else if (errno == ESRCH) {
-                g_dynp[i].active = 0;   /* thread already gone */
-            } else {
-                failed++;
+    /* Sweep on a demote/restore transition, and also on every note
+     * while HP_TOPO_ADAPT is on: a present-submit landing worse
+     * than game-main tightens the worker cap between transitions,
+     * and workers must not stay below the new cap until the next
+     * demote state change. */
+    if (action != HP_DYNP_NONE || w64_topo_adapt_session_on()) {
+        for (int pass = 0; pass < 2; pass++) {
+            dynp_ent_t *reg = pass ? g_dynp_overflow : g_dynp;
+            int nreg = pass ? DYNP_OVERFLOW_MAX : DYNP_MAX;
+            for (int i = 0; i < nreg; i++) {
+                if (!reg[i].active) continue;
+                workers++;
+                int want = dynp_applied_for_locked(&reg[i]);
+                if (want != reg[i].base_nice) demoted++;
+                else if (reg[i].base_nice < 0 ||
+                         dynp_is_protected_locked(reg[i].ktid)) protected_n++;
+                if (want == reg[i].applied_nice) continue;
+                if (setpriority(PRIO_PROCESS, (id_t)reg[i].ktid, want) == 0) {
+                    reg[i].applied_nice = want;
+                    changed++;
+                } else if (errno == ESRCH) {
+                    reg[i].active = 0;   /* thread already gone */
+                } else {
+                    failed++;
+                }
             }
         }
     }
@@ -1916,7 +2143,15 @@ static void *thread_main(void *arg)
          * from the creating thread when not demoted. Register+apply
          * are atomic under g_dynp_mu (no late setpriority here). */
         dynp_register_and_apply(ktid, apply_nice ? nice_val : 0);
-    } else if (apply_nice) setpriority(PRIO_PROCESS, 0, nice_val);
+    } else {
+        /* Registry off (HP_DYNPRIO=0): worker boost still applies;
+         * EPERM falls back to the exact guest base. */
+        int base_nice = apply_nice ? nice_val : 0;
+        int want = worker_want_nice(base_nice);
+        if (setpriority(PRIO_PROCESS, 0, want) != 0
+                && want < base_nice && (errno == EPERM || errno == EACCES))
+            setpriority(PRIO_PROCESS, 0, worker_capped_base(base_nice));
+    }
     t_thr = t;
     w64_preset_tid = t->tid;
     CPU *c = w64_cpu();          /* guest stack, TEB, TLS, DLL_THREAD_ATTACH callbacks */
@@ -1964,6 +2199,7 @@ typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_
 static void *tptimer_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     tptimer_t *t = arg;
     pthread_mutex_lock(&t->m);
     while (!t->closing) {
@@ -2541,6 +2777,7 @@ typedef struct { uint64_t h, cb, ctx; uint32_t ms, flags; volatile int stop; } r
 static void *rwait_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     rwait_t *w = arg;
     CPU *c = w64_cpu();
     while (!w->stop) {
@@ -2568,6 +2805,7 @@ typedef struct { uint64_t cb, prm; uint32_t due, period; volatile int stop; } tq
 static void *tqt_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     tqt_t *t = arg;
     CPU *c = w64_cpu();
     usleep(t->due * 1000u);

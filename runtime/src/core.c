@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -324,17 +325,13 @@ void w64_thread_affinity_reset(void)
         sched_setaffinity(0, sizeof g_aff_orig, &g_aff_orig);
     pthread_mutex_unlock(&g_aff_mu);
 }
-void w64_thread_affinity_pref(int big_pref, const char *role)
+
+/* Read cpu_capacity for cpu0..63 (-1 = unknown). Returns count of
+ * known capacities; mn/mx out-params get min/max over known values. */
+static int aff_read_caps(long cap[64], long *mn, long *mx)
 {
-    const char *e = getenv("HP_AFFINITY");
-    if (e && *e && atoi(e) == 0) {
-        w64_log("[affinity] role=%s pref=%s result=off(HP_AFFINITY=0)",
-                role, big_pref ? "big" : "little");
-        return;
-    }
-    long cap[64];
     int ncap = 0;
-    long mn = -1, mx = -1;
+    *mn = -1; *mx = -1;
     for (int cpu = 0; cpu < 64; cpu++) {
         char path[80];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
@@ -347,32 +344,231 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
         }
         if (cap[cpu] > 0) {
             ncap++;
-            if (mn < 0 || cap[cpu] < mn) mn = cap[cpu];
-            if (cap[cpu] > mx) mx = cap[cpu];
+            if (*mn < 0 || cap[cpu] < *mn) *mn = cap[cpu];
+            if (cap[cpu] > *mx) *mx = cap[cpu];
         }
     }
+    return ncap;
+}
+
+/* Capture the pre-placement mask once (game-main runs before any
+ * guest thread exists, so this is the unrestricted process mask);
+ * guest/callback thread entries restore it via _reset above. The
+ * "allowed" intersection uses this original mask, not whatever
+ * restricted mask the calling thread may have inherited.
+ * Returns 1 and fills *allowed on success. */
+static int aff_capture_allowed(cpu_set_t *allowed)
+{
+    pthread_mutex_lock(&g_aff_mu);
+    if (!g_aff_orig_set && sched_getaffinity(0, sizeof g_aff_orig, &g_aff_orig) == 0)
+        g_aff_orig_set = 1;
+    if (g_aff_orig_set) *allowed = g_aff_orig;
+    pthread_mutex_unlock(&g_aff_mu);
+    return g_aff_orig_set;
+}
+
+static int aff_nice_now(void)
+{
+    errno = 0;
+    int v = getpriority(PRIO_PROCESS, 0);
+    return (v == -1 && errno != 0) ? 20 /* unknown, as hp_audio_prio.h */ : v;
+}
+
+/* ---- HP_TOPO_ADAPT session state (hp_sched.h, default OFF) ----
+ * Requested only by exact HP_TOPO_ADAPT=1 (launcher pref topo_adapt
+ * exported by Re7Activity, or debug.re7recomp.env override). The
+ * session is decided on game-main, before any guest worker exists:
+ * topology must be proven 2+6 over the allowed mask and the
+ * game-main nice ladder must actually reach -8, otherwise the
+ * session disables itself and workers keep the exact normal mask
+ * and 6.0.4 nice behaviour. Present-submit runs the same ladder
+ * when it first presents; the worker cap follows the worse of the
+ * two achieved values (dynprio sweep re-applies it). With the
+ * toggle off nothing here runs: no boost, no cap, normal mask. */
+static _Atomic int g_adapt_disabled;
+static _Atomic int g_adapt_main_nice = 1000;  /* sentinel: undecided */
+static _Atomic int g_adapt_present_nice = 1000; /* sentinel: no present yet */
+static _Atomic int g_adapt_worst_nice = 1000; /* worse of main/present */
+
+int w64_topo_adapt_requested(void)
+{
+    return hp_sched_env_on(getenv("HP_TOPO_ADAPT"));
+}
+int w64_topo_adapt_session_on(void)
+{
+    return w64_topo_adapt_requested()
+        && !atomic_load_explicit(&g_adapt_disabled, memory_order_relaxed)
+        && hp_topo_adapt_session_ok(
+               atomic_load_explicit(&g_adapt_main_nice, memory_order_relaxed));
+}
+int w64_topo_adapt_worker_cap(void)
+{
+    if (!w64_topo_adapt_session_on()) return HP_TOPO_ADAPT_NO_CAP;
+    return hp_topo_adapt_cap_for_achieved(
+        atomic_load_explicit(&g_adapt_worst_nice, memory_order_relaxed));
+}
+/* Ladder-achieved nice for a protected role (1000 = undecided).
+ * protect-self records this, not whatever nice the thread happens
+ * to have at marking time: a guest SetThreadPriority landing
+ * between the present ladder and protect-self must not be recorded
+ * as the hierarchy value. */
+int w64_topo_adapt_achieved_for(const char *role)
+{
+    if (role && !strcmp(role, "game-main"))
+        return atomic_load_explicit(&g_adapt_main_nice, memory_order_relaxed);
+    if (role && !strcmp(role, "present-submit"))
+        return atomic_load_explicit(&g_adapt_present_nice, memory_order_relaxed);
+    return 1000;
+}
+/* Clamp the calling thread's inherited nice to the worker cap.
+ * Threads spawned by game-main/present-submit after their -12
+ * ladder inherit -12; worker-class and guest-callback threads
+ * (tp-worker, timer/wait callbacks) and little-class host threads
+ * (profiler/memreport) must not run below the cap. Audio threads
+ * are exempt (own -16 ladder). No-op with the session off. */
+void w64_topo_adapt_clamp_self(void)
+{
+    int cap = w64_topo_adapt_worker_cap();
+    if (cap == HP_TOPO_ADAPT_NO_CAP) return;
+    int cur = aff_nice_now();
+    int want = hp_topo_adapt_clamp_nice(cur, cap);
+    if (want != cur) setpriority(PRIO_PROCESS, 0, want);
+}
+
+/* game-main / present-submit nice boost, HP_TOPO_ADAPT only.
+ * Call BEFORE w64_thread_affinity_pref + w64_dynprio_protect_self
+ * so the [affinity]/[dynprio] logs show the achieved nice and the
+ * protected-path stored value is the boosted one. */
+void w64_topo_adapt_boost_self(const char *role)
+{
+    if (!w64_topo_adapt_requested()) return;
+    int is_main = role && !strcmp(role, "game-main");
+    if (atomic_load_explicit(&g_adapt_disabled, memory_order_relaxed)) {
+        w64_log("[affinity] role=%s adapt=off reason=session_disabled nice=%d",
+                role, aff_nice_now());
+        return;
+    }
+    if (!is_main && !w64_topo_adapt_session_on()) {
+        /* Present before a decided game-main cannot happen in the
+         * guest flow; refuse rather than guess a hierarchy. */
+        w64_log("[affinity] role=%s adapt=off reason=main_not_decided nice=%d",
+                role, aff_nice_now());
+        return;
+    }
+    /* Refusal checks run on game-main only, before any worker
+     * exists. Present-submit arrives with the session already on
+     * and workers already spilled: re-checking there could disable
+     * the session mid-flight (transient cpu_capacity read failure)
+     * leaving spilled workers on the wide mask with the cap lifted.
+     * Present instead always ladders and its achieved value tightens
+     * the cap via g_adapt_worst_nice. */
+    const char *refuse = NULL;
+    if (is_main) {
+    const char *aff = getenv("HP_AFFINITY");
+    long cap[64], mn, mx;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    aff_read_caps(cap, &mn, &mx);
+    uint64_t allowed_bits = 0;
+    if (aff_capture_allowed(&allowed))
+        for (int cpu = 0; cpu < 64; cpu++)
+            if (CPU_ISSET(cpu, &allowed)) allowed_bits |= 1ull << cpu;
+    /* HP_DYNPRIO off (hp_dynp_parse_mode: unset/empty = protect,
+     * zero/garbage = off) removes the registry/sweep that
+     * re-applies the worker cap when present-submit lands worse
+     * than game-main; without it the hierarchy cannot be
+     * guaranteed, so refuse. Mirrors that parse exactly. */
+    const char *dynp = getenv("HP_DYNPRIO");
+    int dynp_off = 0;
+    if (dynp && *dynp) {
+        const char *q = dynp;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '-' || *q == '+') q++;
+        long v = 0; int any = 0;
+        for (; *q >= '0' && *q <= '9'; q++) { any = 1; if (v < 1000000) v = v * 10 + (*q - '0'); }
+        dynp_off = !any || v == 0;
+    }
+    if (aff && *aff && atoi(aff) == 0) refuse = "HP_AFFINITY=0";
+    else if (!hp_sched_env_on(getenv("HP_TOPO"))) refuse = "HP_TOPO_off";
+    else if (dynp_off) refuse = "HP_DYNPRIO_off";
+    else if (!hp_topo_is_2plus6(cap, 64, allowed_bits)) refuse = "not_2plus6";
+    if (refuse) {
+        atomic_store_explicit(&g_adapt_disabled, 1, memory_order_relaxed);
+        w64_log("[affinity] role=%s adapt=off reason=%s nice=%d (HP_TOPO_ADAPT=1 requested; worker mask normal, sem boost)",
+                role, refuse, aff_nice_now());
+        return;
+    }
+    } /* is_main refusal checks */
+    int before = aff_nice_now();
+    int steps[3], err = 0;
+    int n = hp_topo_adapt_ladder(steps, 3);
+    for (int i = 0; i < n; i++) {
+        if (steps[i] >= before) continue; /* never lower priority */
+        errno = 0;
+        if (setpriority(PRIO_PROCESS, 0, steps[i]) == 0) { err = 0; break; }
+        err = errno;
+    }
+    int achieved = aff_nice_now();
+    if (is_main) {
+        atomic_store_explicit(&g_adapt_main_nice, achieved, memory_order_relaxed);
+        atomic_store_explicit(&g_adapt_worst_nice, achieved, memory_order_relaxed);
+        if (!hp_topo_adapt_session_ok(achieved)) {
+            /* Failure coupling: without main at -8 or deeper a
+             * spilled worker (-8) would outrank the serial frame
+             * path, so the whole adapt session turns off and
+             * workers keep the normal mask for this session. */
+            atomic_store_explicit(&g_adapt_disabled, 1, memory_order_relaxed);
+            w64_log("[affinity] role=%s adapt=off reason=main_nice_%d_above_-8 nice_achieved=%d errno=%d (worker mask normal nesta sessao)",
+                    role, achieved, achieved, err);
+            return;
+        }
+    } else {
+        atomic_store_explicit(&g_adapt_present_nice, achieved, memory_order_relaxed);
+        /* CAS-max: concurrent present threads must not lose the
+         * worse achieved value (that would leave the cap too deep). */
+        int worst = atomic_load_explicit(&g_adapt_worst_nice, memory_order_relaxed);
+        while (achieved > worst
+               && !atomic_compare_exchange_weak_explicit(
+                      &g_adapt_worst_nice, &worst, achieved,
+                      memory_order_relaxed, memory_order_relaxed))
+            ;
+    }
+    w64_log("[affinity] role=%s adapt=on nice_achieved=%d worker_cap=%d errno=%d (HP_TOPO_ADAPT=1 2+6: workers podem usar nucleos fortes, capados abaixo de main/present)",
+            role, achieved, w64_topo_adapt_worker_cap(), err);
+}
+
+void w64_thread_affinity_pref(int big_pref, const char *role)
+{
+    /* Little/worker classes: bound an inherited main/present -12
+     * to the worker cap before any early return. Big roles keep
+     * their ladder nice; audio roles are exempt (their own -16
+     * ladder runs after placement, and clamping first would weaken
+     * their fallback if -16 is denied). */
+    if (!big_pref && !strstr(role, "audio") && !strstr(role, "xaudio")
+            && !strstr(role, "wasapi"))
+        w64_topo_adapt_clamp_self();
+    const char *e = getenv("HP_AFFINITY");
+    if (e && *e && atoi(e) == 0) {
+        w64_log("[affinity] role=%s pref=%s adapt=off nice=%d result=off(HP_AFFINITY=0)",
+                role, big_pref ? "big" : "little", aff_nice_now());
+        return;
+    }
+    long cap[64];
+    long mn, mx;
+    int ncap = aff_read_caps(cap, &mn, &mx);
     if (ncap < 2 || mn == mx) {
-        w64_log("[affinity] role=%s pref=%s result=none(%s)",
-                role, big_pref ? "big" : "little",
+        w64_log("[affinity] role=%s pref=%s adapt=off nice=%d result=none(%s)",
+                role, big_pref ? "big" : "little", aff_nice_now(),
                 ncap < 2 ? "no_capacity_data" : "same_capacity");
         return;
     }
     cpu_set_t allowed, want;
     CPU_ZERO(&allowed);
     CPU_ZERO(&want);
-    /* Capture the pre-placement mask once (game-main runs before any
-     * guest thread exists, so this is the unrestricted process mask);
-     * guest/callback thread entries restore it via _reset above. The
-     * "allowed" intersection below uses this original mask, not whatever
-     * restricted mask the calling thread may have inherited. */
-    pthread_mutex_lock(&g_aff_mu);
-    if (!g_aff_orig_set && sched_getaffinity(0, sizeof g_aff_orig, &g_aff_orig) == 0)
-        g_aff_orig_set = 1;
-    if (g_aff_orig_set) allowed = g_aff_orig;
-    pthread_mutex_unlock(&g_aff_mu);
-    if (!g_aff_orig_set) {
-        w64_log("[affinity] role=%s pref=%s result=failed(getaffinity errno=%d)",
-                role, big_pref ? "big" : "little", errno);
+    if (!aff_capture_allowed(&allowed)) {
+        int e = errno;
+        w64_log("[affinity] role=%s pref=%s adapt=off nice=%d result=failed(getaffinity errno=%d)",
+                role, big_pref ? "big" : "little", aff_nice_now(), e);
         return;
     }
     long pref_cap = big_pref ? mx : mn;
@@ -391,18 +587,24 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
      * escape-core legacy above. Class by role: big roles keep only
      * the big cluster, audio/IO host threads take the first two
      * little cores, everything else little (guest workers, JIT-bg
-     * host side) takes the remaining little cores. */
+     * host side) takes the remaining little cores. HP_TOPO_ADAPT
+     * session on (toggle, proven 2+6, main nice reached) widens
+     * only the worker class to workers|big; big and audio/IO masks
+     * are unchanged either way. */
     int topo = hp_sched_env_on(getenv("HP_TOPO"));
+    int adapt = 0;
     if (topo) {
         uint64_t allowed_bits0 = 0;
         for (int cpu = 0; cpu < 64; cpu++)
             if (CPU_ISSET(cpu, &allowed)) allowed_bits0 |= 1ull << cpu;
+        adapt = w64_topo_adapt_session_on()
+            && hp_topo_is_2plus6(cap, 64, allowed_bits0);
         int cls = big_pref ? HP_TOPO_BIG
             : (strstr(role, "audio") || strstr(role, "xaudio") ||
                strstr(role, "wasapi") || strstr(role, "prefetch") ||
                strstr(role, "cache-save") || strstr(role, "memreport") ||
                strstr(role, "profiler")) ? HP_TOPO_AUDIO_IO
-            : HP_TOPO_WORKER;
+            : adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
         uint64_t tm = hp_topo_mask(cap, 64, allowed_bits0, cls);
         if (tm) {
             CPU_ZERO(&want);
@@ -416,19 +618,23 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
         if (CPU_ISSET(cpu, &allowed)) allowed_bits |= 1ull << cpu;
     }
     if (!want_bits || want_bits == allowed_bits) {
-        w64_log("[affinity] role=%s pref=%s result=none(mask=%#llx already)",
+        w64_log("[affinity] role=%s pref=%s adapt=%s nice=%d result=none(mask=%#llx already)",
                 role, big_pref ? "big" : "little",
+                adapt ? "on" : "off", aff_nice_now(),
                 (unsigned long long)allowed_bits);
         return;
     }
     if (sched_setaffinity(0, sizeof want, &want) != 0) {
-        w64_log("[affinity] role=%s pref=%s mask=%#llx result=failed(errno=%d)",
+        int e = errno;
+        w64_log("[affinity] role=%s pref=%s adapt=%s nice=%d mask=%#llx result=failed(errno=%d)",
                 role, big_pref ? "big" : "little",
-                (unsigned long long)want_bits, errno);
+                adapt ? "on" : "off", aff_nice_now(),
+                (unsigned long long)want_bits, e);
         return;
     }
-    w64_log("[affinity] role=%s pref=%s mask=%#llx (was %#llx) topo=%s result=ok",
+    w64_log("[affinity] role=%s pref=%s adapt=%s nice=%d mask=%#llx (was %#llx) topo=%s result=ok",
             role, big_pref ? "big" : "little",
+            adapt ? "on" : "off", aff_nice_now(),
             (unsigned long long)want_bits, (unsigned long long)allowed_bits,
             topo ? "on(HP_TOPO=1)" : "off(legacy-escape)");
 }
@@ -538,6 +744,22 @@ static uint8_t classify_hle_fast(const char *name)
     case 'p':
         if (!strcmp(name, "powf")) return W64_HLE_FAST_POWF;
         break;
+    case 'P': {
+        /* PeekMessageW/A empty-queue fast path (6.0.4);
+         * HP_PEEK_FAST=0 restores plain HLE dispatch. QPC/QPF/
+         * GetTickCount64 already have fast kinds above. */
+        static int peek_fast = -1;
+        if (peek_fast < 0) {
+            const char *e = getenv("HP_PEEK_FAST");
+            peek_fast = !(e && *e && atoi(e) == 0);
+            w64_log("[hle] PeekMessageW empty-queue fast-path %s (HP_PEEK_FAST=0 disables)",
+                    peek_fast ? "on" : "off");
+        }
+        if (peek_fast && (!strcmp(name, "PeekMessageW")
+                          || !strcmp(name, "PeekMessageA")))
+            return W64_HLE_FAST_PEEK_MSG;
+        break;
+    }
     case 'f':
         if (!strcmp(name, "floorf")) return W64_HLE_FAST_FLOORF;
         if (!strcmp(name, "fmodf"))  return W64_HLE_FAST_FMODF;

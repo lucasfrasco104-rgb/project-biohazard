@@ -151,18 +151,19 @@ public class Launcher extends Activity {
     static final String PREF_JIT_PRECOMPILE_WAIT = "jit_precompile_wait"; // opt-in, default OFF: hold the loading overlay until the .pdata sweep completes (implies PREF_JIT_PRECOMPILE_ALL)
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
-    static final String PREF_SHADER_THREADS = "shader_threads"; // 2 | 4
+    static final String PREF_SHADER_THREADS = "shader_threads"; // 3 (6.0.4 default/preset) | 2 | 4
     static final String PREF_ASPECT = "aspect_mode";          // full | 16_9 | 16_10 | 4_3
     static final String PREF_INTERLACED = "interlaced_mode";  // auto | on | off
     static final String PREF_GPU_PROF = "gpu_prof";
     static final String PREF_FRAME_QUEUE = "frame_queue";     // 1 | 2 | 3
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
-    static final String PREF_DXVK_VER = "dxvk_ver";           // 1.9.2 | 2.6.9 | 1.10.3-async | 3.2.1 (opt-in test; default/preset stay 2.6.9)
+    static final String PREF_DXVK_VER = "dxvk_ver";           // 3.2.1 (6.0.4 default + Mali preset) | 2.6.9 (fallback) | 1.9.2 | 1.10.3-async; absent pref = 3.2.1, stored choice always wins
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
     static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
+    static final String PREF_TOPO_ADAPT = "topo_adapt"; // opt-in, default OFF: HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -176,7 +177,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     // Isolated save profiles (SaveProfiles): state snapshot for the UI,
@@ -421,6 +422,8 @@ public class Launcher extends Activity {
         if ("system".equals(mode)) return getString(R.string.drv_system);
         if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode))
             return getString(R.string.drv_frist401);
+        if (VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode))
+            return getString(R.string.drv_rc17);
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
         if ("auto".equals(mode)) {
@@ -431,8 +434,9 @@ public class Launcher extends Activity {
             if (!imported.isEmpty()) {
                 return getString(R.string.drv_auto_custom, imported.get(0).name);
             }
-            // No imported driver: the bundled PanVK faux123 is the
-            // Mali default (native still picks Turnip/System on Adreno).
+            // No imported driver: bundled PanVK FristOneRR v4.0.1 is
+            // the Mali Auto default since 6.0.4, faux123 rc17 the
+            // automatic fallback (native picks Turnip/System on Adreno).
             return getString(R.string.drv_auto_bundled);
         }
         return getString(R.string.drv_auto);
@@ -510,7 +514,7 @@ public class Launcher extends Activity {
 
         String cpus = p.getString(PREF_CPU_CORES, "auto");
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
-        String sh = p.getString(PREF_SHADER_THREADS, "2");
+        String sh = p.getString(PREF_SHADER_THREADS, "3");
         shaderBtn.setText(getString(R.string.setting_shader_threads, sh));
         String asp = p.getString(PREF_ASPECT, "full");
         int aspStr = R.string.aspect_full;
@@ -536,8 +540,10 @@ public class Launcher extends Activity {
         tbdrSafeBtn.setText(getString(R.string.setting_tbdr_safe, getString(tbdrSafe ? R.string.opt_on : R.string.opt_off)));
         boolean thermalAdaptive = p.getBoolean(PREF_THERMAL_ADAPTIVE, false);
         if (thermalBtn != null) thermalBtn.setText(getString(R.string.setting_thermal_adaptive, getString(thermalAdaptive ? R.string.opt_on : R.string.opt_off)));
+        boolean topoAdapt = p.getBoolean(PREF_TOPO_ADAPT, false);
+        if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
 
-        String dxvkVer = p.getString(PREF_DXVK_VER, "1.9.2");
+        String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
         if ("2.6.9".equals(dxvkVer)) dxvkStr = R.string.dxvk_269;
         else if ("1.10.3-async".equals(dxvkVer)) dxvkStr = R.string.dxvk_1103_async;
@@ -599,7 +605,8 @@ public class Launcher extends Activity {
                 { rowText(dxvkBtn), rowText(asyncBtn), rowText(drvBtn),
                   rowText(vramBtn), rowText(frameQueueBtn), rowText(tbdrSafeBtn) },
                 { rowText(cpuBtn), rowText(shaderBtn), rowText(thermalBtn),
-                  rowText(turboBtn), rowText(perfLogBtn), rowText(gpuProfBtn) },
+                  rowText(topoAdaptBtn), rowText(turboBtn), rowText(perfLogBtn),
+                  rowText(gpuProfBtn) },
                 { rowText(jitCompatBtn), rowText(jitPrecompileBtn),
                   rowText(jitPrecompileAllBtn), rowText(jitPrecompileWaitBtn),
                   rowText(resIdxFixBtn), rowText(hudBtn) },
@@ -812,9 +819,9 @@ public class Launcher extends Activity {
         String gfx = p.getString(PREF_PRESET, defaultPreset());
         String res = p.getString(PREF_RES, defaultRes());
         String interlaced = p.getString(PREF_INTERLACED, "auto");
-        String dxvk = p.getString(PREF_DXVK_VER, "1.9.2");
+        String dxvk = p.getString(PREF_DXVK_VER, "3.2.1");
         int fps = FpsCap.normalize(p.getInt(PREF_FPS, defaultFps()));
-        String shader = p.getString(PREF_SHADER_THREADS, "2");
+        String shader = p.getString(PREF_SHADER_THREADS, "3");
         String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
         return MaliPreset.effectiveProfile(
                 MaliPreset.matchesMali(gfx, res,
@@ -856,9 +863,10 @@ public class Launcher extends Activity {
             String shortDrv = "turnip".equals(mode) ? "Turnip"
                     : "system".equals(mode) ? "System"
                     : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR"
+                    : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
                     : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
                     : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
-                    : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK" : "Auto";
+                    : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK FristOneRR" : "Auto";
             heroDriverPill.setText(getString(R.string.hero_driver_pill, shortDrv));
         }
         if (heroCachePill != null) {
@@ -938,9 +946,9 @@ public class Launcher extends Activity {
     /** One-tap Mali Helio G99 preset (explicit tap only; never auto-applied,
      *  so it never overrides an explicit user choice). Writes only
      *  existing preferences (MaliPreset holds the values; the
-     *  samplerAnisotropy=1 / samplerLodBias=0.00 /
-     *  useEarlyDiscard=False part has no preference and comes from
-     *  the native Mali + DXVK 2.6.9 block this preset selects).
+     *  samplerAnisotropy=1 / samplerLodBias=0.00 part has no
+     *  preference and comes from the native Mali block for the
+     *  DXVK 3.2.1 this preset selects since 6.0.4).
      *  Everything stays adjustable afterwards in the normal
      *  setting buttons; any later manual change moves the hero
      *  label to Custom (effectiveHeroProfile). */
@@ -972,6 +980,7 @@ public class Launcher extends Activity {
         modes.add("turnip");
         modes.add("system");
         modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST);
+        modes.add(VulkanDriverManager.MODE_BUNDLED_RC17);
         for (VulkanDriverManager.CustomDriver d : VulkanDriverManager.list(this)) {
             modes.add("custom:" + d.id);
         }
@@ -2247,7 +2256,7 @@ public class Launcher extends Activity {
           .append(" fq=").append(p.getInt(PREF_FRAME_QUEUE, 1))
           .append(" tbdrSafe=").append(p.getBoolean(PREF_TBDR_SAFE, true))
           .append(" thermalAdaptive=").append(p.getBoolean(PREF_THERMAL_ADAPTIVE, false))
-          .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "1.9.2"))
+          .append(" dxvk=").append(p.getString(PREF_DXVK_VER, "3.2.1"))
           .append(" async=").append(p.getString(PREF_DXVK_ASYNC, "gpl_async"))
           .append(" vram=").append(p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB))
           .append(" rumble=").append(p.getInt(PREF_RUMBLE, 3))
@@ -2264,7 +2273,7 @@ public class Launcher extends Activity {
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
-          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "2"))
+          .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
           .append(" heroProfile=").append(effectiveHeroProfile(p))
           .append(" heroProfileStored=")
           .append(p.getString(PREF_HERO_PROFILE, MaliPreset.PROFILE_MALI))
@@ -3774,27 +3783,30 @@ public class Launcher extends Activity {
         // holds PLAY/autostart/import/backup until it finishes, and
         // only a failed journal recovery blocks PLAY afterwards.
         ensureSaveProfilesAsync();
-        /* Pre-warm the bundled PanVK extraction off the main thread:
+        /* Pre-warm the bundled PanVK extractions off the main thread:
          * the first extraction decodes/inflates ~30 MB, and doing that
-         * synchronously at game start risks an ANR. In auto mode (or a
-         * stale custom:<id> that will normalize to auto) the bundled
-         * driver is always offered as imported > bundled > System, so
-         * extract it while the user is still in the launcher; the
-         * game-start call then hits the marker fast path. Explicit
-         * system/turnip/valid-custom selections skip it. */
+         * synchronously at game start risks an ANR. Since 6.0.4 Auto
+         * on Mali is imported > FristOneRR v4.0.1 > faux123 rc17 >
+         * System, so auto (or a stale custom:<id> normalizing to
+         * auto) and explicit FristOneRR extract BOTH bundled drivers
+         * while the user is still in the launcher; explicit rc17
+         * extracts rc17 only. The game-start calls then hit the
+         * marker fast path. Explicit system/turnip/valid-custom
+         * selections skip it. */
         {
             android.content.SharedPreferences dp =
                     getSharedPreferences(PREFS, MODE_PRIVATE);
             String dmode = dp.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
             boolean fristWanted = VulkanDriverManager.MODE_BUNDLED_FRIST.equals(dmode);
-            boolean bundledWanted = !fristWanted && !"system".equals(dmode) && !"turnip".equals(dmode)
+            boolean rc17Wanted = VulkanDriverManager.MODE_BUNDLED_RC17.equals(dmode);
+            boolean bundledWanted = !fristWanted && !rc17Wanted && !"system".equals(dmode) && !"turnip".equals(dmode)
                     && VulkanDriverManager.findSelected(this, dp) == null;
-            if (bundledWanted || fristWanted) {
+            if (bundledWanted || fristWanted || rc17Wanted) {
                 android.content.Context appCtx = getApplicationContext();
                 Thread t = new Thread(
                         () -> {
-                            if (fristWanted) VulkanDriverManager.ensureBundledFristOneRR(appCtx);
-                            else VulkanDriverManager.ensureBundledPanVk(appCtx);
+                            if (!rc17Wanted) VulkanDriverManager.ensureBundledFristOneRR(appCtx);
+                            VulkanDriverManager.ensureBundledPanVk(appCtx);
                         },
                         "bundled-panvk-extract");
                 t.setPriority(Thread.MIN_PRIORITY);
@@ -3994,8 +4006,8 @@ public class Launcher extends Activity {
         shaderBtn = new Button(this);
         shaderBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_SHADER_THREADS, "2");
-            String next = "2".equals(cur) ? "4" : "2";
+            String cur = p.getString(PREF_SHADER_THREADS, "3");
+            String next = "3".equals(cur) ? "2" : "2".equals(cur) ? "4" : "3";
             p.edit().putString(PREF_SHADER_THREADS, next).apply();
             updateSettingButtons();
         });
@@ -4109,9 +4121,20 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_THERMAL_ADAPTIVE, !p.getBoolean(PREF_THERMAL_ADAPTIVE, false)).apply();
             updateSettingButtons();
         });
+        // HP_TOPO_ADAPT toggle (default OFF): only records the pref;
+        // Re7Activity exports it as env at game-process boot, so it
+        // applies from the next game start (caption says so), never
+        // live to threads that already exist.
+        topoAdaptBtn = new Button(this);
+        topoAdaptBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_TOPO_ADAPT, !p.getBoolean(PREF_TOPO_ADAPT, false)).apply();
+            updateSettingButtons();
+        });
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
+        settingsRow6.addView(topoAdaptBtn, wp);
         col.addView(settingsRow6);
 
         LinearLayout settingsRow7 = new LinearLayout(this);
@@ -4120,7 +4143,7 @@ public class Launcher extends Activity {
         dxvkBtn = new Button(this);
         dxvkBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_DXVK_VER, "1.9.2");
+            String cur = p.getString(PREF_DXVK_VER, "3.2.1");
             String next = "1.9.2".equals(cur) ? "2.6.9" : "2.6.9".equals(cur) ? "1.10.3-async"
                     : "1.10.3-async".equals(cur) ? "3.2.1" : "1.9.2";
             p.edit().putString(PREF_DXVK_VER, next).apply();
@@ -4811,6 +4834,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[1], cpuBtn, R.string.caption_cpu_cores);
         addSettingRow(pages[1], shaderBtn, R.string.caption_shader_threads);
         addSettingRow(pages[1], thermalBtn, R.string.caption_thermal_adaptive);
+        addSettingRow(pages[1], topoAdaptBtn, R.string.caption_topo_adapt);
         addSettingRow(pages[1], turboBtn, R.string.caption_turbo);
         addSettingRow(pages[1], perfLogBtn, R.string.caption_perf_log);
         addSettingRow(pages[1], gpuProfBtn, R.string.caption_gpu_prof);
@@ -5139,7 +5163,7 @@ public class Launcher extends Activity {
         String vramLabel = "auto".equals(vram)
                 ? getString(R.string.config_vram_auto)
                 : vram + " MiB";
-        boolean dxvk269 = "2.6.9".equals(p.getString(PREF_DXVK_VER, "1.9.2"));
+        boolean dxvk269 = "2.6.9".equals(p.getString(PREF_DXVK_VER, "3.2.1"));
         // Native rule (android_main.c): the forced False pair is
         // Mali+2.6.9 only. Off Mali the conf emits gplAsyncCache=
         // (async && gpl) and minSwapchainLatency=(frameQueue==1).
@@ -5403,7 +5427,7 @@ public class Launcher extends Activity {
         i.putExtra("jit_precompile_wait", p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false));
         i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
         i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
-        i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "2"));
+        i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "3"));
         i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));
         i.putExtra("interlaced_mode", p.getString(PREF_INTERLACED, "auto"));
         i.putExtra("gpu_prof", p.getBoolean(PREF_GPU_PROF, false));
@@ -5411,7 +5435,7 @@ public class Launcher extends Activity {
         i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
         i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
         String overrideDxvk = normalizeIntent(getIntent()).getStringExtra("dxvk_ver");
-        i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "1.9.2"));
+        i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "3.2.1"));
         i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
         i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB));
         i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));

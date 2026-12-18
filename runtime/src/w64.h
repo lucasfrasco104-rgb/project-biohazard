@@ -127,6 +127,7 @@ enum {
     W64_HLE_FAST_FLS_GET,       /* FlsGetValue */
     W64_HLE_FAST_FLS_SET,       /* FlsSetValue */
     W64_HLE_FAST_TRY_ENTER_CS,  /* TryEnterCriticalSection */
+    W64_HLE_FAST_PEEK_MSG,      /* PeekMessageW/A, empty-queue only */
 };
 extern uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 void w64_reset_prof_slot(void);
@@ -261,6 +262,28 @@ void w64_thread_affinity_reset(void);
 /* HP_TOPO=1 only (core.c/hp_sched.h): place a guest worker on the
  * worker mask; no-op otherwise (workers stay unrestricted). */
 void w64_thread_affinity_topo_worker(const char *role);
+/* HP_TOPO_ADAPT (core.c/hp_sched.h, launcher pref topo_adapt,
+ * default OFF): adaptive worker spill on proven 2+6 topologies.
+ * boost_self runs the game-main/present-submit nice ladder (-12,
+ * fallback -8/-4, achieved value logged) and decides the session
+ * on game-main: main above -8, non-2+6, HP_TOPO/HP_AFFINITY off
+ * all disable the session (normal worker mask, no cap). While the
+ * session is on, worker-class affinity widens to workers|big and
+ * k32_sync caps worker nice at w64_topo_adapt_worker_cap()
+ * (achieved+4, floored -8). Toggle off = 6.0.4 behaviour exactly;
+ * the pref is read at game-process boot, so it applies from the
+ * next game start, never live to already-created threads. */
+int w64_topo_adapt_requested(void);
+int w64_topo_adapt_session_on(void);
+int w64_topo_adapt_worker_cap(void); /* HP_TOPO_ADAPT_NO_CAP when off */
+void w64_topo_adapt_boost_self(const char *role);
+/* Ladder-achieved nice for game-main/present-submit (1000 =
+ * undecided); protect-self records this value. */
+int w64_topo_adapt_achieved_for(const char *role);
+/* Bound the calling thread's inherited nice to the worker cap
+ * (threads spawned by boosted main/present inherit -12). No-op
+ * with the adapt session off. */
+void w64_topo_adapt_clamp_self(void);
 
 /* Wave2 item 6 (k32_sync.c): dynamic guest-worker priority. Demotion
  * is OFF by default (0.5.22 log: 25 workers demoted, fps 20 -> ~6-8,
@@ -276,6 +299,13 @@ void w64_dynprio_protect_self(const char *role);
  * (game-main/present-submit) + active guest-worker ktids for
  * APerformanceHint_setThreads. Returns count written (<= cap). */
 int w64_adpf_tids_snapshot(int32_t *tids, int cap);
+/* 6.0.4 PeekMessageW/A empty-queue fast path (user32.c): returns 1
+ * only when the queue is provably empty (atomic mirrors), no quit
+ * is pending, no live WM_TIMER exists and no host pump is installed
+ * (Android), so PeekMessage may return 0 without the lock, the
+ * pump or the SeCpu<->CPU sync. Any doubt returns 0 and the full
+ * HLE path runs unchanged. Kill-switch HP_PEEK_FAST=0. */
+int w64_user32_peek_empty_fast(void);
 /* Wave9 item 6 (hp_wave9.c): adaptive spacing of secondary telemetry
  * collectors under thermal pressure. android_main feeds the Android
  * thermal status; profiler/memreport read the multiplier (1 = normal,

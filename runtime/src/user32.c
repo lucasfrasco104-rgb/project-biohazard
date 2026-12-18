@@ -295,6 +295,14 @@ static qmsg_t g_q[Q_CAP]; static int g_qh, g_qn;
 static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_qcv = PTHREAD_COND_INITIALIZER;
 static int g_quit = -1;
+/* Atomic mirrors of g_qn/g_quit for the PeekMessageW empty-queue
+ * fast path (6.0.4): written under g_qmu at every mutation site,
+ * read seq_cst lock-free. Seq_cst is the linearization point: a
+ * peek that reads count==0 && quit<0 happened-before any post that
+ * completes afterwards, exactly like Win32 returning FALSE for a
+ * message that arrives concurrently. */
+static _Atomic int g_qn_atomic;
+static _Atomic int g_quit_atomic = -1;
 static uint32_t g_quit_tid;
 typedef struct { uint64_t hwnd, id, proc; uint32_t ms; uint64_t next_ns; int used; } wtimer_t;
 static wtimer_t g_timers[32];
@@ -342,6 +350,7 @@ static void q_post_tid(uint32_t tid, uint64_t hwnd, uint32_t msg, uint64_t wp, u
     if (g_qn < Q_CAP) {
         g_q[(g_qh + g_qn) % Q_CAP] = (qmsg_t){ tid, hwnd, msg, wp, lp, now_ms(), g_mx, g_my };
         g_qn++;
+        atomic_store_explicit(&g_qn_atomic, g_qn, memory_order_seq_cst);
         pthread_cond_broadcast(&g_qcv);
     } else {
         static int warned;
@@ -449,12 +458,16 @@ static int q_take_locked(qmsg_t *m, uint32_t my_tid, uint64_t hwnd, uint32_t lo,
         if (remove) {
             for (int j = k; j > 0; j--) g_q[(g_qh + j) % Q_CAP] = g_q[(g_qh + j - 1) % Q_CAP];
             g_qh = (g_qh + 1) % Q_CAP; g_qn--;
+            atomic_store_explicit(&g_qn_atomic, g_qn, memory_order_seq_cst);
         }
         return 1;
     }
     if (g_quit >= 0 && (g_quit_tid == 0 || g_quit_tid == my_tid)) {
         *m = (qmsg_t){ my_tid, 0, 0x0012 /* WM_QUIT */, (uint64_t)g_quit, 0, now_ms(), g_mx, g_my };
-        if (remove) g_quit = -1;
+        if (remove) {
+            g_quit = -1;
+            atomic_store_explicit(&g_quit_atomic, -1, memory_order_seq_cst);
+        }
         return 1;
     }
     return 0;
@@ -548,8 +561,37 @@ static void put_msg(uint64_t p, const qmsg_t *m)
     wr64(p, m->hwnd); wr32(p + 8, m->msg); wr64(p + 16, m->wp); wr64(p + 24, m->lp); wr32(p + 32, m->time);
     wr32(p + 36, (uint32_t)m->mx); wr32(p + 40, (uint32_t)m->my);
 }
+/* 6.0.4 empty-queue fast path: 1 only when PeekMessage may return
+ * 0 with no side effects -- queue provably empty (atomic mirrors),
+ * no quit pending, no live WM_TIMER (a due timer is materialised
+ * by the pump, so skipping it could delay WM_TIMER), and no host
+ * pump installed (desktop SDL pump produces input messages when
+ * called; on Android w64_user32_pump is NULL and input arrives as
+ * posted messages). Filters/remove flags are irrelevant when
+ * nothing is queued. Any doubt -> 0, full path unchanged. */
+int w64_user32_peek_empty_fast(void)
+{
+    /* Atomic: first calls can race across guest threads. */
+    static _Atomic int cfg = -1;
+    int cfg_v = atomic_load_explicit(&cfg, memory_order_relaxed);
+    if (cfg_v < 0) {
+        const char *e = getenv("HP_PEEK_FAST");
+        cfg_v = !(e && *e && atoi(e) == 0);
+        atomic_store_explicit(&cfg, cfg_v, memory_order_relaxed);
+    }
+    if (!cfg_v) return 0;
+    if (w64_user32_pump) return 0;
+    if (atomic_load_explicit(&g_timers_used, memory_order_seq_cst) != 0)
+        return 0;
+    if (atomic_load_explicit(&g_qn_atomic, memory_order_seq_cst) != 0)
+        return 0;
+    if (atomic_load_explicit(&g_quit_atomic, memory_order_seq_cst) >= 0)
+        return 0;
+    return 1;
+}
 static void PeekMessageW_(CPU *c)
 {
+    if (w64_user32_peek_empty_fast()) RET(0);
     qmsg_t m;
     if (!q_take(&m, A(1), AU(2), AU(3), (int)(w64_arg(c, 4) & 1))) RET(0);
     put_msg(A(0), &m);
@@ -613,6 +655,7 @@ static void PostQuitMessage_(CPU *c)
     w64_backtrace(c);
     pthread_mutex_lock(&g_qmu);
     g_quit = AI(0);
+    atomic_store_explicit(&g_quit_atomic, g_quit, memory_order_seq_cst);
     g_quit_tid = (uint32_t)w64_thread_id();
     pthread_cond_broadcast(&g_qcv);
     pthread_mutex_unlock(&g_qmu);
@@ -1239,6 +1282,7 @@ static void q_drop_wm_input_upto(uint32_t seq_end)
         g_q[(g_qh + w) % 1024] = m; w++;
     }
     g_qn = w;
+    atomic_store_explicit(&g_qn_atomic, g_qn, memory_order_seq_cst);
     pthread_mutex_unlock(&g_qmu);
 }
 /* GetRawInputBuffer(data, *size, header size): pending records, 8-byte aligned */

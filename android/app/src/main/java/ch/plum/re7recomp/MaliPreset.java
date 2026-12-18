@@ -20,13 +20,16 @@ package ch.plum.re7recomp;
  * Helio G99 / Mali-G57): res_mode 540 + aspect full is the 960-wide
  * surface (960x432 on his 2400x1080 display; Re7Activity derives
  * the height from the display ratio), Interlaced on, TBDR Safe on,
- * FPS cap 30, HUD on, VRAM 1800. samplerAnisotropy=1,
- * samplerLodBias=0.00 and useEarlyDiscard=False have no launcher
- * preference: they are emitted by the native Mali + DXVK 2.6.9
- * block in android_main.c, which is why DXVK_VER 2.6.9 is part of
- * the match. (GPL stays off in that same native block even though
- * DXVK_ASYNC reads "gpl_async": async compile on, GPL forced off
- * on Mali.)
+ * FPS cap 30, HUD on, VRAM 1800. Since 6.0.4 (owner order after
+ * the proven 6.0.3 session) the preset's DXVK is 3.2.1, paired
+ * with the bundled PanVK FristOneRR v4.0.1 as the Auto driver;
+ * 2.6.9 + faux123 rc17 remain selectable and are the automatic
+ * fallback. samplerAnisotropy=1 and samplerLodBias=0.00 have no
+ * launcher preference: they are emitted by the native Mali block
+ * in android_main.c for both 3.2.1 and 2.6.9 (useEarlyDiscard=
+ * False exists only on 2.6.9; the key does not exist upstream in
+ * 3.2.1). GPL stays off in that native block even though
+ * DXVK_ASYNC reads "gpl_async".
  *
  * Pure Java, no Android types, host-testable
  * (tools/TestMaliPreset.java).
@@ -43,13 +46,13 @@ final class MaliPreset {
     static final String RES = "540";           // 960-wide surface
     static final String ASPECT = "full";       // 960x432 on 2400x1080
     static final String INTERLACED = "on";
-    static final String DXVK_VER = "2.6.9";    // gates the native
-                                               // aniso/lodBias/
-                                               // earlyDiscard block
+    static final String DXVK_VER = "3.2.1";    // 6.0.4 definitive
+                                               // (2.6.9 = fallback/
+                                               // selectable option)
     static final String DXVK_ASYNC = "gpl_async";
     static final boolean TBDR_SAFE = true;
     static final int FPS = 30;
-    static final String SHADER_THREADS = "2";
+    static final String SHADER_THREADS = "3"; // 6.0.4: 3 compiler threads
     static final String VRAM_MB = "1800";
     static final boolean FPS_HUD = true;
     static final boolean RES_IDX_FIX = true;

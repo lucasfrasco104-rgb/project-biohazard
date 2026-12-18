@@ -533,7 +533,6 @@ static void defaults_on_603(void)
         "HP_TOPO", /* disjoint masks big 0xc0/workers 0x3c/audio-io 0x03 */
         "HP_SPIN32", /* CS/SRW/event spin cap 32 before futex */
         "HP_ADPF_MULTI", /* ADPF setThreads protected+workers */
-        "HP_UCLAMP", /* sched_util_min 768 workers, best-effort */
         "HP_SWAPCHAIN_MAX3", /* swapchain cap 3, MAILBOX intacto */
     };
     for (size_t i = 0; i < sizeof on_by_default / sizeof *on_by_default; i++)
@@ -545,12 +544,31 @@ static void defaults_on_603(void)
     setenv("HP_NEON_COPY", "0", 0);
     setenv("HP_DIRCACHE", "0", 0);
     setenv("HP_IO_CACHE", "0", 0);
+    /* 6.0.4: HP_UCLAMP default OFF. On the owner's Android 16 the
+     * sched_setattr util_min=768 always failed rc=-1 errno=1
+     * (EPERM) -- apps cannot raise uclamp there -- so the call only
+     * cost a syscall per worker spawn. Guest workers get
+     * setpriority(-8) instead (k32_sync.c, HP_WORKER_BOOST=0
+     * kill-switch). Explicit debug.re7recomp.env HP_UCLAMP=1 still
+     * re-enables for bisect; k32_sync disables it after the first
+     * EPERM so it cannot spam. */
+    setenv("HP_UCLAMP", "0", 0);
+    /* HP_TOPO_ADAPT default OFF (launcher pref topo_adapt, exported
+     * as HP_TOPO_ADAPT=1/0 by Re7Activity before SDL_main; explicit
+     * debug.re7recomp.env HP_TOPO_ADAPT=1/0 wins over both). The
+     * setenv overwrite=0 only covers launches without the pref. */
+    setenv("HP_TOPO_ADAPT", "0", 0);
 }
 
 static int g_rc = -1;
 static void *game_thread(void *arg)
 {
     (void)arg;
+    /* HP_TOPO_ADAPT (default OFF): decide the adapt session and
+     * apply the main nice ladder before placement/protect, so
+     * guest workers spawned from the entry already see the final
+     * mask class and worker cap. No-op with the toggle off. */
+    w64_topo_adapt_boost_self("game-main");
     w64_thread_affinity_pref(1, "game-main");
     w64_dynprio_protect_self("game-main");
     boot_stage_set(2);
@@ -1454,12 +1472,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
-    w64_log("[6.0.3] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/UCLAMP/SWAPCHAIN_MAX3 ON por padrao, NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
+    w64_log("[6.0.4] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_TOPO_ADAPT=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/SWAPCHAIN_MAX3 ON por padrao, UCLAMP OFF (EPERM Android 16; workers nice -8), TOPO_ADAPT OFF por padrao (botao experimental no launcher; vale no proximo inicio do jogo), NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
             getenv("HP_TOPO") ? getenv("HP_TOPO") : "?",
             getenv("HP_SPIN32") ? getenv("HP_SPIN32") : "?",
             getenv("HP_ADPF_MULTI") ? getenv("HP_ADPF_MULTI") : "?",
             getenv("HP_UCLAMP") ? getenv("HP_UCLAMP") : "?",
             getenv("HP_SWAPCHAIN_MAX3") ? getenv("HP_SWAPCHAIN_MAX3") : "?",
+            getenv("HP_TOPO_ADAPT") ? getenv("HP_TOPO_ADAPT") : "?",
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
@@ -1478,10 +1497,39 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vk_tmp = getenv("RE2_VK_TEMP_DIR");
     re2LoadCustomVulkanDriver(vk_tmp ? vk_tmp : w64_userdir);
 
-    /* Dynamically load selected DXVK backend (1.9.2, 2.6.9-gplall,
-     * 1.10.3-async or optional 3.2.1) with automatic fallback to
-     * 2.6.9 then 1.9.2 when the requested .so fails to load. */
+    /* Dynamically load selected DXVK backend (3.2.1 definitive
+     * default since 6.0.4, 2.6.9-gplall fallback, 1.10.3-async,
+     * 1.9.2) with automatic fallback to 2.6.9 then 1.9.2 when the
+     * requested .so fails to load. Device-creation fallback: the
+     * driver probe (vk_driver.cpp) already rejected candidates
+     * lacking the DXVK 3.2.1 Vulkan 1.3 + required-extension set
+     * while a fallback driver remained; if the effective driver
+     * still lacks them (RE2_VK_DXVK321_OK=0), downgrade the
+     * backend to 2.6.9 here, before any device creation, instead
+     * of letting DXVK 3.2.1 fail inside the game. */
     const char *dxvk_req = getenv("RE2_DXVK_BACKEND");
+    int dxvk321_downgraded = 0;
+    /* Mirror hp_dxvk_load_backend's parse (and vk_driver.cpp):
+     * unset/empty/unknown requests load the 6.0.4 default 3.2.1,
+     * so the requirements downgrade applies to them too; only an
+     * explicit known other backend opts out. */
+    int dxvk_req_is_321 = !(dxvk_req && *dxvk_req
+        && !strstr(dxvk_req, "3.2") && !strstr(dxvk_req, "321")
+        && (strstr(dxvk_req, "1.10") || strstr(dxvk_req, "1103")
+            || strstr(dxvk_req, "async1103")
+            || dxvk_req[0] == '2' || strstr(dxvk_req, "gpl")
+            || strstr(dxvk_req, "269")
+            || strstr(dxvk_req, "1.9") || strstr(dxvk_req, "192")));
+    if (dxvk_req_is_321) {
+        const char *ok321 = getenv("RE2_VK_DXVK321_OK");
+        if (ok321 && atoi(ok321) == 0) {
+            w64_log("[dxvk] fallback: effective driver '%s' lacks DXVK 3.2.1 requirements; using DXVK 2.6.9 (requested %s)",
+                    getenv("RE2_VK_EFFECTIVE_NAME") ? getenv("RE2_VK_EFFECTIVE_NAME") : "?",
+                    dxvk_req ? dxvk_req : "(null=default 3.2.1)");
+            dxvk_req = "2.6.9";
+            dxvk321_downgraded = 1;
+        }
+    }
     if (hp_dxvk_load_backend(dxvk_req, w64_userdir, re2GetVulkanInstanceProcAddr()) != 0) {
         w64_log("[android] FATAL: failed to load any DXVK backend");
         return 1;
@@ -1510,8 +1558,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int is_dxvk_321 = (dxvk_backend == DXVK_BACKEND_321);
     /* Boot log of the EFFECTIVE DXVK version (after any loader
      * fallback), so a phone log always proves which backend ran. */
-    w64_log("[dxvk] effective backend=%s requested=%s (default/preset Mali stays 2.6.9; 3.2.1 is opt-in only)",
-            dxvk_loaded_name, dxvk_req ? dxvk_req : "(null)");
+    w64_log("[dxvk] effective backend=%s requested=%s fallback=%s driver='%s' (6.0.4: 3.2.1+FristOneRR definitive default, 2.6.9+rc17 fallback)",
+            dxvk_loaded_name, dxvk_req ? dxvk_req : "(null)",
+            dxvk321_downgraded ? "dxvk321-requirements" : "none",
+            getenv("RE2_VK_EFFECTIVE_NAME") ? getenv("RE2_VK_EFFECTIVE_NAME") : "?");
     if (is_dxvk_269 || is_dxvk_1103 || is_dxvk_321) {
         char cdir[1200];
         snprintf(cdir, sizeof cdir, "%s/%s", w64_userdir,
@@ -1546,6 +1596,29 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     const char *vendor_pre = getenv("RE2_VK_VENDOR_ID");
     int is_mali_gpu = (vendor_pre && strtol(vendor_pre, NULL, 0) == 0x13B5)
         || (gpu_name && strstr(gpu_name, "Mali") != NULL);
+    /* kfail470 (owner's 6.0.3 log): FristOneRR's Kraid shader
+     * compiler panics on a fragment shader with a
+     * VK_FORMAT_B10G11R11_UFLOAT_PACK32 color attachment
+     * (fs.55f71f17..., error -13, "Kraid off for this process").
+     * The DXVK 3.2.1 build remaps DXGI_FORMAT_R11G11B10_FLOAT to
+     * VK_FORMAT_R16G16B16A16_SFLOAT when HP_R11G11B10_RGBA16F=1
+     * (prepare_321.py patch in DXGIVkFormatTable). Gate it on
+     * exactly the proven-broken combo -- Mali + effective
+     * FristOneRR driver + DXVK 3.2.1 (the mali_g99 definitive
+     * profile) -- so rc17/2.6.9 paths keep the packed format.
+     * setenv overwrite=0: an explicit debug.re7recomp.env
+     * HP_R11G11B10_RGBA16F=0/1 always wins (kill-switch/bisect).
+     * Cost: RGBA16F is 8 B/texel vs 4 B packed (2x bandwidth and
+     * memory for those targets), accepted to avoid the panic. */
+    {
+        const char *eff_drv = getenv("RE2_VK_EFFECTIVE_NAME");
+        int frist_effective = eff_drv && strstr(eff_drv, "FristOneRR") != NULL;
+        if (is_dxvk_321 && is_mali_gpu && frist_effective)
+            setenv("HP_R11G11B10_RGBA16F", "1", 0);
+        w64_log("[dxvk] R11G11B10->RGBA16F remap=%s (kfail470 Kraid guard; mali=%d frist=%d dxvk321=%d; HP_R11G11B10_RGBA16F=0 disables)",
+                getenv("HP_R11G11B10_RGBA16F") ? getenv("HP_R11G11B10_RGBA16F") : "0(unset)",
+                is_mali_gpu, frist_effective, is_dxvk_321);
+    }
     int mali_269_no_gpl = is_dxvk_269 && is_mali_gpu;
     /* White/blown foliage on 0.5.17 (visual report, no texture/shader
      * error in log): dxvk.useEarlyDiscard=True and
@@ -1631,17 +1704,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 vram_manual ? vram_manual_env : "1800", tbdr_safe ? "on" : "off");
     }
     const char *sh_env = getenv("HP_DXVK_ASYNC_THREADS");
-    /* Default 2 (leave big cores to game/JIT). HP_DXVK_ASYNC_THREADS=3
-     * is the gated A/B for the "3 compiler threads in loading" idea:
-     * dxvk.conf is read once at device creation, so a loading-only
-     * count cannot be switched mid-session from here, and 3 by
-     * default would also compete during gameplay pipeline compiles.
-     * The env now wins in system_mali mode too (it was silently
-     * ignored there); unset keeps the exact previous default. */
-    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 2;
+    /* 6.0.4: default 3 compiler threads (mali_g99 profile value;
+     * the launcher pref defaults to "3" and the preset writes "3").
+     * An explicit launcher choice always wins via the env; unset
+     * (native-only launch) also gets 3. dxvk.conf is read once at
+     * device creation, so the count is boot-time only. */
+    int compiler_threads = (sh_env && *sh_env) ? atoi(sh_env) : 3;
     if (compiler_threads < 1) compiler_threads = 1;
     if (compiler_threads > 6) compiler_threads = 6;
-    w64_log("[dxvk] numCompilerThreads=%d source=%s (default 2; =3 via HP_DXVK_ASYNC_THREADS, conf is boot-time only)",
+    w64_log("[dxvk] numCompilerThreads=%d source=%s (default 3 since 6.0.4; explicit launcher choice wins, conf is boot-time only)",
             compiler_threads, (sh_env && *sh_env) ? "HP_DXVK_ASYNC_THREADS" : "default");
 
     if (!getenv("DXVK_CONFIG_FILE")) {
@@ -1916,8 +1987,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     "d3d11.allowMapFlagNoWait = True\n",
                     use_early_discard ? "True" : "False");
             } else if (is_dxvk_321) {
-                /* DXVK 3.2.1 (upstream doitsujin, opt-in only; default
-                 * and Mali preset stay 2.6.9). Only keys verified in
+                /* DXVK 3.2.1 (upstream doitsujin; definitive default
+                 * + Mali preset since 6.0.4, 2.6.9 fallback). Only
+                 * keys verified in
                  * the v3.2.1 source (dxvk_options.cpp /
                  * d3d11_options.cpp / dxgi_options.cpp / dxvk.conf)
                  * are emitted. Adapted from the validated Mali 2.6.9
@@ -2056,7 +2128,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     w64_log("[diag] Render: %dx%d | Preset: %s | FPS cap: %d | FrameQ: %d | TbdrSafe: %s | CPU: %s | Shaders: %s | Interlaced: %s | Telemetry: %s | GpuProf: %s | HUD: %s | Turbo: %s | JIT: re2jit-v4",
             g_sw, g_sh, preset, fps_cap, frame_q, tbdr_safe ? "on" : "off",
             getenv("W64_NCPU") && *getenv("W64_NCPU") ? getenv("W64_NCPU") : "auto",
-            getenv("HP_DXVK_ASYNC_THREADS") && *getenv("HP_DXVK_ASYNC_THREADS") ? getenv("HP_DXVK_ASYNC_THREADS") : "4",
+            getenv("HP_DXVK_ASYNC_THREADS") && *getenv("HP_DXVK_ASYNC_THREADS") ? getenv("HP_DXVK_ASYNC_THREADS") : "3",
             (getenv("HP_RE2_INTERLACED") && *getenv("HP_RE2_INTERLACED")) ? (atoi(getenv("HP_RE2_INTERLACED")) ? "on" : "off") : "auto",
             (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) ? "on" : "off",
             (getenv("HP_GPU_PROF") && atoi(getenv("HP_GPU_PROF")) != 0) ? "on" : "off",

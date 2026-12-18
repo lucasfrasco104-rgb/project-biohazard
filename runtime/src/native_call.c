@@ -163,16 +163,21 @@ int hp_dxvk_load_backend(const char *ver, const char *userdir, void *vk_gipa)
 {
     if (g_dxvk) return 0;
     /* Parse the request explicitly, most specific first: "3.2.1" and
-     * "1.10.3-async" must
-     * never fall through to the 1.9.2 default just because it starts with
-     * '1'. Unknown/empty requests keep the historical 1.9.2 default. */
-    const char *requested = "libhp_dxvk_192.so";
+     * "1.10.3-async" must never fall through to a default just
+     * because it starts with '1'. Unknown/empty requests get the
+     * 6.0.4 definitive default, 3.2.1 (fallback chain below still
+     * lands on 2.6.9 then 1.9.2 if it cannot load). */
+    const char *requested = "libhp_dxvk_321.so";
     if (ver && (strstr(ver, "3.2") || strstr(ver, "321")))
         requested = "libhp_dxvk_321.so";
     else if (ver && (strstr(ver, "1.10") || strstr(ver, "1103") || strstr(ver, "async1103")))
         requested = "libhp_dxvk_1103.so";
     else if (ver && (ver[0] == '2' || strstr(ver, "gpl") || strstr(ver, "269")))
         requested = "libhp_dxvk_269.so";
+    else if (ver && (strstr(ver, "1.9") || strstr(ver, "192")))
+        /* Explicit 1.9.2 must stay selectable: before 6.0.4 it
+         * only worked by falling through to the old default. */
+        requested = "libhp_dxvk_192.so";
     /* Candidates in order: requested, then 2.6.9, then 1.9.2 (deduplicated).
      * A candidate is only accepted after dlopen + dlsym + get_fn() all
      * validate; bind_host is called once, on the accepted backend only. */
@@ -527,6 +532,10 @@ void w64_native_call(CPU *c, uint64_t fn)
         static __thread int aff_done;
         if (!aff_done) {
             aff_done = 1;
+            /* HP_TOPO_ADAPT: same -12 ladder as game-main before
+             * placement/protect (no-op with the toggle off); the
+             * worker cap follows the worse achieved value. */
+            w64_topo_adapt_boost_self("present-submit");
             w64_thread_affinity_pref(1, "present-submit");
             w64_dynprio_protect_self("present-submit");
         }

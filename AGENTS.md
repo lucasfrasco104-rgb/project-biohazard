@@ -26,18 +26,18 @@ Clean-room on-device static/lazy recompilation of **RE Engine (2019)** (PC Steam
 Target device: Redmi Note 14, Helio G99, **Mali-G57 MC2**, Android 16, ABI `arm64-v8a` only.
 These rules are fixed for every AI/agent working on this fork; do not relitigate them per task.
 
-- **GPU driver**: the working custom driver is **PanVK faux123 universal** (Mesa, ICD-only).
-  FristOneRR builds do **not** work on this phone. Vulkan wrappers (FristOneRR wrapper,
-  wrapper-leegao) are abandoned and proven not to load/work in this APK — never reintroduce them,
-  not even behind a toggle.
-- **DXVK**: **2.6.9 is the play backend** on Mali. 2.4.1 is proven bad on this phone (recreates the
-  surface ~2x/frame, backgrounding crash). 1.10.3-async gave no FPS gain. The launcher default
-  (1.9.2) does not change without the owner's explicit say-so. DXVK 3.2.1 (6.0.2) is an opt-in
-  experimental test backend only (own `dxvk321_cache`); it needs Vulkan 1.3 + maintenance5/6,
-  load_store_op_none, depth_clip_enable, robustness2 and may not load on PanVK -- never make it
-  the default/preset without the owner's explicit say-so and a passing phone test. Likewise the
-  bundled PanVK FristOneRR v4.0.1 (6.0.2) is an explicit test option only; auto/Mali stays
-  faux123 rc17 (earlier FristOneRR builds did not work on this phone).
+- **GPU driver**: since 6.0.4 (owner order after the proven 6.0.3 phone session) the Auto
+  default on Mali is the **bundled PanVK FristOneRR v4.0.1** (Mesa 27.0.0), with **PanVK
+  faux123 rc17** as automatic fallback and explicit option (chain: imported > FristOneRR >
+  rc17 > System). Earlier FristOneRR builds did not work on this phone; v4.0.1 proved itself
+  in the 6.0.3 session. Vulkan wrappers (FristOneRR wrapper, wrapper-leegao) stay abandoned —
+  never reintroduce them, not even behind a toggle.
+- **DXVK**: since 6.0.4 **3.2.1 is the default + Mali preset backend** (own `dxvk321_cache`),
+  paired with FristOneRR; **2.6.9 is the automatic fallback** (load failure or missing
+  Vulkan 1.3 + maintenance5/6, load_store_op_none, depth_clip_enable, robustness2) and stays
+  selectable. 2.4.1 is proven bad on this phone (recreates the surface ~2x/frame,
+  backgrounding crash). 1.10.3-async gave no FPS gain. Defaults do not change again without
+  the owner's explicit say-so and a passing phone test.
 - **Never patch `re7.exe`** (or any game binary): no proven FPS gain, can break the JIT.
   Never commit game files (see clean-room boundary above).
 - **TSO** (x86 total-store-order emulation changes) stays **out** without explicit owner approval,

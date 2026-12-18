@@ -270,6 +270,7 @@ public class Re7Activity extends SDLActivity {
         int fpsCap = FpsCap.normalize((in != null && in.hasExtra("fps_cap")) ? in.getIntExtra("fps_cap", 60) : prefs.getInt(Launcher.PREF_FPS, 60));
         if (padView != null) padView.setFpsCap(fpsCap);
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
+        boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", false) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -289,13 +290,13 @@ public class Re7Activity extends SDLActivity {
         if (waitRequested) jitPrecompileAll = true;
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
-        String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "2");
+        String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "3");
         String aspectMode = (in != null && in.hasExtra("aspect_mode")) ? in.getStringExtra("aspect_mode") : prefs.getString(Launcher.PREF_ASPECT, "full");
         String interlacedMode = (in != null && in.hasExtra("interlaced_mode")) ? in.getStringExtra("interlaced_mode") : prefs.getString(Launcher.PREF_INTERLACED, "auto");
         boolean gpuProf = (in != null && in.hasExtra("gpu_prof")) ? in.getBooleanExtra("gpu_prof", false) : prefs.getBoolean(Launcher.PREF_GPU_PROF, false);
         int frameQueue = (in != null && in.hasExtra("frame_queue")) ? in.getIntExtra("frame_queue", 1) : prefs.getInt(Launcher.PREF_FRAME_QUEUE, 1);
         boolean tbdrSafe = (in != null && in.hasExtra("tbdr_safe")) ? in.getBooleanExtra("tbdr_safe", true) : prefs.getBoolean(Launcher.PREF_TBDR_SAFE, true);
-        String dxvkVer = (in != null && in.hasExtra("dxvk_ver")) ? in.getStringExtra("dxvk_ver") : prefs.getString(Launcher.PREF_DXVK_VER, "1.9.2");
+        String dxvkVer = (in != null && in.hasExtra("dxvk_ver")) ? in.getStringExtra("dxvk_ver") : prefs.getString(Launcher.PREF_DXVK_VER, "3.2.1");
         String dxvkAsync = (in != null && in.hasExtra("dxvk_async")) ? in.getStringExtra("dxvk_async") : prefs.getString(Launcher.PREF_DXVK_ASYNC, "gpl_async");
         String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, MaliPreset.VRAM_MB);
         int rumbleMode = (in != null && in.hasExtra("rumble_mode")) ? in.getIntExtra("rumble_mode", 3) : prefs.getInt(Launcher.PREF_RUMBLE, 3);
@@ -337,7 +338,11 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("HP_GPU_PROF", gpuProf ? "1" : "0");
         nativeSetenv("HP_MAX_FRAME_LATENCY", String.valueOf(frameQueue));
         nativeSetenv("HP_TBDR_SAFE", tbdrSafe ? "1" : "0");
-        nativeSetenv("RE2_DXVK_BACKEND", dxvkVer != null ? dxvkVer : "1.9.2");
+        // HP_TOPO_ADAPT (default OFF): exported once at game-process
+        // boot; toggling in the launcher applies next game start.
+        // debug.re7recomp.env HP_TOPO_ADAPT=1/0 still wins natively.
+        nativeSetenv("HP_TOPO_ADAPT", topoAdapt ? "1" : "0");
+        nativeSetenv("RE2_DXVK_BACKEND", dxvkVer != null ? dxvkVer : "3.2.1");
         nativeSetenv("RE2_DXVK_ASYNC", dxvkAsync != null ? dxvkAsync : "gpl_async");
         if (vramMb != null && !vramMb.isEmpty() && !"auto".equals(vramMb)) nativeSetenv("W64_VRAM_MB", vramMb);
         else nativeSetenv("W64_VRAM_MB", "");
@@ -409,35 +414,67 @@ public class Re7Activity extends SDLActivity {
                 nativeSetenv("RE2_VK_DRIVER", effectiveVkMode);
             }
         }
-        /* Bundled PanVK default: offered to native code in every auto
-         * launch, imported driver or not. The native chain on Mali is
-         * imported > bundled > System: an imported driver is tried
-         * first, and only its load/probe failure falls through to the
-         * bundled driver before System. Explicit system/turnip/custom
-         * selections never reach it. A stale custom:<id> whose driver
-         * was deleted normalizes to auto here instead of falling
-         * through to System on Mali. Native still gates the bundled
-         * driver to ARM/Mali vendor GPUs. */
-        /* Explicit bundled FristOneRR v4.0.1 test selection: resolve
-         * to the native custom-driver path with its extracted dir.
-         * Extraction/verification failure falls back to auto (the
-         * imported > bundled rc17 > System chain), never to a
-         * half-extracted driver. Auto/default never reaches here. */
+        /* Bundled PanVK drivers (6.0.4 definitive, owner order after
+         * the proven 6.0.3 session): Auto on Mali resolves to the
+         * bundled FristOneRR v4.0.1, with faux123 rc17 as automatic
+         * fallback and System last; an imported driver still wins
+         * Auto (it was installed deliberately) but its load/probe
+         * failure now falls through FristOneRR -> rc17 -> System.
+         * Explicit FristOneRR pins it (fallback rc17); explicit
+         * rc17 pins the old default with no FristOneRR fallback
+         * (choosing it usually means FristOneRR misbehaves there).
+         * Extraction/verification failure never hands native a
+         * half-extracted driver: FristOneRR extraction failure
+         * falls to rc17, rc17 extraction failure to System, both
+         * logged. A stale custom:<id> whose driver was deleted
+         * normalizes to auto. Native still gates bundled drivers
+         * to ARM/Mali vendor GPUs and reports the effective driver
+         * + fallback in its summary log line. */
+        VulkanDriverManager.CustomDriver bundledPrimary = null;
+        VulkanDriverManager.CustomDriver bundledFallback = null;
         if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(effectiveVkMode)) {
             VulkanDriverManager.CustomDriver frist =
                     VulkanDriverManager.ensureBundledFristOneRR(this);
+            VulkanDriverManager.CustomDriver rc17 =
+                    VulkanDriverManager.ensureBundledPanVk(this);
             if (frist != null) {
                 effectiveVkMode = "custom";
                 nativeSetenv("RE2_VK_DRIVER", "custom");
                 nativeSetenv("RE2_VK_DRIVER_DIR", frist.dirPath);
                 nativeSetenv("RE2_VK_DRIVER_LIB", frist.libName);
                 nativeSetenv("RE2_VK_DRIVER_NAME", frist.name);
+                bundledFallback = rc17;
                 Log.i("RE7Recomp", "[driver] effective driver selection: "
-                        + frist.name + " (explicit opt-in test; auto/default stays PanVK faux123 rc17)");
+                        + frist.name + " (explicit; fallback="
+                        + (rc17 != null ? rc17.name : "none") + ")");
+            } else if (rc17 != null) {
+                effectiveVkMode = "custom";
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", rc17.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", rc17.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", rc17.name);
+                Log.w("RE7Recomp", "[driver] bundled FristOneRR v4.0.1 extraction failed; fallback to "
+                        + rc17.name);
             } else {
-                Log.w("RE7Recomp", "[driver] bundled FristOneRR v4.0.1 extraction failed; falling back to auto");
-                effectiveVkMode = "auto";
-                nativeSetenv("RE2_VK_DRIVER", "auto");
+                Log.w("RE7Recomp", "[driver] bundled FristOneRR + rc17 extraction failed; falling back to system");
+                effectiveVkMode = "system";
+                nativeSetenv("RE2_VK_DRIVER", "system");
+            }
+        } else if (VulkanDriverManager.MODE_BUNDLED_RC17.equals(effectiveVkMode)) {
+            VulkanDriverManager.CustomDriver rc17 =
+                    VulkanDriverManager.ensureBundledPanVk(this);
+            if (rc17 != null) {
+                effectiveVkMode = "custom";
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", rc17.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", rc17.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", rc17.name);
+                Log.i("RE7Recomp", "[driver] effective driver selection: "
+                        + rc17.name + " (explicit; no FristOneRR fallback)");
+            } else {
+                Log.w("RE7Recomp", "[driver] bundled faux123 rc17 extraction failed; falling back to system");
+                effectiveVkMode = "system";
+                nativeSetenv("RE2_VK_DRIVER", "system");
             }
         }
         if (!"auto".equals(effectiveVkMode) && !"system".equals(effectiveVkMode)
@@ -445,13 +482,21 @@ public class Re7Activity extends SDLActivity {
             effectiveVkMode = "auto";
             nativeSetenv("RE2_VK_DRIVER", "auto");
         }
-        VulkanDriverManager.CustomDriver bundled = null;
         if ("auto".equals(effectiveVkMode)) {
-            bundled = VulkanDriverManager.ensureBundledPanVk(this);
+            bundledPrimary = VulkanDriverManager.ensureBundledFristOneRR(this);
+            bundledFallback = VulkanDriverManager.ensureBundledPanVk(this);
+            Log.i("RE7Recomp", "[driver] auto selection: primary="
+                    + (bundledPrimary != null ? bundledPrimary.name : "none")
+                    + " fallback="
+                    + (bundledFallback != null ? bundledFallback.name : "none")
+                    + " (native chain on Mali: imported > primary > fallback > System)");
         }
-        nativeSetenv("RE2_VK_BUNDLED_PANVK_DIR", bundled != null ? bundled.dirPath : "");
-        nativeSetenv("RE2_VK_BUNDLED_PANVK_LIB", bundled != null ? bundled.libName : "");
-        nativeSetenv("RE2_VK_BUNDLED_PANVK_NAME", bundled != null ? bundled.name : "");
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_DIR", bundledPrimary != null ? bundledPrimary.dirPath : "");
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_LIB", bundledPrimary != null ? bundledPrimary.libName : "");
+        nativeSetenv("RE2_VK_BUNDLED_PANVK_NAME", bundledPrimary != null ? bundledPrimary.name : "");
+        nativeSetenv("RE2_VK_FALLBACK_PANVK_DIR", bundledFallback != null ? bundledFallback.dirPath : "");
+        nativeSetenv("RE2_VK_FALLBACK_PANVK_LIB", bundledFallback != null ? bundledFallback.libName : "");
+        nativeSetenv("RE2_VK_FALLBACK_PANVK_NAME", bundledFallback != null ? bundledFallback.name : "");
 
         /* Internal render resolution scaling + optional letterboxed aspect ratio (Full / 16:9 / 16:10 / 4:3) */
         String resMode = (in != null && in.hasExtra("res_mode")) ? in.getStringExtra("res_mode") : prefs.getString(Launcher.PREF_RES, "720");
