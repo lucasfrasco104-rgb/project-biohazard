@@ -1,3 +1,10 @@
+// Explicit imports: Gradle's `java` extension accessor shadows the `java`
+// package in Kotlin DSL, so qualified `java.security...`/`java.util...`
+// names do not resolve here (CI run 50348290354). Use the simple names.
+import java.io.File
+import java.security.MessageDigest
+import java.util.Base64
+
 plugins { id("com.android.application") }
 
 android {
@@ -105,7 +112,7 @@ val materializeLauncherIcons by tasks.registering {
                         "(regenerate it per tools/launcher-icons/README.md)")
             }
             val bytes = try {
-                java.util.Base64.getDecoder()
+                Base64.getDecoder()
                     .decode(b64File.readText().filter { !it.isWhitespace() })
             } catch (e: IllegalArgumentException) {
                 throw GradleException("Launcher icon $b64Name is not valid base64: ${e.message}")
@@ -125,7 +132,7 @@ val materializeLauncherIcons by tasks.registering {
             if (be32(16) != dims.first || be32(20) != dims.second) {
                 fail("decoded to ${be32(16)}x${be32(20)}, expected ${dims.first}x${dims.second}")
             }
-            val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+            val sha256 = MessageDigest.getInstance("SHA-256")
                 .digest(bytes)
                 .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
             if (sha256 != expectedSha256) {
