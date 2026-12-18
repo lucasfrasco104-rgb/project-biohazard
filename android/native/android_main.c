@@ -473,12 +473,17 @@ static void env_from_property(void)
  * a direct mechanism to corrupt guest memory/strings or feed the
  * guest wrong data/metadata before that point were OFF by default
  * (0.5.17-0.5.25). 6.0.0 owner order 2026-12-17 night ("ativar os
- * outros, JIT deep FORA"): NEON/IO/DIRCACHE now default ON via
- * defaults_on_600() below -- defects found in the 0.5.24 audit were
- * fixed there, but they have NEVER run on the phone since, the
- * black-screen culprit was never isolated, and turning all three on
- * in one build forfeits the one-at-a-time bisect. Kill-switch per
- * suspect: debug.re7recomp.env NAME=0. Still OFF:
+ * outros, JIT deep FORA") turned NEON/IO/DIRCACHE default ON and
+ * the black screen RETURNED on the owner's 6.0.0 phone test.
+ * 6.0.1 owner order: HP_IO_CACHE default OFF again (explicit "0"
+ * in defaults_on_601() below; io_cache.c treats unset as enabled,
+ * so merely dropping it from the ON list would NOT disable it),
+ * NEON/DIRCACHE stay ON -- they remain unproven suspects, and if
+ * the black screen persists the next bisect step is NAME=0 on
+ * them one at a time. Manual re-enable for bisect:
+ * debug.re7recomp.env HP_IO_CACHE=1 (env_from_property() runs
+ * first and every default below is setenv overwrite=0, so an
+ * explicit property always wins). Still OFF:
  *   - jit-deep codegen (fusion/DFE/direct-link) + cache v8, gated in
  *     the JIT itself (W64_JIT_DEEP=1 re-enables; v6/v7 never load);
  *   - HP_NEON_COPY: HLE memcpy/memset/memmove write guest buffers
@@ -488,7 +493,9 @@ static void env_from_property(void)
  *   - HP_DIRCACHE: guest-visible stat/listing metadata + host-path
  *     resolution cache (stat hit logged right before the truncated
  *     #13; stale metadata can divert the guest before save-read).
- * Everything else from the integration stays ON (dynprio
+ * (HP_IO_CACHE above is the 6.0.1 default-OFF suspect; NEON and
+ * DIRCACHE are the still-ON suspects.) Everything else from the
+ * integration stays ON (dynprio
  * protect-only -- worker demotion OFF by default since the 0.5.22
  * log, HP_DYNPRIO=1 re-enables for bisect --, idle-poll,
  * yield, tick, xinput cache, scratch, contain, memshed, frame-relief,
@@ -497,23 +504,27 @@ static void env_from_property(void)
  * launcher features): audit + log timing give them no mechanism to
  * truncate a guest string or stall the guest before save-read (see
  * report, item by item). env_from_property() applies first, so an
- * explicit NAME=0 there always wins over the 6.0.0 defaults. */
+ * explicit NAME=0/=1 there always wins over the 6.0.1 defaults. */
 static void black_screen_suspects_defaults(void)
 {
-    /* 6.0.0: nothing forced off here anymore. JIT-deep/direct-link
-     * stay off by their own JIT-side gate (unset = off, owner order);
-     * NEON/IO/DIRCACHE defaults live in defaults_on_600(). */
+    /* 6.0.1: nothing forced off here. JIT-deep/direct-link stay
+     * off by their own JIT-side gate (unset = off, owner order);
+     * NEON/DIRCACHE default ON and HP_IO_CACHE default OFF live in
+     * defaults_on_601(). */
 }
 
-/* 6.0.0 (owner order 2026-12-17 night: "ativar os outros, JIT deep
- * FORA", one build): the gated experiments below now default ON.
- * setenv(...,0) after env_from_property() means an explicit
- * debug.re7recomp.env NAME=0 always wins -- that is the per-gate
- * kill-switch, no rebuild needed to bisect. W64_JIT_DEEP /
+/* 6.0.1 (black screen returned on the 6.0.0 phone test; owner
+ * order: disable ONLY HP_IO_CACHE by default): the gated
+ * experiments below default ON, HP_IO_CACHE defaults OFF via an
+ * explicit setenv("HP_IO_CACHE","0",0) -- required because
+ * io_cache.c treats unset as enabled. setenv(...,0) after
+ * env_from_property() means an explicit debug.re7recomp.env
+ * NAME=0 (kill-switch) or HP_IO_CACHE=1 (manual re-enable for
+ * bisect) always wins, no rebuild needed. W64_JIT_DEEP /
  * direct-link are deliberately NOT in this list (owner: JIT deep
  * stays out) and cache stays v8 (no v9, v5/v8 untouched). No FPS
  * gain is claimed for any of these; the phone test decides. */
-static void defaults_on_600(void)
+static void defaults_on_601(void)
 {
     static const char *const on_by_default[] = {
         "HP_TOPO", /* disjoint masks big 0xc0/workers 0x3c/audio-io 0x03 */
@@ -521,12 +532,15 @@ static void defaults_on_600(void)
         "HP_ADPF_MULTI", /* ADPF setThreads protected+workers */
         "HP_UCLAMP", /* sched_util_min 768 workers, best-effort */
         "HP_SWAPCHAIN_MAX3", /* swapchain cap 3, MAILBOX intacto */
-        "HP_NEON_COPY", /* suspeita tela-preta: defeitos corrigidos 0.5.24, nunca rodou no celular; kill-switch =0 */
-        "HP_IO_CACHE", /* suspeita tela-preta: pak LRU+save memcache; kill-switch =0 */
-        "HP_DIRCACHE", /* suspeita tela-preta: stat/list TTL 250ms; kill-switch =0 */
+        "HP_NEON_COPY", /* suspeita tela-preta ainda ON na 6.0.1; kill-switch =0 */
+        "HP_DIRCACHE", /* suspeita tela-preta ainda ON na 6.0.1: stat/list TTL 250ms; kill-switch =0 */
     };
     for (size_t i = 0; i < sizeof on_by_default / sizeof *on_by_default; i++)
         setenv(on_by_default[i], "1", 0);
+    /* 6.0.1: HP_IO_CACHE OFF por padrao (tela preta voltou na
+     * 6.0.0). overwrite=0: debug.re7recomp.env HP_IO_CACHE=1
+     * reativa manualmente p/ bisect. */
+    setenv("HP_IO_CACHE", "0", 0);
 }
 
 static int g_rc = -1;
@@ -1357,7 +1371,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 {
     env_from_property();
     black_screen_suspects_defaults();
-    defaults_on_600();
+    defaults_on_601();
     snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.re7recomp/files/game");
     snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.re7recomp/files/user");
     mkdir(w64_userdir, 0777);
@@ -1429,19 +1443,22 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
      * session (debug.re7recomp.env NAME=1) used to print the same
      * "off by default" line, so its log could not prove which suspect
      * was actually re-enabled. Values are post env_from_property() +
-     * black_screen_suspects_defaults(); unset jit-deep = off. */
-    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s W64_JIT_DIRECT_LINK=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (6.0.0: JIT-deep OFF por ordem do dono, NEON/IO/DIRCACHE ON por padrao, cache v8; kill-switch debug.re7recomp.env NAME=0)",
+     * black_screen_suspects_defaults() + defaults_on_601(); unset jit-deep = off. */
+    w64_log("[tela-preta] suspects effective: W64_JIT_DEEP=%s W64_JIT_DIRECT_LINK=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (6.0.1: JIT-deep OFF por ordem do dono, NEON/DIRCACHE ON por padrao, HP_IO_CACHE OFF por padrao, cache v8; kill-switch debug.re7recomp.env NAME=0, reativar IO com HP_IO_CACHE=1)",
             getenv("W64_JIT_DEEP") ? getenv("W64_JIT_DEEP") : "0(unset)",
             getenv("W64_JIT_DIRECT_LINK") ? getenv("W64_JIT_DIRECT_LINK") : "0(unset,deep-gated)",
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
-    w64_log("[6.0.0] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s (ON por padrao; kill-switch debug.re7recomp.env NAME=0; JIT-deep fora)",
+    w64_log("[6.0.1] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (gates ON por padrao, HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar IO com HP_IO_CACHE=1; JIT-deep fora)",
             getenv("HP_TOPO") ? getenv("HP_TOPO") : "?",
             getenv("HP_SPIN32") ? getenv("HP_SPIN32") : "?",
             getenv("HP_ADPF_MULTI") ? getenv("HP_ADPF_MULTI") : "?",
             getenv("HP_UCLAMP") ? getenv("HP_UCLAMP") : "?",
-            getenv("HP_SWAPCHAIN_MAX3") ? getenv("HP_SWAPCHAIN_MAX3") : "?");
+            getenv("HP_SWAPCHAIN_MAX3") ? getenv("HP_SWAPCHAIN_MAX3") : "?",
+            getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
+            getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
+            getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
     if (chdir(w64_gamedir)) {}

@@ -19,8 +19,16 @@ import java.io.OutputStream;
 
 /**
  * Looping video backdrop for the launcher hero screen: the
- * owner's house video (H.264 1600x720, 30 fps, 8 s, no audio
- * track), cover-cropped behind the vignette/HUD/dock.
+ * owner's house video, "tipo 2" reset (H.264 1600x720 = 20:9,
+ * 24 fps, 5.875 s, NO audio track): slow zoom-in, then the
+ * image darkens to black over ~0.6 s, the loop resets in the
+ * dark and brightens back over ~0.6 s. The asset is already
+ * center-cropped to the phone's 20:9 ratio (mansion centered,
+ * full-bleed: no side/top/bottom bars), and applyCoverTransform
+ * cover-crops symmetrically on top of that, so it fills the
+ * whole screen with no borders on any ratio. Music is NOT in
+ * this file: LauncherAmbientAudio (piano+wind) is a separate,
+ * constant layer, independent of the video loop/reset.
  *
  * Storage follows the proven text-only-push pattern of the hero
  * photo and ambient audio (base64 assets), split into four parts
@@ -80,8 +88,8 @@ final class LauncherVideoBackgroundView extends TextureView
     private static final String[] PARTS = {
             "launcher_bg.mp4.b64.part01", "launcher_bg.mp4.b64.part02",
             "launcher_bg.mp4.b64.part03", "launcher_bg.mp4.b64.part04"};
-    private static final String CACHE_NAME = "launcher_bg_v1.mp4";
-    private static final long EXPECTED_BYTES = 5524453L;
+    private static final String CACHE_NAME = "launcher_bg_v2.mp4";
+    private static final long EXPECTED_BYTES = 2584380L;
     private static final String TAG = "LauncherBg";
 
     private final Context appContext;
@@ -408,9 +416,10 @@ final class LauncherVideoBackgroundView extends TextureView
     }
 
     /** Cover-crop: scale the video so it fills the view on both
-     *  axes, cropping the overflow symmetrically (the 1600x720
-     *  source matches the target phone's ratio, so there the
-     *  transform is identity). */
+     *  axes, cropping the overflow symmetrically, centered (the
+     *  1600x720 = 20:9 source matches the target phone's ratio,
+     *  so there the transform is identity and there are no
+     *  borders; other ratios crop, never letterbox). */
     private void applyCoverTransform() {
         int w = getWidth();
         int h = getHeight();
