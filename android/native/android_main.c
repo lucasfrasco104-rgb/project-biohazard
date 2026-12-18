@@ -1480,7 +1480,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
             getenv("HP_NEON_COPY") ? getenv("HP_NEON_COPY") : "?",
             getenv("HP_DIRCACHE") ? getenv("HP_DIRCACHE") : "?",
             getenv("HP_IO_CACHE") ? getenv("HP_IO_CACHE") : "?");
-    w64_log("[1.0.0] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_TOPO_ADAPT=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/SWAPCHAIN_MAX3 ON por padrao, UCLAMP OFF (EPERM Android 16; workers nice -8), TOPO_ADAPT ON por padrao desde 1.0.0 (botao no launcher desliga; escolha salva vence; vale no proximo inicio do jogo), NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
+    w64_log("[1.0.1] defaults effective: HP_TOPO=%s HP_SPIN32=%s HP_ADPF_MULTI=%s HP_UCLAMP=%s HP_SWAPCHAIN_MAX3=%s HP_TOPO_ADAPT=%s HP_NEON_COPY=%s HP_DIRCACHE=%s HP_IO_CACHE=%s (TOPO/SPIN32/ADPF_MULTI/SWAPCHAIN_MAX3 ON por padrao, UCLAMP OFF (EPERM Android 16; workers nice -8), TOPO_ADAPT ON por padrao desde 1.0.0 (botao no launcher desliga; escolha salva vence; vale no proximo inicio do jogo), NEON/DIRCACHE/HP_IO_CACHE OFF por padrao; kill-switch debug.re7recomp.env NAME=0, reativar suspeitas com NAME=1; JIT-deep fora)",
             getenv("HP_TOPO") ? getenv("HP_TOPO") : "?",
             getenv("HP_SPIN32") ? getenv("HP_SPIN32") : "?",
             getenv("HP_ADPF_MULTI") ? getenv("HP_ADPF_MULTI") : "?",

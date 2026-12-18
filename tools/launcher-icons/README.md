@@ -21,13 +21,15 @@ will be overwritten.
 | `mipmap-xxhdpi_ic_launcher.png.b64` | `res/mipmap-xxhdpi/ic_launcher.png` | 144x144 |
 | `mipmap-xxxhdpi_ic_launcher.png.b64` | `res/mipmap-xxxhdpi/ic_launcher.png` | 192x192 |
 | `drawable-xxxhdpi_ic_launcher_foreground.png.b64` | `res/drawable-xxxhdpi/ic_launcher_foreground.png` | 432x432 |
+| `drawable-xxxhdpi_ic_launcher_monochrome.png.b64` | `res/drawable-xxxhdpi/ic_launcher_monochrome.png` | 432x432 |
 
 ## Regenerating after an artwork change
 
 ```sh
 cd tools/launcher-icons
 for f in ../../android/app/src/main/res/mipmap-*/ic_launcher.png \
-         ../../android/app/src/main/res/drawable-xxxhdpi/ic_launcher_foreground.png; do
+         ../../android/app/src/main/res/drawable-xxxhdpi/ic_launcher_foreground.png \
+         ../../android/app/src/main/res/drawable-xxxhdpi/ic_launcher_monochrome.png; do
   base64 -w 76 "$f" > "$(basename "$(dirname "$f")")_$(basename "$f").b64"
   sha256sum "$f"
 done
@@ -48,3 +50,29 @@ the size difference). Decoders ignore XMP, so the rendered image is
 bit-identical to the unpadded encode. If the cover art is ever replaced,
 either keep the decoded size at 896336 the same way or update the workflow
 check and this note together.
+
+## Artwork v2 (icon legibility fix, after 1.0.0/code 72)
+
+The 1.0.0 artwork measured mean luminance 7.6/255 with only ~1.3% of
+pixels above 80: at launcher size it read as a near-black square.
+v2 keeps the approved slim BIOHAZARD + 7 artwork but crops tighter
+(subject ~81% of frame width, was ~68%), lifts shadows/midtones
+(gamma 0.76, mean luminance ~31/255), fattens the hairline strokes
+with a dilated bright-mask halo, and puts a dark-slate radial backdrop
+behind it instead of dead black. The adaptive foreground places the
+artwork at 318px on the 432px canvas (was 288px), so the subject fills
+~88% of the 288px visible viewport instead of ~68%; the extreme tip of
+the 7 may touch a circular mask, squircle/rounded masks show it whole.
+A monochrome silhouette layer and `ic_launcher_round` (wired via
+`android:roundIcon`) were added so themed/round OEM launchers never
+fall back to a legacy bitmap. Master: `icone-final-recorte-v2.png`
+(owner's launch folder).
+
+Monochrome cleanup (1.0.1/code 73): the v2 silhouette threshold also
+caught speckled grass highlights below the horizon (41 stray
+components) plus a grass clump fused to the foot of the 7. Removed by
+connected-component filtering, keeping exactly the 9 BIOHAZARD
+letters, the horizon line and the 7 (11 components); the diagonal
+stroke below y=252 was clipped to its fitted edge lines to drop the
+fused clump without touching the stroke. Foreground/legacy icons are
+unchanged (approved artwork, grass included).

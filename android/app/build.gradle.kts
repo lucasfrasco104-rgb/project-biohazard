@@ -16,8 +16,8 @@ android {
         applicationId = "ch.plum.re7recomp"
         minSdk = 29
         targetSdk = 35
-        versionCode = 72
-        versionName = "1.0.0"
+        versionCode = 73
+        versionName = "1.0.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -73,22 +73,27 @@ val launcherIconSpecs = mapOf(
     // b64 file -> (res-relative PNG, width to height, sha256 of PNG bytes)
     "mipmap-mdpi_ic_launcher.png.b64" to Triple(
         "mipmap-mdpi/ic_launcher.png", 48 to 48,
-        "5af3950ac6a48b774ca4adc43f98c24301fcd5198511ea65035010c14c89553a"),
+        "ee8b8b2f4596acf33f6250e39d39dbf56347dcfa878e6a1b68eda71ccd711f11"),
     "mipmap-hdpi_ic_launcher.png.b64" to Triple(
         "mipmap-hdpi/ic_launcher.png", 72 to 72,
-        "550e9fc275459fad3c71f46f423a6b159a16b7d3accd6b91585e257170c3c160"),
+        "7db8b745d939263420b7f18c89bdc209089f68a4ea8c9a9e15b930e854192c84"),
     "mipmap-xhdpi_ic_launcher.png.b64" to Triple(
         "mipmap-xhdpi/ic_launcher.png", 96 to 96,
-        "09ae869bdaef278a78c059622a9630054c739a54b571c8c0de35e6f704a7be6c"),
+        "8b977f9484b60f394763fed8101598b57408817a9bdc59f136493b5324cc51fd"),
     "mipmap-xxhdpi_ic_launcher.png.b64" to Triple(
         "mipmap-xxhdpi/ic_launcher.png", 144 to 144,
-        "3e547d5f563cb288f52716be19201814f3ca4ded1e14bb552beabfc23b0654bb"),
+        "fe402fd6200508ccba05a7c71d76d848f60bbeeb341bfa2b87b5c37b408631e1"),
     "mipmap-xxxhdpi_ic_launcher.png.b64" to Triple(
         "mipmap-xxxhdpi/ic_launcher.png", 192 to 192,
-        "9d6a037fe9b1c39750d4a2abd57201da587772eb629c4fb546d4331ebd8580e2"),
+        "2a16f72b160e5051d9924feeb9a632a8442803f887f24e5049c5e98feb45adac"),
     "drawable-xxxhdpi_ic_launcher_foreground.png.b64" to Triple(
         "drawable-xxxhdpi/ic_launcher_foreground.png", 432 to 432,
-        "1b1d16505ea9cb8b90a83edef097a8fae3d86e124b9797307e4ad5a4f28541a8"),
+        "a145c8dcfb7c10fe78441505e2e803d4ea89521594569bae839f2f4b38b28864"),
+    // Themed-icon silhouette (API 33+ monochrome layer); same .b64 route
+    // so the binary never has to be pushed.
+    "drawable-xxxhdpi_ic_launcher_monochrome.png.b64" to Triple(
+        "drawable-xxxhdpi/ic_launcher_monochrome.png", 432 to 432,
+        "d1de907af04588b0265a3f0849e4b59d7f5b4053b13fee0890bebfc7ccea5ce2"),
 )
 val launcherIconsB64Dir = rootProject.file("../tools/launcher-icons")
 val launcherIconsResDir = file("src/main/res")

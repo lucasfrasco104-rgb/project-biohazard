@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Adaptive-icon background: dark slate matching the artwork edges
+         (pure black read as a dead/black square at launcher size). -->
+    <color name="ic_launcher_background">#141A1F</color>
+</resources>
