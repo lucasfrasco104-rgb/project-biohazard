@@ -911,6 +911,57 @@ for _meta, _old, _new in (
                         'extern "C" VkPipelineCache hp_dxvk_pipeline_cache_handle(void);\n', 1)
         _f.write_text(_t)
 
+# GDI surface (CI run 50409224182 link failure, 1.0.13/code 85): the
+# CMakeLists for this backend excludes d3d11_gdi.cpp/util_gdi.cpp, same
+# as the 1.9.2 backend, but upstream D3D11DXGISurface creates/uses
+# D3D11GDISurface unguarded, so ctor/dtor/Acquire/Release were undefined
+# at link. dxvk-native guards exactly these four call sites with
+# #ifndef DXVK_NATIVE (its meson only adds d3d11_gdi.cpp to non-native
+# builds); replicate that diff, same as prepare_1103.py patch 9.
+# m_gdiSurface then stays nullptr and GetDC/ReleaseDC return
+# DXGI_ERROR_INVALID_CALL, the native behaviour.
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (pTexture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)\n"
+        "      m_gdiSurface = new D3D11GDISurface(m_resource, 0);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (pTexture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)\n"
+        "      m_gdiSurface = new D3D11GDISurface(m_resource, 0);\n"
+        "#endif\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "  D3D11DXGISurface::~D3D11DXGISurface() {\n"
+        "    if (m_gdiSurface)\n"
+        "      delete m_gdiSurface;\n"
+        "  }\n",
+        "  D3D11DXGISurface::~D3D11DXGISurface() {\n"
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      delete m_gdiSurface;\n"
+        "#endif\n"
+        "  }\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (!m_gdiSurface)\n"
+        "      return DXGI_ERROR_INVALID_CALL;\n"
+        "    \n"
+        "    return m_gdiSurface->Acquire(Discard, phdc);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      return m_gdiSurface->Acquire(Discard, phdc);\n"
+        "#endif\n"
+        "    \n"
+        "    return DXGI_ERROR_INVALID_CALL;\n")
+replace("src/d3d11/d3d11_texture.cpp",
+        "    if (!m_gdiSurface)\n"
+        "      return DXGI_ERROR_INVALID_CALL;\n"
+        "\n"
+        "    return m_gdiSurface->Release(pDirtyRect);\n",
+        "#ifndef DXVK_NATIVE\n"
+        "    if (m_gdiSurface)\n"
+        "      return m_gdiSurface->Release(pDirtyRect);\n"
+        "#endif\n"
+        "\n"
+        "    return DXGI_ERROR_INVALID_CALL;\n")
+
+
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE
 # as the pipeline cache (same guard as prepare_271.py).
 _unwired = []
