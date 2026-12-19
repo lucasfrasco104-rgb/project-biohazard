@@ -418,6 +418,8 @@ public class Launcher extends Activity {
 
     private String driverLabel(SharedPreferences p) {
         String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+        if (VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode))
+            return getString(R.string.drv_turnip_gen8);
         if (VulkanDriverManager.MODE_TURNIP27.equals(mode))
             return getString(R.string.drv_turnip27);
         if ("turnip".equals(mode)) return getString(R.string.drv_turnip);
@@ -436,6 +438,10 @@ public class Launcher extends Activity {
             return getString(R.string.drv_frist401);
         if (VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode))
             return getString(R.string.drv_rc17);
+        if (VulkanDriverManager.MODE_PANVK_JIM.equals(mode))
+            return getString(R.string.drv_panvk_jim);
+        if (VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode))
+            return getString(R.string.drv_malisx2_valkyrie);
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
         if ("auto".equals(mode)) {
@@ -915,13 +921,16 @@ public class Launcher extends Activity {
             String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
             VulkanDriverManager.CustomDriver sel =
                     VulkanDriverManager.findSelected(this, p);
-            String shortDrv = VulkanDriverManager.MODE_TURNIP27.equals(mode) ? "Turnip v27 R3"
+            String shortDrv = VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode) ? "Turnip Gen8 V39"
+                    : VulkanDriverManager.MODE_TURNIP27.equals(mode) ? "Turnip v27 R3"
                     : "turnip".equals(mode) ? "Turnip v26 R8"
                     : VulkanDriverManager.MODE_QUALCOMM_886.equals(mode) ? "Qualcomm v886.6"
                     : VulkanDriverManager.MODE_QUALCOMM_891.equals(mode) ? "Qualcomm v891.17"
                     : "system".equals(mode) ? "System"
                     : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR"
                     : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
+                    : VulkanDriverManager.MODE_PANVK_JIM.equals(mode) ? "PanVK Jim r11"
+                    : VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode) ? "malisx2 Valkyrie"
                     : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
                     : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
                     : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK FristOneRR" : "Auto";
@@ -1081,11 +1090,13 @@ public class Launcher extends Activity {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         List<String> modes = new ArrayList<>();
         modes.add("auto");
-        // Adreno options (1.0.13): bundled Turnips first, then the
+        // Adreno options (1.0.13, Gen8 V39 added 1.0.15): bundled
+        // Turnips first, then the
         // import-only Qualcomm slots (proprietary, never bundled;
         // selecting one without a matching import falls back,
         // logged, at launch). All four are native-gated to Adreno:
         // on Mali they fall back to the FristOneRR chain.
+        modes.add(VulkanDriverManager.MODE_TURNIP_GEN8);
         modes.add(VulkanDriverManager.MODE_TURNIP27);
         modes.add("turnip");
         modes.add(VulkanDriverManager.MODE_QUALCOMM_886);
@@ -1093,6 +1104,12 @@ public class Launcher extends Activity {
         modes.add("system");
         modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST);
         modes.add(VulkanDriverManager.MODE_BUNDLED_RC17);
+        // Mali options (1.0.15): explicit only, never the default;
+        // native-gated to Mali, logged FristOneRR fallback. The
+        // malisx2 entry is experimental (may draw nothing without
+        // guest-address memory; see VulkanDriverManager).
+        modes.add(VulkanDriverManager.MODE_PANVK_JIM);
+        modes.add(VulkanDriverManager.MODE_MALISX2_VALKYRIE);
         for (VulkanDriverManager.CustomDriver d : VulkanDriverManager.list(this)) {
             modes.add("custom:" + d.id);
         }

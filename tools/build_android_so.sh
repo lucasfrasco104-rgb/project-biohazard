@@ -40,15 +40,17 @@ if [ -d "$BD/adrenotools" ]; then
   done
 fi
 # Bundled Turnip drivers (Adreno-only options; v26 R8 is also the
-# Adreno Auto driver, v27 R3 explicit only). Copy when fetched; the
-# CI APK gate refuses an APK missing either, so a fetch failure can
+# Adreno Auto driver, v27 R3 and Gen8 V39 explicit only) and bundled
+# explicit Mali options (PanVK JimVulkan r11, experimental ValkyrieVK
+# malisx2; neither is ever the Auto default). Copy when fetched; the
+# CI APK gate refuses an APK missing any, so a fetch failure can
 # never ship silently. No Qualcomm proprietary driver is ever copied
 # here (import-only slots, no redistribution licence).
-for t in "turnip/libvulkan_turnip.so" "turnip27/libvulkan_turnip27.so"; do
+for t in "turnip/libvulkan_turnip.so" "turnip27/libvulkan_turnip27.so" "turnipgen8/libvulkan_turnip_gen8.so" "panvk_jim/libvulkan_panvk_jim.so" "malisx2_valkyrie/libvulkan_malisx2_valkyrie.so"; do
   if [ -f "$ROOT/third_party/$t" ]; then
     cp "$ROOT/third_party/$t" "$J/$(basename "$t")"
   else
-    echo "warning: bundled Turnip $t not fetched (run tools/fetch_deps.sh); CI gate will refuse this APK" >&2
+    echo "warning: bundled driver $t not fetched (run tools/fetch_deps.sh); CI gate will refuse this APK" >&2
   fi
 done
 # The FristOneRR Vulkan wrapper was removed in 0.4.4 (its .so never loaded

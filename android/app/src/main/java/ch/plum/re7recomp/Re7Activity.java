@@ -398,12 +398,15 @@ public class Re7Activity extends SDLActivity {
          * bundled PanVK chain offered below instead of handing a
          * Qualcomm driver to a Mali GPU. */
         boolean adrenoCustomSelection = false;
+        boolean maliCustomSelection = false;
         if ("custom".equals(vkMode)) {
             String cn = in.getStringExtra("vk_name");
             String cl = in.getStringExtra("vk_lib");
-            adrenoCustomSelection = VulkanDriverManager.isAdrenoDriver(
+            VulkanDriverManager.CustomDriver named =
                     new VulkanDriverManager.CustomDriver("", cn != null ? cn : "",
-                            "", cl != null ? cl : ""));
+                            "", cl != null ? cl : "");
+            adrenoCustomSelection = VulkanDriverManager.isAdrenoDriver(named);
+            maliCustomSelection = VulkanDriverManager.isMaliDriver(named);
             effectiveVkMode = "custom";
             nativeSetenv("RE2_VK_DRIVER", "custom");
             nativeSetenv("RE2_VK_DRIVER_DIR", in.getStringExtra("vk_dir"));
@@ -416,6 +419,7 @@ public class Re7Activity extends SDLActivity {
             VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, prefs);
             if (cd != null) {
                 adrenoCustomSelection = VulkanDriverManager.isAdrenoDriver(cd);
+                maliCustomSelection = VulkanDriverManager.isMaliDriver(cd);
                 effectiveVkMode = "custom";
                 nativeSetenv("RE2_VK_DRIVER", "custom");
                 nativeSetenv("RE2_VK_DRIVER_DIR", cd.dirPath);
@@ -491,7 +495,8 @@ public class Re7Activity extends SDLActivity {
         }
         if (!"auto".equals(effectiveVkMode) && !"system".equals(effectiveVkMode)
                 && !"turnip".equals(effectiveVkMode) && !"custom".equals(effectiveVkMode)
-                && !VulkanDriverManager.isAdrenoMode(effectiveVkMode)) {
+                && !VulkanDriverManager.isAdrenoMode(effectiveVkMode)
+                && !VulkanDriverManager.isMaliMode(effectiveVkMode)) {
             effectiveVkMode = "auto";
             nativeSetenv("RE2_VK_DRIVER", "auto");
         }
@@ -504,7 +509,8 @@ public class Re7Activity extends SDLActivity {
          * The Mali Auto default itself is unchanged. */
         if ("auto".equals(effectiveVkMode)
                 || VulkanDriverManager.isAdrenoMode(effectiveVkMode)
-                || adrenoCustomSelection) {
+                || VulkanDriverManager.isMaliMode(effectiveVkMode)
+                || adrenoCustomSelection || maliCustomSelection) {
             bundledPrimary = VulkanDriverManager.ensureBundledFristOneRR(this);
             bundledFallback = VulkanDriverManager.ensureBundledPanVk(this);
             Log.i("RE7Recomp", "[driver] " + effectiveVkMode + " selection: primary="

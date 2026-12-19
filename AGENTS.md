@@ -44,6 +44,19 @@ These rules are fixed for every AI/agent working on this fork; do not relitigate
   a matching user import. All Adreno selections are native-gated on vendor `0x5143`; on
   Mali (`0x13B5`) they fall back, logged, to the FristOneRR chain. See
   `ADRENO_DRIVERS_REPORT.md`.
+  1.0.15/code 87 adds three more explicit-only bundled options, same pinned
+  direct-URL + fatal zip/library sha256 + exact meta.json validation in
+  `tools/fetch_deps.sh` via `tools/fetch_driver_pkg.py` (synthetic tests in
+  `tools/test_fetch_driver_pkg.py`), Auto defaults unchanged: **Turnip Gen8
+  V39** (StevenMXZ v39, Adreno 8xx/Gen8, `libvulkan_turnip_gen8.so`, fallback
+  v27 > v26 > System), **PanVK JimVulkan mali-panvk r11** (v1.7.0, Mesa
+  27.0.0-devel kbase, Mali, `libvulkan_panvk_jim.so`, fallback FristOneRR >
+  rc17 > System) and **ValkyrieVK 0.2.0 malisx2 0.7.1 + Valhall fix**
+  (experimental Mali-G57, `libvulkan_malisx2_valkyrie.so`, NEVER the default;
+  no `VK_EXT_map_memory_placed`, may draw nothing without guest-address
+  memory). Mali selections are native-gated on vendor `0x13B5` (mirror of the
+  Adreno gate, incl. Mali-named imports); wrong-vendor selections fall back,
+  logged, to Auto. See `DRIVERS_1015_REPORT.md`.
 - **DXVK**: since 6.0.4 **3.2.1 is the default + Mali preset backend** (own `dxvk321_cache`),
   paired with FristOneRR; **2.6.9 is the automatic fallback** (load failure or missing
   Vulkan 1.3 + maintenance5/6, load_store_op_none, depth_clip_enable, robustness2) and stays

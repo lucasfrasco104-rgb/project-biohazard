@@ -47,6 +47,9 @@
     <string name="drv_system">System Vulkan</string>
     <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0)</string>
     <string name="drv_rc17">PanVK faux123 rc17 (bundled, fallback)</string>
+    <string name="drv_turnip_gen8">Turnip Gen8 V39 (bundled, Adreno 8xx/Gen8 only)</string>
+    <string name="drv_panvk_jim">PanVK JimVulkan r11 (bundled, Mali, Mesa 27.0.0-devel)</string>
+    <string name="drv_malisx2_valkyrie">ValkyrieVK malisx2 0.7.1 (bundled, Mali-G57, EXPERIMENTAL: may draw nothing)</string>
     <string name="drv_custom">Custom: %1$s</string>
     <string name="drv_imported">Custom Vulkan driver imported: %1$s</string>
     <string name="drv_removed">Custom Vulkan driver removed. Switched back to Auto.</string>

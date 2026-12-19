@@ -34,9 +34,15 @@ import java.util.zip.ZipInputStream;
  * slots -- those are proprietary Qualcomm binaries extracted from device
  * firmware with no redistribution licence found, so they are never
  * bundled; the slot only activates a matching user-imported package.
+ * 1.0.15 adds three more explicit-only bundled options, fetched in CI
+ * from pinned direct release URLs with fatal hash/meta validation
+ * (tools/fetch_deps.sh + tools/fetch_driver_pkg.py), never committed:
+ * Turnip Gen8 V39 (Adreno 8xx), PanVK JimVulkan mali-panvk r11 (Mali)
+ * and ValkyrieVK 0.2.0 malisx2 (experimental Mali-G57, never the
+ * default). Auto defaults are unchanged on both vendors.
  */
 final class VulkanDriverManager {
-    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | custom:<id>
+    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnipgen8 | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | panvk-jim-r11 | malisx2-valkyrie | custom:<id>
     /** Bundled Turnip v27.0.0-R3 (StevenMXZ v40, Mesa 27.0.0, Adreno
      *  6xx/7xx/8xx unified). Explicit only: Auto on Adreno stays on
      *  the proven v26.0.0 R8 Gmem below. Native gates it to Adreno
@@ -55,10 +61,50 @@ final class VulkanDriverManager {
     static final String MODE_QUALCOMM_886 = "qualcomm886";
     /** Qualcomm proprietary v891.17 (Adreno 8xx): import-only, as above. */
     static final String MODE_QUALCOMM_891 = "qualcomm891";
+    /** Bundled Turnip Gen8 V39 (StevenMXZ v39, Mesa v27-R2 build,
+     *  Vulkan 1.4.367, Adreno 8xx/Gen8 only). Explicit only; native
+     *  gates it to Adreno (vendor 0x5143) and falls back, logged, to
+     *  bundled Turnip v27 > v26 > System on load/probe failure, or to
+     *  the Mali FristOneRR chain on a non-Adreno GPU. */
+    static final String MODE_TURNIP_GEN8 = "turnipgen8";
+    /** Bundled PanVK JimVulkan mali-panvk r11 (release v1.7.0, Mesa
+     *  27.0.0-devel kbase port, Mali Bifrost/Valhall incl. G57).
+     *  Explicit only, never the Auto default (FristOneRR v4.0.1 stays
+     *  default, rc17 fallback); native gates it to Mali (vendor
+     *  0x13B5) and falls back, logged, to FristOneRR > rc17 > System
+     *  on load/probe failure, or to Auto on a non-Mali GPU. */
+    static final String MODE_PANVK_JIM = "panvk-jim-r11";
+    /** Bundled ValkyrieVK 0.2.0 (malisx2 0.7.1 + Valhall fix,
+     *  experimental, Mali-G57). Explicit only, NEVER the default:
+     *  malisx2 has no VK_EXT_map_memory_placed and may draw nothing
+     *  in apps that do not supply guest-address memory, and upstream
+     *  tested it on one phone / one game. Native gates it to Mali
+     *  (vendor 0x13B5) with the same logged FristOneRR fallback. */
+    static final String MODE_MALISX2_VALKYRIE = "malisx2-valkyrie";
 
     static boolean isAdrenoMode(String mode) {
-        return MODE_TURNIP27.equals(mode) || MODE_TURNIP26.equals(mode)
+        return MODE_TURNIP_GEN8.equals(mode) || MODE_TURNIP27.equals(mode)
+                || MODE_TURNIP26.equals(mode)
                 || MODE_QUALCOMM_886.equals(mode) || MODE_QUALCOMM_891.equals(mode);
+    }
+
+    /** Explicit bundled Mali-only modes (1.0.15): native-gated to ARM
+     *  vendor 0x13B5; on any other GPU they fall back, logged, to
+     *  Auto and are never loaded. */
+    static boolean isMaliMode(String mode) {
+        return MODE_PANVK_JIM.equals(mode)
+                || MODE_MALISX2_VALKYRIE.equals(mode);
+    }
+
+    /** True when an imported driver's name/library/source file marks
+     *  it as a Mali (PanVK/Panfrost/malisx2) package: such a selection
+     *  must never be handed to a non-Mali GPU. */
+    static boolean isMaliDriver(CustomDriver d) {
+        if (d == null) return false;
+        String s = (d.name + " " + d.libName + " " + d.sourceName)
+                .toLowerCase(Locale.ROOT);
+        return s.contains("panvk") || s.contains("panfrost")
+                || s.contains("malisx2") || s.contains("mali");
     }
 
     /** True when an imported driver's name/library/source file marks

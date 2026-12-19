@@ -36,6 +36,12 @@
 #   - Mesa Turnip v26.0.0-R8 GMEM (MIT, Adreno 6xx/7xx Vulkan driver)
 #   - Mesa Turnip v27.0.0-R3 (MIT Mesa + GPL-3.0 StevenMXZ patch set,
 #     Adreno 6xx/7xx/8xx unified Vulkan driver, explicit option only)
+#   - Mesa Turnip Gen8 V39 (MIT Mesa + GPL-3.0 StevenMXZ patch set,
+#     Adreno 8xx/Gen8 Vulkan driver, explicit option only, 1.0.15)
+#   - PanVK JimVulkan mali-panvk r11 (MIT, Mesa 27.0.0-devel kbase
+#     port, Mali Bifrost/Valhall, explicit option only, 1.0.15)
+#   - ValkyrieVK 0.2.0 malisx2 0.7.1 + Valhall fix (MIT, experimental
+#     Mali-G57, explicit option only, never default, 1.0.15)
 #   Qualcomm proprietary drivers (v886.6/v891.17) are NEVER fetched or
 #   bundled: no redistribution licence; import-only slots in the app.
 #   - stb (public domain): stb_vorbis.c, needed by runtime/src/vorbis.c
@@ -385,66 +391,30 @@ fetch_turnip() {
   # $4 = expected zip sha256, $5 = expected library sha256,
   # $6 = expected meta.json name, $7 = expected meta.json
   # driverVersion, $8 = expected meta.json packageVersion,
-  # $9 = expected meta.json libraryName
-  TMPZIP=$(mktemp /tmp/turnip.XXXXXX.zip)
-  echo "fetch $3"
-  curl -fsSL -o "$TMPZIP" "$1" || { echo "error: could not fetch $3 from $1" >&2; rm -f "$TMPZIP"; exit 1; }
-  python3 - "$TMPZIP" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" <<'PYEOF' || { rm -f "$TMPZIP"; exit 1; }
-import hashlib, io, json, os, sys, zipfile
-(zpath, out, label, zip_sha, lib_sha,
- meta_name, meta_driver, meta_package, meta_lib) = sys.argv[1:10]
-raw = open(zpath, "rb").read()
-got_zip_sha = hashlib.sha256(raw).hexdigest()
-if got_zip_sha != zip_sha:
-    sys.exit(f"error: {label} zip sha256 mismatch: expected {zip_sha}, "
-             f"got {got_zip_sha}; refusing unpinned package")
-z = zipfile.ZipFile(io.BytesIO(raw))
-names = [n for n in z.namelist() if not n.endswith("/")]
-for n in names:
-    base = n.rsplit("/", 1)[-1].lower()
-    if "adreno" in base or "qcom" in base or "qualcomm" in base:
-        sys.exit(f"error: {label} package contains proprietary-looking "
-                 f"Qualcomm library {n!r}; Turnip packages must never "
-                 f"bundle one, refusing")
-meta = [n for n in names if n.rsplit("/", 1)[-1] == "meta.json"]
-sos = [n for n in names if n.rsplit("/", 1)[-1].endswith(".so")]
-if len(meta) != 1 or len(sos) != 1 or len(names) != 2:
-    sys.exit(f"error: {label} package must contain exactly meta.json + "
-             f"one library, got {names}")
-mj = json.loads(z.read(meta[0]))
-expected = {"schemaVersion": 1, "name": meta_name,
-            "driverVersion": meta_driver, "packageVersion": meta_package,
-            "vendor": "Mesa", "libraryName": meta_lib}
-for key, want in expected.items():
-    if mj.get(key) != want:
-        sys.exit(f"error: {label} meta.json {key}={mj.get(key)!r}, "
-                 f"expected {want!r}; refusing")
-lib = sos[0].rsplit("/", 1)[-1]
-if lib != meta_lib:
-    sys.exit(f"error: {label} library in package is {lib!r}, "
-             f"expected {meta_lib!r}; refusing")
-data = z.read(sos[0])
-if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1 \
-        or (data[18] | (data[19] << 8)) != 183:
-    sys.exit(f"error: {label} {lib} is not an ARM64 ELF")
-got_lib_sha = hashlib.sha256(data).hexdigest()
-if got_lib_sha != lib_sha:
-    sys.exit(f"error: {label} {lib} sha256 mismatch: expected "
-             f"{lib_sha}, got {got_lib_sha}; refusing unpinned library")
-# Every check passed; only now publish the output (atomically, so a
-# failed fetch never leaves a partial/unverified .so behind).
-tmp_out = f"{out}.tmp{os.getpid()}"
-with open(tmp_out, "wb") as f:
-    f.write(data)
-os.replace(tmp_out, out)
-print(f"{label}: verified meta name={meta_name!r} "
-      f"driverVersion={meta_driver!r} packageVersion={meta_package!r} "
-      f"lib={lib} bytes={len(data)} zip_sha256={got_zip_sha} "
-      f"lib_sha256={got_lib_sha}")
-PYEOF
+  # $9 = expected meta.json libraryName; remaining args are passed
+  # to tools/fetch_driver_pkg.py (--author/--extra/--provenance-lib-sha
+  # for packages that ship notice/license/provenance files).
+  # Vendor is pinned to Mesa here; fetch_driver_pkg below is the
+  # general form for the non-Mesa-vendor malisx2 package.
+  URL=$1; OUT=$2; LABEL=$3; ZIP_SHA=$4; LIB_SHA=$5
+  META_NAME=$6; META_DRIVER=$7; META_PACKAGE=$8; META_LIB=$9
+  shift 9
+  fetch_driver_pkg "$URL" "$OUT" "$LABEL" "$ZIP_SHA" "$LIB_SHA" \
+    "$META_NAME" "$META_DRIVER" "$META_PACKAGE" "Mesa" "$META_LIB" "$@"
+}
+fetch_driver_pkg() {
+  # $1 = zip URL, $2..$11 as in tools/fetch_driver_pkg.py (incl. vendor);
+  # validation lives there so it has synthetic good/bad tests
+  # (tools/test_fetch_driver_pkg.py). Fatal on any mismatch.
+  URL=$1; OUT=$2; LABEL=$3
+  TMPZIP=$(mktemp /tmp/driver.XXXXXX.zip)
+  echo "fetch $LABEL"
+  curl -fsSL -o "$TMPZIP" "$URL" || { echo "error: could not fetch $LABEL from $URL" >&2; rm -f "$TMPZIP"; exit 1; }
+  shift
+  python3 "$ROOT/tools/fetch_driver_pkg.py" "$TMPZIP" "$@" || { rm -f "$TMPZIP"; exit 1; }
   rm -f "$TMPZIP"
 }
-check_turnip_existing() {
+check_driver_existing() {
   # $1 = existing .so path, $2 = label, $3 = expected library sha256.
   # A stale or tampered copy from an earlier fetch must not bypass the
   # pin just because the file already exists.
@@ -461,7 +431,7 @@ PYEOF
 
 mkdir -p turnip
 if [ -f turnip/libvulkan_turnip.so ]; then
-  check_turnip_existing turnip/libvulkan_turnip.so \
+  check_driver_existing turnip/libvulkan_turnip.so \
     "Mesa Turnip v26.0.0-R8 GMEM (K11MCH1)" "$TURNIP26_LIB_SHA256"
 else
   fetch_turnip "$TURNIP26_URL" turnip/libvulkan_turnip.so \
@@ -476,7 +446,7 @@ fi
 # tag URL + hashes above; no GitHub API asset resolution.
 mkdir -p turnip27
 if [ -f turnip27/libvulkan_turnip27.so ]; then
-  check_turnip_existing turnip27/libvulkan_turnip27.so \
+  check_driver_existing turnip27/libvulkan_turnip27.so \
     "Mesa Turnip v27.0.0-R3 (StevenMXZ v40)" "$TURNIP27_LIB_SHA256"
 else
   fetch_turnip "$TURNIP27_URL" turnip27/libvulkan_turnip27.so \
@@ -484,6 +454,89 @@ else
     "$TURNIP27_ZIP_SHA256" "$TURNIP27_LIB_SHA256" \
     "Turnip v27.0.0-R3" "Vulkan 1.4.368" "R2" \
     "libvulkan_freedreno.so"
+fi
+
+# Turnip Gen8 V39 is StevenMXZ release v39 (2026-11-07, "V39 / v27-R2
+# build from upstream mesa", Vulkan 1.4.367, Adreno 8xx/Gen8 only;
+# the unpatched asset, not Turnip_Gen8_V39_Patched.zip). The owner
+# supplied the same bytes locally (Turnip_Gen8_V39_0_4r99.zip,
+# 2668050 bytes, zip sha256 identical to the upstream asset digest),
+# which is how the pin was verified; CI fetches the pinned direct
+# tag URL, never a committed binary. Explicit option only: Adreno
+# Auto stays on v26 R8 and the Mali default is untouched. Note the
+# meta.json packageVersion really is "34" -- pinned as-is.
+TURNIP_GEN8_URL="https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v39/Turnip_Gen8_V39.zip"
+TURNIP_GEN8_ZIP_SHA256=572e415c11b636ea2a4c4968c60a9b24e459302549c8ea38e814dbd07e40654d
+TURNIP_GEN8_LIB_SHA256=398b838b5d0b82b46ba2a209f8c2bd47bf3245c1059d5eed950b1db342b5cb39
+mkdir -p turnipgen8
+if [ -f turnipgen8/libvulkan_turnip_gen8.so ]; then
+  check_driver_existing turnipgen8/libvulkan_turnip_gen8.so \
+    "Mesa Turnip Gen8 V39 (StevenMXZ v39)" "$TURNIP_GEN8_LIB_SHA256"
+else
+  fetch_turnip "$TURNIP_GEN8_URL" turnipgen8/libvulkan_turnip_gen8.so \
+    "Mesa Turnip Gen8 V39 (StevenMXZ v39)" \
+    "$TURNIP_GEN8_ZIP_SHA256" "$TURNIP_GEN8_LIB_SHA256" \
+    "Turnip Gen8 V39" "Vulkan 1.4.367" "34" \
+    "libvulkan_freedreno.so" --author "StevenMXZ"
+fi
+
+# PanVK JimVulkan mali-panvk r11 (release v1.7.0, Mesa 27.0.0-devel
+# f434375, kbase port for Mali Bifrost/Valhall incl. G57, Vulkan 1.4
+# on Valhall per the release notes; meta.json driverVersion really
+# says "Vulkan 1.3.370" -- headers 1.4.370 -- pinned as-is, minApi
+# 31). MIT (repo license + the NOTICE.txt shipped in the package,
+# hash-pinned as an extra file). Explicit Mali option only: the
+# Auto default stays FristOneRR v4.0.1 with rc17 fallback.
+JIM_PANVK_URL="https://github.com/JimVulkan/mali-panvk/releases/download/v1.7.0/mali-panvk-27.0.0-devel-r11.zip"
+JIM_PANVK_ZIP_SHA256=fb2ddaa2456988e458fc39ece5ede507729c22f138477f481e185d38596b8dc3
+JIM_PANVK_LIB_SHA256=7ec4ffa9cfd141f3e38f9b1999a9ed8e17d4acce4fa0cce88edb1567fe926482
+mkdir -p panvk_jim
+if [ -f panvk_jim/libvulkan_panvk_jim.so ]; then
+  check_driver_existing panvk_jim/libvulkan_panvk_jim.so \
+    "PanVK JimVulkan mali-panvk r11 (v1.7.0)" "$JIM_PANVK_LIB_SHA256"
+else
+  fetch_turnip "$JIM_PANVK_URL" panvk_jim/libvulkan_panvk_jim.so \
+    "PanVK JimVulkan mali-panvk r11 (v1.7.0)" \
+    "$JIM_PANVK_ZIP_SHA256" "$JIM_PANVK_LIB_SHA256" \
+    "PanVK Mali Bifrost and Valhall (kbase) (Mesa 27.0.0-devel-f434375)" \
+    "Vulkan 1.3.370" "14" \
+    "libvulkan_panfrost.so" --author "JimVulkan" \
+    --extra "NOTICE.txt=3306173e7ca952208a0845cb346233255478d0593a8383661972f3e74677b9a9"
+fi
+
+# ValkyrieVK 0.2.0 (2026-12-15, experimental): malisx2 0.7.1 +
+# NeeKinG-bot Valhall fix 65a6e6c, built by ValkyrieVK; MIT
+# (ValkyrieVK packaging + malisx2/ARMSX2 + Mesa vendor code; the
+# package ships LICENSE-Mesa.rst + LICENSE-malisx2.txt +
+# PROVENANCE.json, all hash-pinned, and PROVENANCE driverSha256
+# must equal the pinned library hash). The Winlator-profile package
+# is used (same library in every 0.2.0 profile; its meta targets
+# generic adrenotools-style loaders like this app, unvalidated by
+# ValkyrieVK there). WARNING, documented in the menu/report:
+# malisx2 has no VK_EXT_map_memory_placed and may draw nothing in
+# apps that do not supply guest-address memory; tested by upstream
+# on one Mali-G57 phone / one game only. Explicit option only,
+# NEVER the default; load/probe failure or wrong vendor falls back,
+# logged, to the FristOneRR chain.
+VALKYRIE_URL="https://github.com/HaziqDanish211/ValkryieVK/releases/download/v0.2.0/ValkyrieVK-MaliG57-Winlator.zip"
+VALKYRIE_ZIP_SHA256=c0e0693ac8ea89549409d2c43213361dd4846b1e3083bb5b534d25d4fa8e4874
+VALKYRIE_LIB_SHA256=728f8b43f8f4ae532f0259b44a093cef4fcbccc3ecaabb345adddedb99c27bd8
+mkdir -p malisx2_valkyrie
+if [ -f malisx2_valkyrie/libvulkan_malisx2_valkyrie.so ]; then
+  check_driver_existing malisx2_valkyrie/libvulkan_malisx2_valkyrie.so \
+    "ValkyrieVK 0.2.0 malisx2 0.7.1+Valhall (experimental)" "$VALKYRIE_LIB_SHA256"
+else
+  fetch_driver_pkg "$VALKYRIE_URL" malisx2_valkyrie/libvulkan_malisx2_valkyrie.so \
+    "ValkyrieVK 0.2.0 malisx2 0.7.1+Valhall (experimental)" \
+    "$VALKYRIE_ZIP_SHA256" "$VALKYRIE_LIB_SHA256" \
+    "ValkyrieVK-MaliG57-Winlator" \
+    "44.1.0 (malisx2 0.7.1+valhall-65a6e6c, ValkyrieVK build)" "0.2.0" \
+    "malisx2" "libvulkan_malisx2.so" \
+    --author "ValkyrieVK (packaging); driver by its upstream authors" \
+    --extra "LICENSE-Mesa.rst=0d1a0472ecc81830e75c20d59b0ea02841e3db21255e0ebad97ab682c54d6615" \
+    --extra "LICENSE-malisx2.txt=4f28a79ba52d669faa5e20d831a55236c4dafb548ebc88a9cef785c4cdb756ea" \
+    --extra "PROVENANCE.json=9549435fa8e46f7706162fd91f06f3b424d1dc9b1ae588f055305bc77ac636bf" \
+    --provenance-lib-sha
 fi
 
 # stb has no tag: pin the exact commit CI builds today (HEAD on 2026-12-10,
