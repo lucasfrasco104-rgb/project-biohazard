@@ -110,6 +110,10 @@ if(EXISTS "${FFMPEG_ANDROID_DIR}/lib/libavcodec.a")
   add_library(hp_cutscene SHARED ${CMAKE_CURRENT_SOURCE_DIR}/cutscene_jni.c)
   target_include_directories(hp_cutscene PRIVATE ${FFMPEG_ANDROID_DIR}/include)
   target_compile_options(hp_cutscene PRIVATE -O2 -fvisibility=hidden -Wall)
+  # Bind FFmpeg globals locally: its aarch64 NEON asm uses adrp/add
+  # against ff_tx_tab_* (non-preemptible only with hidden visibility
+  # in the FFmpeg build + -Bsymbolic here; CI 50551291697).
+  target_link_options(hp_cutscene PRIVATE -Wl,-Bsymbolic)
   target_link_libraries(hp_cutscene PRIVATE
       ${FFMPEG_ANDROID_DIR}/lib/libavformat.a
       ${FFMPEG_ANDROID_DIR}/lib/libavcodec.a

@@ -32,6 +32,12 @@ CC=$TOOLCHAIN/bin/aarch64-linux-android29-clang
 BD=$ROOT/build/ffmpeg-android
 mkdir -p "$BD"
 cd "$BD"
+# -fvisibility=hidden is required, not cosmetic: FFmpeg aarch64
+# NEON asm (tx_float_neon.S) addresses the C tables ff_tx_tab_*
+# with adrp/add, which lld rejects in a shared lib while those
+# symbols are preemptible (CI 50551291697, 1.0.17/code 89).
+# Hidden visibility binds them locally; the static libs still
+# link into libhp_cutscene.so and export nothing extra.
 # Minimal LGPL component set, proven to configure on the host with
 # the same flags (2026-12-19, "License: LGPL version 2.1 or later").
 # --disable-everything then re-enable exactly: asf demuxer,
@@ -49,7 +55,7 @@ cd "$BD"
   --ranlib="$TOOLCHAIN/bin/llvm-ranlib" \
   --strip="$TOOLCHAIN/bin/llvm-strip" \
   --sysroot="$TOOLCHAIN/sysroot" \
-  --extra-cflags="-O2 -fPIC -march=armv8-a" \
+  --extra-cflags="-O2 -fPIC -fvisibility=hidden -march=armv8-a" \
   --disable-everything \
   --disable-gpl \
   --disable-nonfree \
