@@ -53,6 +53,24 @@ for t in "turnip/libvulkan_turnip.so" "turnip27/libvulkan_turnip27.so" "turnipge
     echo "warning: bundled driver $t not fetched (run tools/fetch_deps.sh); CI gate will refuse this APK" >&2
   fi
 done
+# Cutscene conversion engine: built only when the pinned FFmpeg was
+# cross-compiled (tools/build_ffmpeg_android.sh). If FFmpeg is
+# present the library is FATAL-if-missing (a silent absence would
+# ship a launcher button that can never convert); if FFmpeg was
+# never fetched, warn and ship without it -- the launcher then
+# reports the engine as missing, honestly.
+if [ -f "$ROOT/third_party/ffmpeg-android/lib/libavcodec.a" ]; then
+  "$NINJA" -C "$BD" -j"${JOBS:-14}" hp_cutscene
+  CSRC=$(find "$BD" -name libhp_cutscene.so | head -n1)
+  if [ -z "$CSRC" ]; then
+    echo "ERROR: libhp_cutscene.so was not built although FFmpeg is present" >&2
+    exit 1
+  fi
+  "$S" --strip-unneeded -o "$J/libhp_cutscene.so" "$CSRC"
+else
+  echo "warning: FFmpeg not cross-compiled; APK ships without cutscene conversion engine (launcher reports it missing)" >&2
+  rm -f "$J/libhp_cutscene.so"
+fi
 # The FristOneRR Vulkan wrapper was removed in 0.4.4 (its .so never loaded
 # inside this APK). Drop any stale copy a pre-0.4.4 local build left in
 # jniLibs so it can never be packaged again.

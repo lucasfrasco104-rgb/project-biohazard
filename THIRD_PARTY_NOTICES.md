@@ -134,5 +134,10 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT / Public Domain (Unlicense)
 - **Usage**: Optional runtime utility headers.
 
+## FFmpeg 7.1.1 (cutscene conversion decode, opt-in build)
+- **Project**: FFmpeg (<https://ffmpeg.org>), release 7.1.1, official tarball `https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz`, sha256 `733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1` (computed from the official tarball 2026-12-19, verified fatally at fetch time).
+- **License**: GNU Lesser General Public License v2.1 or later (LGPL v2.1+). The build is minimal and LGPL-only: `--disable-everything` with only the ASF demuxer, VC-1/WMV3 and WMA (wmav1/wmav2/wmapro/wmalossless) decoders, VC-1 parser, file protocol, libswscale and libswresample re-enabled; no `--enable-gpl`, no `--enable-nonfree`, no libx264 (H.264/AAC encoding is Android MediaCodec). Corresponding source is the pinned tarball above, fetched by `tools/fetch_deps.sh` only when `HP_CUTSCENE_FFMPEG=1` and cross-compiled by `tools/build_ffmpeg_android.sh`; never committed, never a prebuilt binary.
+- **Usage**: Static libraries linked into the optional `libhp_cutscene.so`, which converts cutscenes captured from the user's own game files (`user/videos_wmv/<hash16>.wmv`) to MP4 (`user/videos_mp4/<hash16>.mp4`) entirely on-device. Builds without the opt-in fetch ship without the library and the launcher reports the conversion engine as missing. No game files are downloaded, bundled or distributed.
+
 ## Game Trademarks & Copyright
 All third-party engine and title trademarks belong to their respective owners. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by the original rights holders You must own a legal PC copy of the game (Steam DX11 non-RT branch) to supply the game files.

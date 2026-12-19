@@ -97,3 +97,27 @@ if(W64_LAZY_JIT)
   target_link_libraries(main PRIVATE "${RE2_JIT_LIB}" dl)
 endif()
 set_target_properties(main PROPERTIES LINKER_LANGUAGE CXX)
+
+# Cutscene conversion engine (libhp_cutscene.so): FFmpeg LGPL minimal
+# decode (ASF/VC-1/WMA) + MediaCodec H.264/AAC encode. Built ONLY
+# when the pinned FFmpeg was fetched (HP_CUTSCENE_FFMPEG=1 in
+# tools/fetch_deps.sh) and cross-compiled into
+# third_party/ffmpeg-android by tools/build_ffmpeg_android.sh.
+# Without it the APK simply has no engine and the launcher reports
+# that plainly (fail-loud) instead of pretending to convert.
+set(FFMPEG_ANDROID_DIR "${ROOT}/third_party/ffmpeg-android")
+if(EXISTS "${FFMPEG_ANDROID_DIR}/lib/libavcodec.a")
+  add_library(hp_cutscene SHARED ${CMAKE_CURRENT_SOURCE_DIR}/cutscene_jni.c)
+  target_include_directories(hp_cutscene PRIVATE ${FFMPEG_ANDROID_DIR}/include)
+  target_compile_options(hp_cutscene PRIVATE -O2 -fvisibility=hidden -Wall)
+  target_link_libraries(hp_cutscene PRIVATE
+      ${FFMPEG_ANDROID_DIR}/lib/libavformat.a
+      ${FFMPEG_ANDROID_DIR}/lib/libavcodec.a
+      ${FFMPEG_ANDROID_DIR}/lib/libswresample.a
+      ${FFMPEG_ANDROID_DIR}/lib/libswscale.a
+      ${FFMPEG_ANDROID_DIR}/lib/libavutil.a
+      mediandk log android z m)
+  message(STATUS "hp_cutscene: FFmpeg found, cutscene conversion engine ON")
+else()
+  message(STATUS "hp_cutscene: third_party/ffmpeg-android absent, conversion engine OFF (launcher reports engine missing)")
+endif()

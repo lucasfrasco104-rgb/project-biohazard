@@ -801,6 +801,55 @@ replace(
         attrib.offset   = pInputElementDescs[i].AlignedByteOffset;""",
 )
 
+# 15. Qualcomm proprietary driver SignedZeroInfNanPreserve guard
+# (grey-video hypothesis, 2026-12-19; NOT yet proven on the
+# reporting Snapdragon 8 Elite / Adreno 830 phone -- no log
+# from it yet). Known bug documented in prepare.py (1.9.2,
+# Adreno 830 driver 512.800.72): a fragment shader declaring
+# the SignedZeroInfNanPreserve execution mode reads
+# gl_FragCoord as (0,0), so full-screen passes deriving UVs
+# from SV_Position collapse to one texel (uniform colour;
+# grey on the video screen is consistent with that). 1.9.2 /
+# 1.10.3 / panDXVK default d3d11.floatControls off on that
+# driver and 2.7.1 / 2.7.0 / 2.6.2 get floatControls=False in
+# dxvk.conf, but 3.2.0 has no such key: upstream sets
+# SupportsSzInfNanPreserve16/32/64 straight from the Vulkan
+# 1.2 properties, so the mode reaches SPIR-V even on the
+# Qualcomm proprietary driver -- which is the Auto driver on
+# Adreno 8xx (vk_driver.cpp isTurnipAutoGpu only routes 6xx
+# and Vulkan<1.3 7xx to Turnip). Withhold only those three
+# flags there; every other driver (Mali/PanVK, Turnip, ...)
+# is unchanged, and dxvk_shader_ir.cpp only enables
+# floatControls2 when the SzInfNanPreserve32 flag is set, so
+# that path closes too. The anchor is exact: if upstream
+# moves/renames this block the build fails loudly instead of
+# silently losing the guard.
+replace(
+    "src/dxvk/dxvk_device.cpp",
+    """    // Set up float control feature flags
+    if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat16)
+      m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve16);
+    if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat32)
+      m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve32);
+    if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat64)
+      m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve64);""",
+    """    // Set up float control feature flags
+    // HP guard (prepare_320.py step 15): never advertise
+    // SignedZeroInfNanPreserve to the Qualcomm proprietary
+    // driver -- on Adreno 830 it makes fragment shaders read
+    // gl_FragCoord as (0,0), collapsing full-screen passes
+    // (SV_Position-derived UVs) to a single texel. See
+    // prepare.py for the original 1.9.2 floatControls guard.
+    if (!m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR)) {
+      if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat16)
+        m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve16);
+      if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat32)
+        m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve32);
+      if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat64)
+        m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve64);
+    }""",
+)
+
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE
 # as the pipeline cache (same guard as prepare_269.py).
 _unwired = []

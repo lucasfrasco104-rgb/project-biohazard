@@ -49,6 +49,11 @@
 #     fetch_deps never fetched it, so a fresh build failed at 4/7)
 #   - DXVK header submodules (see below): Vulkan-Headers + SPIRV-Headers +
 #     mingw-directx-headers, populated at the pinned versions.
+#   - FFmpeg 7.1.1 source (LGPL v2.1+, minimal ASF/VC-1/WMA decode for
+#     on-device cutscene conversion) -- ONLY when HP_CUTSCENE_FFMPEG=1,
+#     so the default build/CI path is byte-identical to before. Pinned
+#     official tarball + fatal sha256 below; cross-compiled by
+#     tools/build_ffmpeg_android.sh. Never a prebuilt binary.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TP=$ROOT/third_party
@@ -550,6 +555,33 @@ if [ ! -f stb/stb_vorbis.c ]; then
   get "https://codeload.github.com/nothings/stb/tar.gz/$STB_SHA" "dl/stb-$STB_SHA.tar.gz"
   mkdir -p stb
   tar xzf "dl/stb-$STB_SHA.tar.gz" --strip-components=1 -C stb
+fi
+
+# FFmpeg 7.1.1 (LGPL v2.1 or later) for the cutscene conversion
+# engine (libhp_cutscene.so). Opt-in gate: without
+# HP_CUTSCENE_FFMPEG=1 nothing is fetched and the build is exactly
+# as before. Official release tarball from ffmpeg.org, sha256
+# pinned (computed from the official tarball on 2026-12-19) and
+# verified fatally on every fetch; a mismatch aborts the build.
+# Source only -- the Android static libs are cross-compiled by
+# tools/build_ffmpeg_android.sh with a minimal LGPL component set
+# (no --enable-gpl, no libx264; encode is Android MediaCodec).
+if [ "${HP_CUTSCENE_FFMPEG:-0}" = "1" ]; then
+  FFMPEG_VER=7.1.1
+  FFMPEG_SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
+  if [ ! -f "ffmpeg-$FFMPEG_VER/configure" ]; then
+    echo "fetch ffmpeg $FFMPEG_VER (LGPL, cutscene conversion)"
+    curl -fsSL -o "dl/ffmpeg-$FFMPEG_VER.tar.xz" \
+      "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VER.tar.xz"
+    GOT=$(python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "dl/ffmpeg-$FFMPEG_VER.tar.xz")
+    if [ "$GOT" != "$FFMPEG_SHA256" ]; then
+      echo "error: ffmpeg-$FFMPEG_VER.tar.xz sha256 mismatch: got $GOT want $FFMPEG_SHA256" >&2
+      rm -f "dl/ffmpeg-$FFMPEG_VER.tar.xz"
+      exit 1
+    fi
+    tar xf "dl/ffmpeg-$FFMPEG_VER.tar.xz"
+  fi
+  echo "ffmpeg $FFMPEG_VER source ready (run tools/build_ffmpeg_android.sh)"
 fi
 
 echo "third_party ready"

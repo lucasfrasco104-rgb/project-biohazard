@@ -422,7 +422,7 @@ public class PadView extends View {
                 boolean down = !editMode && (held & b.bits) != 0;
                 boolean dragging = editMode && dragTarget == i;
                 fill.setColor(dragging ? Color.argb(190, 255, 165, 32)
-                        : down ? Color.argb(alpha(190), 218, 56, 58)
+                        : down ? Color.argb(alpha(190), 245, 197, 24)
                         : Color.argb(alpha(85), 0, 0, 0));
                 if (b.round) { cv.drawOval(b.r, fill); cv.drawOval(b.r, stroke); }
                 else { cv.drawRoundRect(b.r, 14, 14, fill); cv.drawRoundRect(b.r, 14, 14, stroke); }
@@ -440,11 +440,11 @@ public class PadView extends View {
             smallText.setColor(Color.argb(245, 255, 214, 102));
             cv.drawText("EDIT LAYOUT — Drag any stick or button", banner.centerX(), banner.centerY() + smallText.getTextSize() / 3f, smallText);
 
-            fill.setColor(Color.argb(220, 48, 168, 84));
+            fill.setColor(Color.argb(235, 245, 197, 24));
             stroke.setColor(Color.argb(240, 255, 255, 255));
             cv.drawRoundRect(editDoneBtn, 12, 12, fill);
             cv.drawRoundRect(editDoneBtn, 12, 12, stroke);
-            smallText.setColor(Color.WHITE);
+            smallText.setColor(Color.rgb(23, 18, 4));
             cv.drawText("Done", editDoneBtn.centerX(), editDoneBtn.centerY() + smallText.getTextSize() / 3f, smallText);
         }
 
@@ -467,7 +467,8 @@ public class PadView extends View {
      * "Limpar RAM (memshed)": the native memshed shed is automatic
      * (low MemAvailable, android_main.c) with no manual JNI trigger;
      * the button runs a real Java GC and reports measured free RAM. */
-    private static final int QM_AMBER = Color.rgb(0xE5, 0x8E, 0x26);
+    /* Amarelo slim AAA: one accent only, Baker Lantern yellow. */
+    private static final int QM_AMBER = Color.rgb(0xF5, 0xC5, 0x18);
     private static final int QM_TAB_PERF = 0, QM_TAB_CAPTURES = 1,
             QM_TAB_CONTROLS = 2, QM_TAB_POWER = 3;
     private static final int QM_ID_TAB = 100; /* + tab index */
@@ -848,7 +849,7 @@ public class PadView extends View {
             float cx = x0 + tabW * (i + 0.5f);
             boolean sel = i == qTab;
             if (sel) {
-                fill.setColor(Color.argb(46, 0xE5, 0x8E, 0x26));
+                fill.setColor(Color.argb(46, 0xF5, 0xC5, 0x18));
                 cv.drawRect(x0 + i * tabW, headerH,
                         x0 + (i + 1) * tabW, headerH + tabsH, fill);
             }
@@ -1028,7 +1029,10 @@ public class PadView extends View {
             leftText.setTextSize(rowSize);
             leftText.setColor(Color.rgb(240, 236, 232));
             cv.drawText(qs(R.string.qm_hud_compact), x0 + pad2() * 0.4f,
-                    hud.r.centerY() + rowSize / 3f, leftText);
+                    hud.r.top + hud.r.height() * 0.42f, leftText);
+            qCaption(cv, R.string.qcap_hud, x0 + pad2() * 0.4f,
+                    hud.r.top + hud.r.height() * 0.80f,
+                    hud.r.width() - h * 0.11f, false);
             qSwitch(cv, x1 - h * 0.045f, hud.r.centerY(), h * 0.075f,
                     showFpsOverlay, true);
         }
@@ -1054,11 +1058,16 @@ public class PadView extends View {
             leftText.setTextSize(rowSize);
             leftText.setColor(Color.rgb(240, 236, 232));
             cv.drawText(qs(R.string.quick_fps_cap), x0 + pad2() * 0.4f,
-                    cap.r.centerY() + rowSize / 3f, leftText);
+                    cap.r.top + cap.r.height() * 0.42f, leftText);
+            qCaption(cv, R.string.qcap_fps, x0 + pad2() * 0.4f,
+                    cap.r.top + cap.r.height() * 0.80f,
+                    (qCapPillCount > 0 && qCapPills[0] != null
+                            ? qCapPills[0].left - x0 - pad2()
+                            : cap.r.width() * 0.4f), false);
             for (int i = 0; i < qCapPillCount; i++) {
                 RectF pr = qCapPills[i];
                 boolean sel = qCapValues[i] == fpsCap;
-                fill.setColor(sel ? Color.argb(70, 0xE5, 0x8E, 0x26)
+                fill.setColor(sel ? Color.argb(70, 0xF5, 0xC5, 0x18)
                         : Color.argb(150, 52, 48, 50));
                 cv.drawRoundRect(pr, pr.height() / 2f, pr.height() / 2f, fill);
                 stroke.setStrokeWidth(sel ? 2.6f : 1.6f);
@@ -1094,38 +1103,91 @@ public class PadView extends View {
 
     private float pad2() { return qPanel.width() * 0.035f; }
 
+    /** Short explanation under a quick-menu label, clipped to the
+     *  free width so it never runs under a switch/pill. */
+    private void qCaption(Canvas cv, int captionRes, float x, float y,
+                          float maxW, boolean centered) {
+        if (captionRes == 0) return;
+        String s = qs(captionRes);
+        leftText.setTextSize(viewH * 0.021f);
+        leftText.setColor(Color.argb(205, 207, 201, 187));
+        int n = leftText.breakText(s, true, Math.max(10f, maxW), null);
+        if (n < s.length()) s = s.substring(0, Math.max(0, n - 1)) + "…";
+        float drawX = centered ? x - leftText.measureText(s) / 2f : x;
+        cv.drawText(s, drawX, y, leftText);
+    }
+
     private void qRowButton(Canvas cv, int id, String label,
                             boolean amber, boolean enabled) {
+        qRowButton(cv, id, label, amber, enabled, 0);
+    }
+
+    private void qRowButton(Canvas cv, int id, String label,
+                            boolean amber, boolean enabled, int captionRes) {
         QItem it = qItem(id);
         if (it == null) return;
         qCard(cv, it.r, qFocusId == id, amber);
+        // Slim yellow left bar on every row.
+        fill.setColor(QM_AMBER);
+        cv.drawRect(it.r.left, it.r.top + 6, it.r.left + 4,
+                it.r.bottom - 6, fill);
         smallText.setTextSize(viewH * 0.028f);
         smallText.setColor(enabled ? Color.rgb(242, 238, 234)
                 : Color.argb(150, 210, 205, 200));
-        cv.drawText(label, it.r.centerX(),
-                it.r.centerY() + smallText.getTextSize() / 3f, smallText);
+        float labelY = captionRes == 0
+                ? it.r.centerY() + smallText.getTextSize() / 3f
+                : it.r.top + it.r.height() * 0.42f;
+        cv.drawText(label, it.r.centerX(), labelY, smallText);
+        qCaption(cv, captionRes, it.r.centerX(),
+                it.r.top + it.r.height() * 0.78f,
+                it.r.width() - pad2() * 2f, true);
     }
 
     private void qRowSwitch(Canvas cv, int id, String label, boolean on) {
+        qRowSwitch(cv, id, label, on, 0);
+    }
+
+    private void qRowSwitch(Canvas cv, int id, String label, boolean on,
+                            int captionRes) {
         QItem it = qItem(id);
         if (it == null) return;
         if (qFocusId == id) qCard(cv, it.r, true, false);
+        fill.setColor(QM_AMBER);
+        cv.drawRect(it.r.left, it.r.top + 6, it.r.left + 4,
+                it.r.bottom - 6, fill);
         leftText.setTextSize(viewH * 0.029f);
         leftText.setColor(Color.rgb(240, 236, 232));
-        cv.drawText(label, it.r.left + pad2() * 0.4f,
-                it.r.centerY() + leftText.getTextSize() / 3f, leftText);
+        float labelY = captionRes == 0
+                ? it.r.centerY() + leftText.getTextSize() / 3f
+                : it.r.top + it.r.height() * 0.42f;
+        cv.drawText(label, it.r.left + pad2() * 0.4f, labelY, leftText);
+        qCaption(cv, captionRes, it.r.left + pad2() * 0.4f,
+                it.r.top + it.r.height() * 0.78f,
+                it.r.width() - viewH * 0.11f, false);
         qSwitch(cv, it.r.right - viewH * 0.045f, it.r.centerY(),
                 viewH * 0.075f, on, true);
     }
 
     private void qRowValue(Canvas cv, int id, String label) {
+        qRowValue(cv, id, label, 0);
+    }
+
+    private void qRowValue(Canvas cv, int id, String label, int captionRes) {
         QItem it = qItem(id);
         if (it == null) return;
         if (qFocusId == id) qCard(cv, it.r, true, false);
+        fill.setColor(QM_AMBER);
+        cv.drawRect(it.r.left, it.r.top + 6, it.r.left + 4,
+                it.r.bottom - 6, fill);
         leftText.setTextSize(viewH * 0.029f);
         leftText.setColor(Color.rgb(240, 236, 232));
-        cv.drawText(label, it.r.left + pad2() * 0.4f,
-                it.r.centerY() + leftText.getTextSize() / 3f, leftText);
+        float labelY = captionRes == 0
+                ? it.r.centerY() + leftText.getTextSize() / 3f
+                : it.r.top + it.r.height() * 0.42f;
+        cv.drawText(label, it.r.left + pad2() * 0.4f, labelY, leftText);
+        qCaption(cv, captionRes, it.r.left + pad2() * 0.4f,
+                it.r.top + it.r.height() * 0.78f,
+                it.r.width() - viewH * 0.11f, false);
         smallText.setTextSize(viewH * 0.030f);
         smallText.setColor(QM_AMBER);
         cv.drawText("‹  ›", it.r.right - viewH * 0.045f,
@@ -1137,8 +1199,9 @@ public class PadView extends View {
                                  float subSize) {
         int h = viewH;
         qRowButton(cv, QM_CAPTURE, "📷  " + qs(R.string.qm_capture_png),
-                true, true);
-        qRowButton(cv, QM_EXPORT, qs(R.string.quick_export_log), false, true);
+                true, true, R.string.qcap_capture);
+        qRowButton(cv, QM_EXPORT, qs(R.string.quick_export_log), false, true,
+                R.string.qcap_export);
         QItem exp = qItem(QM_EXPORT);
         float gy = (exp != null ? exp.r.bottom : y) + gap * 3;
         qSection(cv, x0, gy + h * 0.030f, secSize, R.string.qm_captures_recent);
@@ -1167,16 +1230,23 @@ public class PadView extends View {
 
     private void drawControlsTab(Canvas cv, float x0, float x1, float y,
                                  float gap, float rowSize, float subSize) {
-        qRowSwitch(cv, QM_TOUCH, qs(R.string.quick_touch), shown);
+        qRowSwitch(cv, QM_TOUCH, qs(R.string.quick_touch), shown,
+                R.string.qcap_touch);
         qRowValue(cv, QM_SENS, qs(R.string.quick_sens,
-                String.format(Locale.US, "%.2f", mouseSens)));
-        qRowValue(cv, QM_RUMBLE, qs(R.string.quick_rumble, rumbleLabel()));
+                String.format(Locale.US, "%.2f", mouseSens)),
+                R.string.qcap_sens);
+        qRowValue(cv, QM_RUMBLE, qs(R.string.quick_rumble, rumbleLabel()),
+                R.string.qcap_rumble);
         qRowValue(cv, QM_OPACITY,
-                qs(R.string.quick_opacity, Math.round(touchOpacity * 100f)));
+                qs(R.string.quick_opacity, Math.round(touchOpacity * 100f)),
+                R.string.qcap_opacity);
         qRowValue(cv, QM_SCALE, qs(R.string.quick_scale,
-                String.format(Locale.US, "%.2f", touchScale)));
-        qRowButton(cv, QM_EDIT, qs(R.string.quick_edit_layout), false, true);
-        qRowButton(cv, QM_RESET, qs(R.string.quick_reset_layout), false, true);
+                String.format(Locale.US, "%.2f", touchScale)),
+                R.string.qcap_scale);
+        qRowButton(cv, QM_EDIT, qs(R.string.quick_edit_layout), false, true,
+                R.string.qcap_edit);
+        qRowButton(cv, QM_RESET, qs(R.string.quick_reset_layout), false, true,
+                R.string.qcap_reset);
     }
 
     private void drawPowerTab(Canvas cv, float x0, float x1, float y,
@@ -1193,15 +1263,19 @@ public class PadView extends View {
                 info.left + pad2(), info.top + h * 0.042f, leftText);
         leftText.setTextSize(subSize);
         leftText.setColor(Color.argb(200, 205, 198, 192));
-        cv.drawText(qs(R.string.qm_ram_thermal_sub, thermalLabel()),
+        cv.drawText(qs(R.string.qcap_power) + " · "
+                        + qs(R.string.qm_ram_thermal_sub, thermalLabel()),
                 info.left + pad2(), info.top + h * 0.080f, leftText);
-        qRowButton(cv, QM_BACKUP, qs(R.string.qm_backup_save), true, true);
+        qRowButton(cv, QM_BACKUP, qs(R.string.qm_backup_save), true, true,
+                R.string.qcap_backup);
         boolean saved = cacheSavedMs != 0
                 && android.os.SystemClock.uptimeMillis() - cacheSavedMs <= 2500;
         qRowButton(cv, QM_SAVECACHE,
                 qs(saved ? R.string.quick_cache_saved
-                        : R.string.quick_save_cache), false, true);
-        qRowSwitch(cv, QM_PDATA, qs(R.string.quick_pdata), precompileAll);
+                        : R.string.quick_save_cache), false, true,
+                R.string.qcap_savecache);
+        qRowSwitch(cv, QM_PDATA, qs(R.string.quick_pdata), precompileAll,
+                R.string.qcap_pdata);
         /* No user pause path exists (menu must not pause the surface);
          * drawn disabled and labelled, never faked. */
         QItem pause = qItem(QM_PAUSE);
@@ -1219,8 +1293,10 @@ public class PadView extends View {
         }
         qRowButton(cv, QM_EXIT,
                 qs(exitConfirmArmed() ? R.string.quick_exit_confirm
-                        : R.string.quick_exit_to_launcher), false, true);
-        qRowButton(cv, QM_RESUME, qs(R.string.quick_resume), false, true);
+                        : R.string.quick_exit_to_launcher), false, true,
+                R.string.qcap_exit);
+        qRowButton(cv, QM_RESUME, qs(R.string.quick_resume), false, true,
+                R.string.qcap_resume);
     }
 
     /* ---- actions (existing paths only) ---- */

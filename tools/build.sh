@@ -43,7 +43,13 @@ trap cleanup EXIT
 rm -rf "$AOT_ASSETS" "$STAGE"
 
 echo "== 1/7 third-party sources"
+# Cutscene conversion engine (minimal LGPL FFmpeg) ships by default;
+# HP_CUTSCENE_FFMPEG=0 opts out (button then warns, converts nothing).
+export HP_CUTSCENE_FFMPEG=${HP_CUTSCENE_FFMPEG:-1}
 sh tools/fetch_deps.sh
+if [ "$HP_CUTSCENE_FFMPEG" = "1" ]; then
+  sh tools/build_ffmpeg_android.sh
+fi
 
 echo "== 2/7 build clean-room Cranelift ARM64 JIT (libre2jit.a)"
 export CARGO_HOME="${CARGO_HOME:-$ROOT/work/cargo}"

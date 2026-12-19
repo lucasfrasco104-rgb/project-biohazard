@@ -10,6 +10,7 @@
 #include "hp_spike_prof.h"
 #include "hp_wave3.h"
 #include "hp_wave8.h" /* wave8 item 7: MF buffer release decision */
+#include "hp_mf_capture.h" /* ASF/WMV cutscene capture helpers (pure) */
 #include <malloc.h>
 /* bionic (Scudo) neither declares nor exports malloc_trim: declaring
  * it fixed the compile (run 49867476260) but the link then failed
@@ -21,6 +22,7 @@ __attribute__((weak)) extern int malloc_trim(size_t pad);
 #include <time.h>
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -32,6 +34,7 @@ __attribute__((weak)) extern int malloc_trim(size_t pad);
 #ifdef __ANDROID__
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
@@ -1676,8 +1679,7 @@ static void mf_CreateByteStream_(CPU *c)
  * so no path traversal is possible. Any miss/failure keeps the shim. */
 static uint64_t mf_fnv1a64_update(uint64_t h, const uint8_t *p, size_t n)
 {
-    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
-    return h;
+    return hp_mf_fnv1a64_update(h, p, n);
 }
 /* Consolidated missing-MP4 list for batch conversion by the owner.
  * Diagnostic only: playback path unchanged (shim fallback). One line
@@ -1748,6 +1750,138 @@ static mf_vid_t *mf_try_mp4_override(uint64_t hash, uint64_t stream_size, void *
             reader_ptr, names[0]);
     return NULL;
 }
+
+/* ---- ASF/WMV capture for local cutscene conversion ----
+ * When the MP4 override is missing, the user's own WMV stream
+ * (handed to us by the game, extracted from the user's own .pak)
+ * is written chunk-by-chunk to <userdir>/videos_wmv/<hash16>.wmv
+ * via a .part file + atomic rename, so the launcher can convert
+ * it to videos_mp4/<hash16>.mp4 on-device. Nothing is downloaded
+ * or distributed. The first cutscene still plays the shim (the
+ * capture happens during that same call); after conversion the
+ * next play uses the MP4 override above. Kill-switch:
+ * HP_MF_CAPTURE_WMV=0 restores the exact pre-capture behavior.
+ * Any disk failure deletes the .part and the shim continues --
+ * capture must never break playback. Decision/hash logic is the
+ * pure hp_mf_capture.h (host-tested). */
+static int mf_mp4_file_valid(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    uint8_t sig[12] = { 0 };
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+             st.st_size > 64 && st.st_size <= (512ll << 20) &&
+             pread(fd, sig, sizeof sig, 0) == (ssize_t)sizeof sig &&
+             memcmp(sig + 4, "ftyp", 4) == 0;
+    close(fd);
+    return ok;
+}
+static int mf_mp4_override_exists(uint64_t hash, uint64_t stream_size)
+{
+    if (!w64_userdir[0]) return 0;
+    char name[40], path[1400];
+    if (hp_mf_hash_name(hash, "mp4", name, sizeof name) == 0) {
+        snprintf(path, sizeof path, "%s/videos_mp4/%s", w64_userdir, name);
+        if (mf_mp4_file_valid(path)) return 1;
+    }
+    if (stream_size > 0) {
+        snprintf(path, sizeof path, "%s/videos_mp4/%llu.mp4",
+                 w64_userdir, (unsigned long long)stream_size);
+        if (mf_mp4_file_valid(path)) return 1;
+    }
+    return 0;
+}
+static int mf_wmv_captured_exists(uint64_t hash)
+{
+    if (!w64_userdir[0]) return 0;
+    char name[40], path[1400];
+    if (hp_mf_hash_name(hash, "wmv", name, sizeof name) != 0) return 0;
+    snprintf(path, sizeof path, "%s/videos_wmv/%s", w64_userdir, name);
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size > (off_t)HP_MF_HASH_BYTES;
+}
+static uint64_t mf_capture_free_bytes(void)
+{
+    struct statvfs vfs;
+    if (!w64_userdir[0] || statvfs(w64_userdir, &vfs) != 0)
+        return UINT64_MAX; /* unknown: do not block capture */
+    return (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+}
+/* Open videos_wmv/.capture_XXXXXX.part (unique per reader, so two
+ * guest threads capturing at once never share a file). The hash
+ * is not known yet when ASF is first detected, hence the temp
+ * name; the rename at the end gives it <hash16>.wmv. */
+static int mf_capture_open_part(char *part, size_t part_sz)
+{
+    char dir[1400];
+    snprintf(dir, sizeof dir, "%s/videos_wmv", w64_userdir);
+    if (mkdir(dir, 0775) != 0 && errno != EEXIST) return -1;
+    int n = snprintf(part, part_sz, "%s/.capture_XXXXXX", dir);
+    if (n <= 0 || (size_t)n >= part_sz) return -1;
+    int fd = mkstemp(part);
+    if (fd < 0) return -1;
+    /* mkstemp creates 0600; the launcher is the same app/uid, but
+     * keep the captured file readable for USB inspection too. */
+    fchmod(fd, 0664);
+    return fd;
+}
+static int mf_capture_write(int fd, const uint8_t *p, uint32_t n)
+{
+    uint32_t off = 0;
+    while (off < n) {
+        ssize_t wr = write(fd, p + off, n - off);
+        if (wr <= 0) return -1;
+        off += (uint32_t)wr;
+    }
+    return 0;
+}
+static const char *mf_capture_skip_reason(enum hp_mf_capture_decision d)
+{
+    switch (d) {
+    case HP_MF_CAPTURE_SKIP_DISABLED: return "disabled (HP_MF_CAPTURE_WMV=0)";
+    case HP_MF_CAPTURE_SKIP_MP4: return "MP4 override already exists";
+    case HP_MF_CAPTURE_SKIP_ALREADY: return "WMV already captured";
+    case HP_MF_CAPTURE_SKIP_TOO_BIG: return "stream over 512 MiB cap";
+    case HP_MF_CAPTURE_SKIP_NO_SPACE: return "not enough free space";
+    default: return "yes";
+    }
+}
+/* Rename a provably complete capture into place, or delete the
+ * .part. Called with the hash known; never touches playback. */
+static void mf_capture_finish(int cap_fd, const char *part, uint64_t hash,
+                              uint64_t captured, uint64_t stream_size,
+                              double secs, void *reader_ptr)
+{
+    char name[40], dest[1400];
+    if (hp_mf_hash_name(hash, "wmv", name, sizeof name) != 0 ||
+        !hp_mf_capture_complete(captured, stream_size)) {
+        close(cap_fd);
+        unlink(part);
+        w64_log("[mf-codec] reader %p: WMV capture discarded (incomplete: %llu bytes, stream size %llu), shim fallback",
+                reader_ptr, (unsigned long long)captured,
+                (unsigned long long)stream_size);
+        return;
+    }
+    snprintf(dest, sizeof dest, "%s/videos_wmv/%s", w64_userdir, name);
+    if (fsync(cap_fd) != 0) { /* data may still be fine; rename decides */ }
+    close(cap_fd);
+    if (mf_wmv_captured_exists(hash)) {
+        unlink(part); /* another reader captured it first */
+        w64_log("[mf-codec] reader %p: WMV capture %s already present, duplicate discarded",
+                reader_ptr, name);
+        return;
+    }
+    if (rename(part, dest) != 0) {
+        unlink(part);
+        w64_log("[mf-codec] reader %p: WMV capture rename failed (%s), shim fallback",
+                reader_ptr, strerror(errno));
+        return;
+    }
+    w64_log("[mf-codec] reader %p: WMV captured user/videos_wmv/%s (%.2f MiB in %.1fs) -- convert it in launcher > Dados e cache > Converter cutscenes; this play stays shim, next play uses the MP4",
+            reader_ptr, name, (double)captured / (1024.0 * 1024.0), secs);
+}
 #endif
 static void mf_CreateSourceReader_(CPU *c)
 {
@@ -1785,16 +1919,22 @@ static void mf_CreateSourceReader_(CPU *c)
                 uint64_t *pos_out = (uint64_t *)calloc(2, sizeof(uint64_t));
                 uint32_t *got_out = (uint32_t *)calloc(2, sizeof(uint32_t));
                 uint64_t total = 0;
-                uint64_t stream_size = 0, first_hash = 14695981039346656037ull;
+                uint64_t stream_size = 0, first_hash = HP_MF_FNV1A64_INIT;
                 uint32_t hashed = 0;
                 int seek_failed = 0;
                 uint8_t hdr[16] = { 0 };
                 uint32_t hdr_filled = 0;
                 int skipped_asf = 0;
-                static const uint8_t asf_guid[16] = {
-                    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
-                    0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
-                };
+                /* WMV capture state: 0 none, 1 writing .part (hash
+                 * not decided yet), 2 writing confirmed (read to
+                 * EOF), 3 aborted/skipped (discard, shim as
+                 * before). Writing goes straight to disk in the
+                 * same 256 KiB chunks -- the whole 61-119 MiB
+                 * stream is never buffered in RAM. */
+                int cap_fd = -1, cap_state = 0;
+                char cap_part[1400] = { 0 };
+                uint64_t cap_total = 0;
+                struct timespec cap_t0 = { 0, 0 };
                 if (chunk && pos_out && got_out && gvt) {
                     if (is_istream) {
                         /* IStream::Seek(this, 0, STREAM_SEEK_SET=0, &pos) -> slot 5 */
@@ -1824,7 +1964,8 @@ static void mf_CreateSourceReader_(CPU *c)
                         if (seek_fn) w64_call(c, seek_fn, 2, guest_obj, 0ull);
                     }
                     uint64_t read_fn = rd64(gvt + (is_istream ? 3 * 8 : 5 * 8));
-                    while (!seek_failed && read_fn && total < (512ull << 20)) {
+                    while (!seek_failed && read_fn && total < (512ull << 20) &&
+                           cap_total <= HP_MF_CAPTURE_CAP_BYTES) {
                         *got_out = 0;
                         int32_t hr = (int32_t)w64_call(c, read_fn, 4, guest_obj,
                                                        (uint64_t)(uintptr_t)chunk, 262144ull,
@@ -1833,27 +1974,110 @@ static void mf_CreateSourceReader_(CPU *c)
                         if (got == 0 || hr < 0) break;
                         /* Accumulate the override hash over exactly the
                          * first 64 KiB, across short reads too. */
-                        if (hashed < 65536) {
-                            uint32_t take = got < (65536 - hashed) ? got : (65536 - hashed);
+                        if (hashed < HP_MF_HASH_BYTES) {
+                            uint32_t take = got < (HP_MF_HASH_BYTES - hashed)
+                                          ? got : (HP_MF_HASH_BYTES - hashed);
                             first_hash = mf_fnv1a64_update(first_hash, chunk, take);
                             hashed += take;
                         }
                         if (hdr_filled < 16) {
+                            uint32_t hdr_before = hdr_filled;
                             uint32_t take = got < (16 - hdr_filled) ? got : (16 - hdr_filled);
                             memcpy(hdr + hdr_filled, chunk, take);
                             hdr_filled += take;
-                            if (hdr_filled == 16 && memcmp(hdr, asf_guid, 16) == 0) {
-                                /* ASF/WMV: Android has no ASF extractor or VC-1/WMA decoder
-                                 * in this path (decoded=0 in every attempt). Skip buffering
-                                 * the whole 61-119 MiB video; keep reading/discarding
-                                 * only until the 64 KiB override hash is complete. */
+                            if (hdr_filled == 16 && hp_mf_is_asf_guid(hdr)) {
+                                /* ASF/WMV: Android has no ASF extractor or VC-1/WMA
+                                 * decoder in this path. Playback is unchanged (MP4
+                                 * override or shim below); capture only writes the
+                                 * user's own stream to videos_wmv/ for later local
+                                 * conversion. It starts undecided (.part) because
+                                 * the hash -- and therefore whether an MP4/WMV
+                                 * already exists -- is known only after 64 KiB. */
                                 skipped_asf = 1;
                                 total = 0;
+                                const char *kill = getenv("HP_MF_CAPTURE_WMV");
+                                if ((kill && strcmp(kill, "0") == 0) ||
+                                    !w64_userdir[0] ||
+                                    stream_size > HP_MF_CAPTURE_CAP_BYTES) {
+                                    cap_state = 3;
+                                    w64_log("[mf-codec] reader %p: WMV capture skipped (%s)",
+                                            (void *)sr,
+                                            stream_size > HP_MF_CAPTURE_CAP_BYTES
+                                                ? "stream over 512 MiB cap"
+                                                : "disabled (HP_MF_CAPTURE_WMV=0)");
+                                } else {
+                                    cap_fd = mf_capture_open_part(cap_part, sizeof cap_part);
+                                    if (cap_fd >= 0) {
+                                        cap_state = 1;
+                                        clock_gettime(CLOCK_MONOTONIC, &cap_t0);
+                                        /* Short first reads (<16 B) went
+                                         * to the tmp fd before ASF was
+                                         * known; they are exactly
+                                         * hdr[0..hdr_before). Prepend
+                                         * them so the .part is the whole
+                                         * stream from byte 0. The current
+                                         * chunk is written below. */
+                                        if (hdr_before > 0 &&
+                                            mf_capture_write(cap_fd, hdr, hdr_before) != 0) {
+                                            close(cap_fd); cap_fd = -1;
+                                            unlink(cap_part);
+                                            cap_state = 3;
+                                        } else {
+                                            cap_total += hdr_before;
+                                        }
+                                    } else {
+                                        cap_state = 3;
+                                        w64_log("[mf-codec] reader %p: WMV capture could not open .part (%s), shim fallback",
+                                                (void *)sr, strerror(errno));
+                                    }
+                                }
                             }
                         }
                         if (skipped_asf) {
-                            if (hashed >= 65536 || hr == 1 /* S_FALSE */) break;
-                            continue; /* discard, never write to the tmp fd */
+                            if ((cap_state == 1 || cap_state == 2) && cap_fd >= 0) {
+                                if (mf_capture_write(cap_fd, chunk, got) != 0) {
+                                    w64_log("[mf-codec] reader %p: WMV capture write failed (%s), discarding .part, shim fallback",
+                                            (void *)sr, strerror(errno));
+                                    close(cap_fd); cap_fd = -1;
+                                    unlink(cap_part);
+                                    cap_state = 3;
+                                } else {
+                                    cap_total += got;
+                                    if (cap_total > HP_MF_CAPTURE_CAP_BYTES) {
+                                        w64_log("[mf-codec] reader %p: WMV capture over 512 MiB cap, discarding .part, shim fallback",
+                                                (void *)sr);
+                                        close(cap_fd); cap_fd = -1;
+                                        unlink(cap_part);
+                                        cap_state = 3;
+                                    }
+                                }
+                            }
+                            if (cap_state == 1 && hashed >= HP_MF_HASH_BYTES) {
+                                enum hp_mf_capture_decision d = hp_mf_capture_decide(
+                                    0, mf_mp4_override_exists(first_hash, stream_size),
+                                    mf_wmv_captured_exists(first_hash),
+                                    stream_size, mf_capture_free_bytes());
+                                if (d == HP_MF_CAPTURE_YES) {
+                                    cap_state = 2; /* read the rest to EOF */
+                                    w64_log("[mf-codec] reader %p: capturing WMV for local conversion (stream %.2f MiB)...",
+                                            (void *)sr,
+                                            (double)(stream_size ? stream_size : cap_total)
+                                                / (1024.0 * 1024.0));
+                                } else {
+                                    w64_log("[mf-codec] reader %p: WMV capture skipped (%s)",
+                                            (void *)sr, mf_capture_skip_reason(d));
+                                    if (cap_fd >= 0) { close(cap_fd); cap_fd = -1; }
+                                    unlink(cap_part);
+                                    cap_state = 3;
+                                }
+                            }
+                            /* Confirmed capture reads to EOF; every
+                             * other state stops at the hash exactly
+                             * like the pre-capture code. */
+                            if (cap_state == 2) {
+                                if (hr == 1 /* S_FALSE */) break;
+                            } else if (hashed >= HP_MF_HASH_BYTES || hr == 1) break;
+                            continue; /* never write ASF to the tmp fd */
                         }
                         uint32_t off = 0;
                         while (off < got) {
@@ -1881,9 +2105,18 @@ static void mf_CreateSourceReader_(CPU *c)
                     if (!sr->vid) close(fd);
                 } else if (skipped_asf) {
                     close(fd);
+                    if (cap_fd >= 0) {
+                        struct timespec cap_t1;
+                        clock_gettime(CLOCK_MONOTONIC, &cap_t1);
+                        double secs = (double)(cap_t1.tv_sec - cap_t0.tv_sec) +
+                                      (double)(cap_t1.tv_nsec - cap_t0.tv_nsec) / 1e9;
+                        mf_capture_finish(cap_fd, cap_part, first_hash,
+                                          cap_total, stream_size, secs, sr);
+                        cap_fd = -1;
+                    }
                     if (hashed > 0) sr->vid = mf_try_mp4_override(first_hash, stream_size, sr);
                     if (!sr->vid)
-                        w64_log("[mf-codec] reader %p: ASF/WMV detected, skipping without buffering (shim fallback)",
+                        w64_log("[mf-codec] reader %p: ASF/WMV detected, no MP4 override yet (shim fallback this play)",
                                 (void *)sr);
                 } else {
                     w64_log("[mf-codec] reader %p: stream empty/short (%llu bytes), using shim fallback",
