@@ -35,8 +35,8 @@
     <string name="fps_48">48 FPS (均衡流畅)</string>
     <string name="fps_60">60 FPS (流畅)</string>
     <string name="setting_driver">Vulkan 驱动: %1$s</string>
-    <string name="drv_auto">自动 (Adreno 6xx / 7xx &lt;Vk1.3 用 Turnip · Mali 用内置 PanVK FristOneRR)</string>
-    <string name="drv_auto_bundled">自动 (Mali 用内置 PanVK FristOneRR v4.0.1 · Adreno 用 Turnip)</string>
+    <string name="drv_auto">自动 (Adreno 8xx 用 Turnip Gen8 · Adreno 6xx / 7xx &lt;Vk1.3 用 Turnip · Mali 用内置 PanVK FristOneRR)</string>
+    <string name="drv_auto_bundled">自动 (Adreno 8xx 用 Turnip Gen8 · Adreno 6xx / 7xx &lt;Vk1.3 用 Turnip · Mali 用内置 PanVK FristOneRR v4.0.1)</string>
     <string name="drv_auto_custom">自动 (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">警告: 自定义 Vulkan 驱动上次启动加载失败, 已改用系统 Vulkan。详情: %1$s</string>
     <string name="drv_turnip">Turnip v26.0.0 R8 Gmem（内置，Adreno）</string>
@@ -192,6 +192,11 @@
     <string name="diag_zip_message">已保存到:\n%1$s\n(%2$d KB)\n\n直接发送这个 .zip 即可: 里面有日志、会话摘要、配置快照, 以及存在时的崩溃文件。</string>
     <string name="diag_zip_copy_path">复制路径</string>
     <string name="diag_zip_path_copied">诊断包路径已复制。</string>
+    <string name="log_export_working">正在导出日志…</string>
+    <string name="log_export_title">日志已导出</string>
+    <string name="log_export_message">%1$s 已保存到:\n%2$s\n(%3$d KB)\n\n直接发送这个 .txt 即可。</string>
+    <string name="log_export_path_copied">路径已复制。</string>
+    <string name="log_export_cancelled">日志导出已取消: 未保存任何文件。</string>
     <string name="status_ready_to_play">%1$s 准备好开始游戏。</string>
     <string name="status_pack_unreadable">无法读取数据包。</string>
     <string name="status_pack_unreadable_err">无法读取数据包: %1$s</string>
@@ -412,7 +417,7 @@
     <string name="save_profile_loading">正在准备存档档案…</string>
     <string name="save_profile_degraded">存档档案已禁用，游戏存档未受影响——仍可游玩：%1$s</string>
     <string name="settings_summary_title">当前配置</string>
-    <string name="settings_summary_note">随下方选项的更改实时更新。</string>
+    <string name="settings_summary_note">随下方选项的更改实时更新。 点按卡片可展开或收起。</string>
     <string name="caption_preset">整体画质与纹理等级。低最省资源；高占用更多内存。</string>
     <string name="caption_res">越低 GPU 负担越小、通常越流畅；越高画面越清晰。</string>
     <string name="caption_aspect">画面如何填满屏幕。全屏使用整个显示屏。</string>

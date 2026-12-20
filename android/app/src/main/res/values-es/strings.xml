@@ -35,8 +35,8 @@
     <string name="fps_48">48 FPS (fluidez equilibrada)</string>
     <string name="fps_60">60 FPS (fluido)</string>
     <string name="setting_driver">Controlador Vulkan: %1$s</string>
-    <string name="drv_auto">Auto (Turnip en Adreno 6xx / 7xx &lt;Vk1.3 · PanVK FristOneRR integrado en Mali)</string>
-    <string name="drv_auto_bundled">Auto (PanVK FristOneRR v4.0.1 integrado en Mali · Turnip en Adreno)</string>
+    <string name="drv_auto">Auto (Turnip Gen8 en Adreno 8xx · Turnip en Adreno 6xx / 7xx &lt;Vk1.3 · PanVK FristOneRR integrado en Mali)</string>
+    <string name="drv_auto_bundled">Auto (Turnip Gen8 en Adreno 8xx · Turnip en Adreno 6xx / 7xx &lt;Vk1.3 · PanVK FristOneRR v4.0.1 integrado en Mali)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Aviso: el controlador Vulkan personalizado no cargó en el último inicio; se usó el Vulkan del sistema. Detalles: %1$s</string>
     <string name="drv_turnip">Turnip v26.0.0 R8 Gmem (integrado, Adreno)</string>
@@ -192,6 +192,11 @@
     <string name="diag_zip_message">Guardado en:\n%1$s\n(%2$d KB)\n\nEnvía este .zip tal cual: trae el log, el resumen de la sesión, la configuración y el archivo de crash si existe.</string>
     <string name="diag_zip_copy_path">Copiar ruta</string>
     <string name="diag_zip_path_copied">Ruta del paquete de diagnóstico copiada.</string>
+    <string name="log_export_working">Exportando el log…</string>
+    <string name="log_export_title">Log exportado</string>
+    <string name="log_export_message">%1$s guardado en:\n%2$s\n(%3$d KB)\n\nEnvía este .txt tal cual.</string>
+    <string name="log_export_path_copied">Ruta copiada.</string>
+    <string name="log_export_cancelled">Exportación del log cancelada: no se guardó ningún archivo.</string>
     <string name="status_ready_to_play">%1$s Listo para jugar.</string>
     <string name="status_pack_unreadable">No se pudo leer el paquete de datos.</string>
     <string name="status_pack_unreadable_err">No se pudo leer el paquete de datos: %1$s</string>
@@ -412,7 +417,7 @@
     <string name="save_profile_loading">Preparando perfiles de partida…</string>
     <string name="save_profile_degraded">Perfiles de partida desactivados, partidas intactas — puedes jugar: %1$s</string>
     <string name="settings_summary_title">CONFIGURACIÓN ACTIVA</string>
-    <string name="settings_summary_note">Se actualiza en vivo al cambiar las opciones de abajo.</string>
+    <string name="settings_summary_note">Se actualiza en vivo al cambiar las opciones de abajo. Toca la tarjeta para expandir o contraer.</string>
     <string name="caption_preset">Calidad general y nivel de texturas. Bajo es lo más ligero; Alto usa más memoria.</string>
     <string name="caption_res">Menor es más ligero para la GPU y suele ir más fluido; mayor da una imagen más nítida.</string>
     <string name="caption_aspect">Cómo llena la imagen la pantalla. Pantalla completa usa todo el display.</string>

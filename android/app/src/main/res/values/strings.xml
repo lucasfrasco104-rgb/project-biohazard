@@ -35,8 +35,8 @@
     <string name="fps_48">48 FPS (Balanced Smooth)</string>
     <string name="fps_60">60 FPS (Smooth)</string>
     <string name="setting_driver">Vulkan Driver: %1$s</string>
-    <string name="drv_auto">Auto (Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · bundled PanVK FristOneRR on Mali)</string>
-    <string name="drv_auto_bundled">Auto (bundled PanVK FristOneRR v4.0.1 on Mali · Turnip on Adreno)</string>
+    <string name="drv_auto">Auto (Turnip Gen8 on Adreno 8xx · Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · bundled PanVK FristOneRR on Mali)</string>
+    <string name="drv_auto_bundled">Auto (Turnip Gen8 on Adreno 8xx · Turnip on Adreno 6xx / 7xx &lt;Vk1.3 · bundled PanVK FristOneRR v4.0.1 on Mali)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warning: the custom Vulkan driver failed to load last launch; System Vulkan was used instead. Details: %1$s</string>
     <string name="drv_turnip">Turnip v26.0.0 R8 Gmem (bundled, Adreno)</string>
@@ -192,6 +192,11 @@
     <string name="diag_zip_message">Saved to:\n%1$s\n(%2$d KB)\n\nSend this .zip as-is: it has the log, session summary, config snapshot and crash file when present.</string>
     <string name="diag_zip_copy_path">Copy path</string>
     <string name="diag_zip_path_copied">Diagnostic package path copied.</string>
+    <string name="log_export_working">Exporting log…</string>
+    <string name="log_export_title">Log Exported</string>
+    <string name="log_export_message">Saved %1$s to:\n%2$s\n(%3$d KB)\n\nSend this .txt as-is.</string>
+    <string name="log_export_path_copied">Path copied.</string>
+    <string name="log_export_cancelled">Log export cancelled: no file was saved.</string>
     <string name="status_ready_to_play">%1$s Ready to play.</string>
     <string name="status_pack_unreadable">Data pack could not be read.</string>
     <string name="status_pack_unreadable_err">Data pack could not be read: %1$s</string>
@@ -412,7 +417,7 @@
     <string name="save_profile_loading">Preparing save profiles…</string>
     <string name="save_profile_degraded">Save profiles disabled, game saves untouched — PLAY still works: %1$s</string>
     <string name="settings_summary_title">ACTIVE CONFIGURATION</string>
-    <string name="settings_summary_note">Updates live as you change the options below.</string>
+    <string name="settings_summary_note">Updates live as you change the options below. Tap the card to expand or collapse.</string>
     <string name="caption_preset">Overall quality and texture level. Low is lightest; High uses more memory.</string>
     <string name="caption_res">Lower is lighter for the GPU and usually smoother; higher is a sharper image.</string>
     <string name="caption_aspect">How the image fills the screen. Full Screen uses the whole display.</string>

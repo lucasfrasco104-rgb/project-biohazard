@@ -1,7 +1,10 @@
 // Custom Vulkan driver loader via libadrenotools (BSD-2-Clause) for Project Biohazard (RE Engine 2017).
 // Supports:
-//   - RE2_VK_DRIVER=auto   : Auto-select bundled Mesa Turnip ONLY on Adreno 6xx; System Vulkan on
-//                            Adreno 7xx/8xx; on Mali/Immortalis/Xclipse (ARM vendor 0x13B5) the
+//   - RE2_VK_DRIVER=auto   : Auto-select bundled Turnip Gen8 V39 > v27 > v26 > System on
+//                            Adreno 8xx/Gen8 (proven SM-S936B/Adreno830v2 + DXVK 3.2.1; stock
+//                            System there was black screen + FPS counter), bundled Mesa Turnip
+//                            v26 on Adreno 6xx and 7xx with stock Vulkan < 1.3, System Vulkan on
+//                            Adreno 7xx >= 1.3; on Mali/Immortalis/Xclipse (ARM vendor 0x13B5) the
 //                            chain is imported (PanVK preferred, installed deliberately) >
 //                            bundled PanVK FristOneRR v4.0.1 (RE2_VK_BUNDLED_PANVK_DIR/LIB/NAME,
 //                            the 6.0.4 definitive default) > bundled PanVK faux123 rc17
@@ -13,13 +16,15 @@
 //                            (RE2_VK_DXVK321_OK=0). Explicit custom selections get the same
 //                            fallback when the launcher offers one (explicit FristOneRR).
 //   - RE2_VK_DRIVER=turnip27: Bundled Turnip v27.0.0-R3 (libvulkan_turnip27.so, StevenMXZ
-//                            v40 / Mesa 27.0.0, Adreno 6xx/7xx/8xx), explicit only; falls
+//                            v40 / Mesa 27.0.0, Adreno 6xx/7xx/8xx), explicit selection (also the
+//                            Auto fallback behind Gen8 V39 on Adreno 8xx); falls
 //                            back to bundled v26, then System, on load/probe failure.
 //   - RE2_VK_DRIVER=turnip : Bundled Turnip v26.0.0 R8 Gmem (libvulkan_turnip.so, K11MCH1 /
-//                            Mesa 26.0.0-devel); also the Adreno Auto driver (unchanged).
+//                            Mesa 26.0.0-devel); also the Adreno 6xx / legacy-7xx Auto driver.
 //   - RE2_VK_DRIVER=turnipgen8: Bundled Turnip Gen8 V39 (libvulkan_turnip_gen8.so,
-//                            StevenMXZ v39 / Mesa v27-R2, Adreno 8xx/Gen8 only), explicit
-//                            only; falls back to bundled v27 > v26, then System.
+//                            StevenMXZ v39 / Mesa v27-R2, Adreno 8xx/Gen8 only); explicit
+//                            selection AND the Adreno 8xx Auto default; falls back to
+//                            bundled v27 > v26, then System.
 //   - RE2_VK_DRIVER=panvk-jim-r11: Bundled PanVK JimVulkan mali-panvk r11
 //                            (libvulkan_panvk_jim.so, Mesa 27.0.0-devel kbase port, Mali
 //                            Bifrost/Valhall), explicit only, never the Auto default;
@@ -59,6 +64,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "vk_gpu_classify.h"
 #ifdef RE2_ADRENOTOOLS
 #include <adrenotools/driver.h>
 #include <vulkan/vulkan.h>
@@ -512,23 +518,20 @@ static void probeSystemDriverPreflight() {
 }
 
 static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId, uint32_t sysApiVersion) {
-    if (vendorId != 0 && vendorId != 0x5143) return false; // 0x5143 = Qualcomm
-    std::string lower;
-    lower.reserve(raw.size());
-    for (char c : raw) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    size_t pos = lower.find("adreno");
-    if (pos == std::string::npos) return false;
-    pos += 6;
-    while (pos < lower.size() && !std::isdigit(static_cast<unsigned char>(lower[pos]))) ++pos;
-    if (pos >= lower.size()) return false;
-    if (lower[pos] == '6') return true; // Adreno 6xx: always Auto-Turnip
-    /* Adreno 7xx shipping legacy Vulkan < 1.3 (e.g. Samsung Tab S8 / S22 Adreno 730 on Qualcomm
-     * 512.615.98 Vulkan 1.1.128) suffers severe RE Engine post-process corruption on stock driver;
-     * bundled Mesa Turnip provides Vulkan 1.4+ and clean rendering. Adreno 7xx >= 1.3 and 8xx
-     * (e.g. Odin 3 Adreno 830) stay on System Vulkan. */
-    if (lower[pos] == '7' && sysApiVersion > 0 && sysApiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0))
-        return true;
-    return false;
+    /* Legacy Auto-Turnip v26 rule, unchanged (classification in
+     * vk_gpu_classify.h, host-tested): Adreno 6xx always; Adreno 7xx
+     * shipping legacy Vulkan < 1.3 (e.g. Samsung Tab S8 / S22 Adreno
+     * 730 on Qualcomm 512.615.98 Vulkan 1.1.128) suffers severe RE
+     * Engine post-process corruption on stock driver, bundled Mesa
+     * Turnip provides Vulkan 1.4+ and clean rendering. Adreno 7xx
+     * >= 1.3 stays on System Vulkan; Adreno 8xx takes the Gen8 V39
+     * chain (isAdreno8xxGpu below), never System-first. */
+    return re2vk::isLegacyTurnipAutoGpu(raw, vendorId,
+        sysApiVersion > 0 && sysApiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0));
+}
+
+static bool isAdreno8xxGpu(const std::string& raw, uint32_t vendorId) {
+    return re2vk::isAdreno8xx(raw, vendorId);
 }
 #endif
 
@@ -579,6 +582,22 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         const char* n = std::getenv(nEnv);
         if (d && *d && l && *l)
             pushCand(d, l, (n && *n) ? n : defName, kind);
+    };
+
+    /* Bundled Turnip Gen8 chain, shared by explicit turnipgen8 and
+     * by Auto on Adreno 8xx (same candidates, same order, no second
+     * copy to drift): Gen8 V39 > v27 R3 > v26 R8, then System when
+     * the caller finds cands still empty. */
+    auto pushTurnipGen8Chain = [&]() {
+        if (access((hooks + "libvulkan_turnip_gen8.so").c_str(), R_OK) != 0)
+            __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+                "Vulkan driver: bundled Turnip Gen8 V39 missing from APK; falling back to bundled Turnip v27.0.0-R3");
+        pushCand(hooks, "libvulkan_turnip_gen8.so",
+                 "Turnip Gen8 V39 (bundled, Mesa v27-R2, Adreno 8xx)", 3);
+        pushCand(hooks, "libvulkan_turnip27.so",
+                 "Turnip v27.0.0-R3 (bundled fallback)", 3);
+        pushCand(hooks, "libvulkan_turnip.so",
+                 "Turnip v26.0.0 R8 Gmem (bundled fallback)", 3);
     };
 
     const char* extDir = std::getenv("RE2_VK_DRIVER_DIR");
@@ -704,19 +723,10 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                     "RE2_VK_FALLBACK_PANVK_NAME", "PanVK faux123 rc17 (bundled fallback)", 2);
         }
         if (cands.empty() && std::strcmp(mode, "turnipgen8") == 0) {
-            /* Bundled Turnip Gen8 V39 (Adreno 8xx/Gen8 only), with
-             * bundled v27 R3 then v26 R8 as load/probe fallbacks,
-             * then System. Explicit only: Auto on Adreno stays on
-             * v26 (proven) below. */
-            if (access((hooks + "libvulkan_turnip_gen8.so").c_str(), R_OK) != 0)
-                __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
-                    "Vulkan driver: bundled Turnip Gen8 V39 missing from APK; falling back to bundled Turnip v27.0.0-R3");
-            pushCand(hooks, "libvulkan_turnip_gen8.so",
-                     "Turnip Gen8 V39 (bundled, Mesa v27-R2, Adreno 8xx)", 3);
-            pushCand(hooks, "libvulkan_turnip27.so",
-                     "Turnip v27.0.0-R3 (bundled fallback)", 3);
-            pushCand(hooks, "libvulkan_turnip.so",
-                     "Turnip v26.0.0 R8 Gmem (bundled fallback)", 3);
+            /* Bundled Turnip Gen8 V39 (Adreno 8xx/Gen8), explicit
+             * selection; Auto on Adreno 8xx pushes the same chain
+             * below. Load/probe fallback v27 > v26, then System. */
+            pushTurnipGen8Chain();
             if (cands.empty()) {
                 probeSystemDriverPreflight();
                 setSummary("Vulkan driver: System (no bundled Turnip Gen8/v27/v26, gpu='%s')", detectedGpu.c_str());
@@ -759,7 +769,10 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
         if (cands.empty() && std::strcmp(mode, "turnip27") == 0) {
             /* Bundled Turnip v27.0.0-R3, with bundled v26.0.0 R8 as
              * the load/probe fallback, then System. Explicit only:
-             * Auto on Adreno stays on v26 (proven) below. */
+             * Auto never picks v27 first -- Adreno 8xx takes the
+             * Gen8 V39 chain below (v27 only as its fallback),
+             * 6xx/legacy 7xx stay on v26, 7xx with Vulkan >= 1.3
+             * stays on System. */
             if (access((hooks + "libvulkan_turnip27.so").c_str(), R_OK) != 0)
                 __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
                     "Vulkan driver: bundled Turnip v27.0.0-R3 missing from APK; falling back to bundled Turnip v26.0.0 R8");
@@ -778,7 +791,8 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
             /* Import-only Qualcomm slot: proprietary binary, never
              * bundled. Activate the matching user import; without
              * one, fall back, logged, to the Adreno Auto choice
-             * (bundled Turnip v26 on 6xx/legacy 7xx, else System). */
+             * (Gen8 chain on 8xx, bundled Turnip v26 on 6xx/legacy
+             * 7xx, else System). */
             const bool is886 = std::strcmp(mode, "qualcomm886") == 0;
             std::string qDir, qLib, qName;
             const char* drvRoot = std::getenv("RE2_VK_DRIVERS_DIR");
@@ -796,7 +810,9 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                     "[vk-driver] Qualcomm %s not imported (import-only); fallback to Auto\n",
                     is886 ? "v886.6" : "v891.17");
                 std::fflush(stderr);
-                if (isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion))
+                if (isAdreno8xxGpu(detectedGpu, vendorId))
+                    pushTurnipGen8Chain();
+                else if (isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion))
                     pushCand(hooks, "libvulkan_turnip.so",
                              "Turnip v26.0.0 R8 Gmem (bundled, Auto fallback)", 3);
                 if (cands.empty()) {
@@ -808,15 +824,31 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
             }
         }
         if (cands.empty()) {
-            std::string bundled = hooks + "libvulkan_turnip.so";
-            if (access(bundled.c_str(), R_OK) != 0) {
-                probeSystemDriverPreflight();
-                setSummary("Vulkan driver: System (no bundled Turnip, gpu='%s')", detectedGpu.c_str());
-                return;
-            }
             if (std::strcmp(mode, "turnip") == 0) {
                 pushCand(hooks, "libvulkan_turnip.so",
                          "Turnip v26.0.0 R8 Gmem (bundled, Mesa 26.0.0)", 3);
+                if (cands.empty()) {
+                    probeSystemDriverPreflight();
+                    setSummary("Vulkan driver: System (no bundled Turnip, gpu='%s')", detectedGpu.c_str());
+                    return;
+                }
+            } else if (std::strcmp(mode, "auto") == 0
+                    && isAdreno8xxGpu(detectedGpu, vendorId)) {
+                /* Auto on Adreno 8xx/Gen8: the proven combination is
+                 * Turnip Gen8 V39 + DXVK 3.2.1 (SM-S936B/Adreno830v2,
+                 * 84.7 min imported); stock System Vulkan in Auto
+                 * gave black screen + FPS counter there, so Auto
+                 * tries Gen8 V39 > v27 > v26 first and only reaches
+                 * System when no bundled Turnip loads/probes. */
+                __android_log_print(ANDROID_LOG_INFO, "RE2Recomp",
+                    "Vulkan driver: Auto on Adreno 8xx gpu='%s'; trying bundled Turnip Gen8 V39 chain",
+                    detectedGpu.c_str());
+                pushTurnipGen8Chain();
+                if (cands.empty()) {
+                    probeSystemDriverPreflight();
+                    setSummary("Vulkan driver: System (auto, Adreno 8xx gpu='%s', no bundled Turnip Gen8/v27/v26)", detectedGpu.c_str());
+                    return;
+                }
             } else {
                 if (!isTurnipAutoGpu(detectedGpu, vendorId, sysApiVersion)) {
                     probeSystemDriverPreflight();
@@ -828,6 +860,11 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
                 }
                 pushCand(hooks, "libvulkan_turnip.so",
                          "Turnip v26.0.0 R8 Gmem (bundled, Mesa 26.0.0)", 3);
+                if (cands.empty()) {
+                    probeSystemDriverPreflight();
+                    setSummary("Vulkan driver: System (no bundled Turnip, gpu='%s')", detectedGpu.c_str());
+                    return;
+                }
             }
         }
     }

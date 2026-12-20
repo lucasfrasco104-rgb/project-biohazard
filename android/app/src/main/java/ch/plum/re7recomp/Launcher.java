@@ -38,6 +38,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -289,6 +290,8 @@ public class Launcher extends Activity {
     private TextView settingsHeaderTitle, settingsHeaderSub;
     private TextView settingsPresetPill, settingsProfileName, settingsProfileSummary;
     private TextView settingsSummaryBody; // live active-config summary card body
+    private boolean settingsSummaryExpanded; // summary card: compact (2 lines) until tapped
+    private volatile boolean logExportRunning;
     private final List<Button> settingRowBtns = new ArrayList<>();
     private int selectedSettingsTab;
     private OnBackInvokedCallback backCallback;
@@ -475,6 +478,35 @@ public class Launcher extends Activity {
         f.delete();
     }
 
+    /* Adreno detection for Auto labels only: the kgsl gpu_model node
+     * exists on Qualcomm GPUs (same file appendDiagnosticHeader
+     * reads); absent/empty = Mali or unknown, labels keep the old
+     * Mali wording. Returns the Adreno generation digit (6/7/8...),
+     * 1 for a present-but-unparseable model, 0 when not detected.
+     * Cached: the GPU does not change while the process lives, and
+     * driverLabel/updateHero run on every settings refresh. Mirrors
+     * adrenoGeneration() in android/native/vk_gpu_classify.h. */
+    private static int cachedAdrenoGen = -1;
+
+    private int adrenoGeneration() {
+        if (cachedAdrenoGen >= 0) return cachedAdrenoGen;
+        int gen = 0;
+        String model = readSmallFile(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
+        if (!model.isEmpty()) {
+            gen = 1;
+            String lower = model.toLowerCase(Locale.US);
+            int pos = lower.indexOf("adreno");
+            if (pos >= 0) {
+                pos += "adreno".length();
+                while (pos < lower.length() && !Character.isDigit(lower.charAt(pos))) pos++;
+                if (pos + 1 < lower.length() && Character.isDigit(lower.charAt(pos + 1)))
+                    gen = lower.charAt(pos) - '0';
+            }
+        }
+        cachedAdrenoGen = gen;
+        return gen;
+    }
+
     private String driverLabel(SharedPreferences p) {
         String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
         if (VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode))
@@ -504,6 +536,11 @@ public class Launcher extends Activity {
         VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
         if (cd != null) return getString(R.string.drv_custom, cd.name);
         if ("auto".equals(mode)) {
+            // On Adreno the native Auto choice ignores imported
+            // drivers and uses the Turnip/Gen8 chain; drv_auto_bundled
+            // already says exactly that. drv_auto_custom (Mali/PanVK
+            // wording) is only true on Mali/unknown.
+            if (adrenoGeneration() != 0) return getString(R.string.drv_auto_bundled);
             VulkanDriverManager.CustomDriver pan = VulkanDriverManager.findPanVk(this);
             if (pan != null) return getString(R.string.drv_auto_custom, pan.name);
             java.util.List<VulkanDriverManager.CustomDriver> imported =
@@ -1129,6 +1166,9 @@ public class Launcher extends Activity {
                     : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
                     : VulkanDriverManager.MODE_PANVK_JIM.equals(mode) ? "PanVK Jim r11"
                     : VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode) ? "malisx2 Valkyrie"
+                    : "auto".equals(mode) && adrenoGeneration() == 8 ? "Turnip Gen8 V39"
+                    : "auto".equals(mode) && adrenoGeneration() == 6 ? "Turnip"
+                    : "auto".equals(mode) && adrenoGeneration() != 0 ? "Auto"
                     : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
                     : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
                     : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK FristOneRR" : "Auto";
@@ -3833,8 +3873,67 @@ public class Launcher extends Activity {
         return sb.toString();
     }
 
+    /* Export log must always give a visible sign of life. The old
+     * flow only opened the ACTION_CREATE_DOCUMENT picker and sent
+     * every result to `status`, which lives on the home screen
+     * BEHIND the settings panel: a failed/cancelled picker looked
+     * like "nothing happens". Now the file is written directly to
+     * the accessible diagnostics/ folder (same place as the diag
+     * zip) with Toast + dialog feedback visible over the panel;
+     * the picker is only the fallback when the direct write fails. */
     private void exportRuntimeLog() {
+        if (logExportRunning) {
+            Toast.makeText(this, R.string.log_export_working, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        logExportRunning = true;
+        Toast.makeText(this, R.string.log_export_working, Toast.LENGTH_SHORT).show();
         String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date());
+        new Thread(() -> {
+            File out = null;
+            try {
+                byte[] payload = buildExportLog().getBytes(StandardCharsets.UTF_8);
+                out = new File(diagnosticsDir(this), "re7-log-" + ts + ".txt");
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    fos.write(payload);
+                    fos.flush();
+                }
+                if (!out.isFile() || out.length() <= 0L)
+                    throw new IOException("direct log write produced no file");
+                final String path = out.getAbsolutePath();
+                final String name = out.getName();
+                final long kb = Math.max(1L, (out.length() + 1023L) / 1024L);
+                ui.post(() -> {
+                    logExportRunning = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    status.setText(getString(R.string.status_log_exported, (int) kb));
+                    Toast.makeText(this, getString(R.string.status_log_exported, (int) kb),
+                            Toast.LENGTH_LONG).show();
+                    showSavedFileDialog(R.string.log_export_title,
+                            getString(R.string.log_export_message, name, path, kb), path);
+                });
+            } catch (Exception e) {
+                // Never leave a truncated log behind in diagnostics/:
+                // remove the partial direct-write file before the
+                // picker fallback offers a fresh destination.
+                if (out != null && out.isFile()) out.delete();
+                ui.post(() -> {
+                    logExportRunning = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    String msg = getString(R.string.status_log_export_failed,
+                            String.valueOf(e.getMessage()));
+                    status.setText(msg);
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    exportRuntimeLogViaPicker(ts);
+                });
+            }
+        }, "log-export-direct").start();
+    }
+
+    /* Fallback only: let the user pick the destination. Launch
+     * failure and picker cancellation are reported with Toast/dialog
+     * over the panel, never only through the hidden `status`. */
+    private void exportRuntimeLogViaPicker(String ts) {
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("text/plain");
@@ -3842,8 +3941,36 @@ public class Launcher extends Activity {
         try {
             startActivityForResult(i, EXPORT_LOG);
         } catch (Exception e) {
-            status.setText(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage())));
+            String msg = getString(R.string.status_log_export_failed,
+                    String.valueOf(e.getMessage()));
+            status.setText(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.log_export_title)
+                    .setMessage(msg)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
         }
+    }
+
+    /* "Saved to ..." dialog shared by log export and the diagnostic
+     * package: name/path/size in the message, copy-path button. */
+    private void showSavedFileDialog(int titleRes, String message, String path) {
+        new AlertDialog.Builder(this)
+                .setTitle(titleRes)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton(R.string.diag_zip_copy_path, (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "re7-saved-file-path", path));
+                        Toast.makeText(this, R.string.log_export_path_copied,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
     }
 
     /* Item 3 (fila local): etiquetas personalizadas nos logs salvos.
@@ -4210,10 +4337,18 @@ public class Launcher extends Activity {
     }
 
     private void createDiagnosticPackage() {
-        if (diagZipRunning) return;
+        if (diagZipRunning) {
+            Toast.makeText(this, R.string.status_diag_zip_working,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         diagZipRunning = true;
         if (diagZipBtn != null) diagZipBtn.setEnabled(false);
         status.setText(R.string.status_diag_zip_working);
+        // Immediate visible feedback over the settings panel; the
+        // `status` line alone sits behind it on the home screen.
+        Toast.makeText(this, R.string.status_diag_zip_working,
+                Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
                 SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -4234,28 +4369,25 @@ public class Launcher extends Activity {
                     if (isFinishing() || isDestroyed()) return;
                     status.setText(getString(R.string.status_diag_zip_done,
                             r.file.getName(), kb));
-                    new AlertDialog.Builder(this)
-                            .setTitle(R.string.diag_zip_title)
-                            .setMessage(getString(R.string.diag_zip_message, path, kb))
-                            .setPositiveButton(android.R.string.ok, null)
-                            .setNeutralButton(R.string.diag_zip_copy_path, (d, w) -> {
-                                ClipboardManager cm = (ClipboardManager)
-                                        getSystemService(CLIPBOARD_SERVICE);
-                                if (cm != null) {
-                                    cm.setPrimaryClip(ClipData.newPlainText(
-                                            "re7-diagnostic-zip-path", path));
-                                    status.setText(R.string.diag_zip_path_copied);
-                                }
-                            })
-                            .show();
+                    Toast.makeText(this, getString(R.string.status_diag_zip_done,
+                            r.file.getName(), kb), Toast.LENGTH_LONG).show();
+                    showSavedFileDialog(R.string.diag_zip_title,
+                            getString(R.string.diag_zip_message, path, kb), path);
                 });
             } catch (Exception e) {
                 ui.post(() -> {
                     diagZipRunning = false;
                     if (diagZipBtn != null) diagZipBtn.setEnabled(true);
                     if (isFinishing() || isDestroyed()) return;
-                    status.setText(getString(R.string.status_diag_zip_failed,
-                            String.valueOf(e.getMessage())));
+                    String msg = getString(R.string.status_diag_zip_failed,
+                            String.valueOf(e.getMessage()));
+                    status.setText(msg);
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.diag_zip_title)
+                            .setMessage(msg)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
                 });
             }
         }, "diagnostic-zip").start();
@@ -5363,13 +5495,17 @@ public class Launcher extends Activity {
         // the container layout and row styling are new, so nothing
         // about stored settings or behavior changes.
         FrameLayout panel = new FrameLayout(this);
-        // Dark on the left, house art showing through on the right.
+        // Near-opaque across the whole sheet: the old gradient faded
+        // to alpha 45 on the right, so home-screen text bled through
+        // the settings content (friend's video: hero text visible
+        // behind the options). Content readability wins over the
+        // house-art show-through.
         panel.setBackground(new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[] { Color.argb(248, 6, 6, 5),
-                        Color.argb(240, 6, 6, 5),
-                        Color.argb(120, 6, 6, 5),
-                        Color.argb(45, 6, 6, 5) }));
+                new int[] { Color.argb(255, 6, 6, 5),
+                        Color.argb(255, 6, 6, 5),
+                        Color.argb(252, 6, 6, 5),
+                        Color.argb(244, 6, 6, 5) }));
         panel.setVisibility(View.GONE);
 
         LinearLayout sheet = new LinearLayout(this);
@@ -5558,14 +5694,18 @@ public class Launcher extends Activity {
         header.addView(settingsPresetPill);
         main.addView(header);
 
-        // Live active-configuration summary card: same glass/panel
-        // palette as the rest of the sheet, always visible above
-        // the tab pages. Body text is filled by
+        // Live active-configuration summary card, always visible
+        // above the tab pages. Compact by default (2 body lines):
+        // the full ~11-line body used to eat ~55% of the sheet
+        // height and crush the option pages into a thin strip.
+        // Tapping the card expands it (capped at 6 lines) and
+        // tapping again collapses it. Opaque fill so home-screen
+        // text cannot bleed through. Body text is filled by
         // updateActiveConfigSummary() on every option change.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
         summaryCard.setPadding(dp(14), dp(8), dp(14), dp(8));
-        summaryCard.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        summaryCard.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 4));
         // Title + live note share one row: landscape height is
         // scarce and the tab pages below need the room.
         LinearLayout summaryHead = new LinearLayout(this);
@@ -5589,13 +5729,29 @@ public class Launcher extends Activity {
         summaryNote.setPadding(dp(10), 0, 0, 0);
         summaryHead.addView(summaryNote, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView summaryChevron = new TextView(this);
+        summaryChevron.setText("\u25BE"); // expand/collapse affordance
+        summaryChevron.setTextColor(COL_AMBER);
+        summaryChevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        summaryChevron.setPadding(dp(8), 0, 0, 0);
+        summaryHead.addView(summaryChevron);
         summaryCard.addView(summaryHead);
         settingsSummaryBody = new TextView(this);
         settingsSummaryBody.setTextColor(COL_TEXT);
         settingsSummaryBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         settingsSummaryBody.setLineSpacing(0f, 1.25f);
         settingsSummaryBody.setPadding(0, dp(3), 0, 0);
+        settingsSummaryExpanded = false;
+        settingsSummaryBody.setMaxLines(2);
+        settingsSummaryBody.setEllipsize(android.text.TextUtils.TruncateAt.END);
         summaryCard.addView(settingsSummaryBody);
+        summaryCard.setClickable(true);
+        summaryCard.setOnClickListener(v -> {
+            settingsSummaryExpanded = !settingsSummaryExpanded;
+            settingsSummaryBody.setMaxLines(settingsSummaryExpanded ? 6 : 2);
+            settingsSummaryBody.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            summaryChevron.setText(settingsSummaryExpanded ? "\u25B4" : "\u25BE");
+        });
         LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -6935,11 +7091,34 @@ public class Launcher extends Activity {
                         os.flush();
                     }
                     int kb = Math.max(1, (payload.length + 1023) / 1024);
-                    ui.post(() -> status.setText(getString(R.string.status_log_exported, kb)));
+                    ui.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        String msg = getString(R.string.status_log_exported, kb);
+                        status.setText(msg);
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    });
                 } catch (Exception e) {
-                    ui.post(() -> status.setText(getString(R.string.status_log_export_failed, String.valueOf(e.getMessage()))));
+                    ui.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        String msg = getString(R.string.status_log_export_failed,
+                                String.valueOf(e.getMessage()));
+                        status.setText(msg);
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                        new AlertDialog.Builder(this)
+                                .setTitle(R.string.log_export_title)
+                                .setMessage(msg)
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show();
+                    });
                 }
             }, "log-export").start();
+            return;
+        }
+        if (req == EXPORT_LOG) {
+            // Picker cancelled/failed: say so visibly instead of the
+            // old silent return (status sits behind the panel).
+            Toast.makeText(this, R.string.log_export_cancelled,
+                    Toast.LENGTH_LONG).show();
             return;
         }
         if (req == EXPORT_SAVES) {

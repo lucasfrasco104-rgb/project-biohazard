@@ -35,8 +35,8 @@
     <string name="fps_48">48 FPS (Ausgewogen)</string>
     <string name="fps_60">60 FPS (Flüssig)</string>
     <string name="setting_driver">Vulkan-Treiber: %1$s</string>
-    <string name="drv_auto">Auto (Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK FristOneRR auf Mali)</string>
-    <string name="drv_auto_bundled">Auto (gebündeltes PanVK FristOneRR v4.0.1 auf Mali · Turnip auf Adreno)</string>
+    <string name="drv_auto">Auto (Turnip Gen8 auf Adreno 8xx · Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK FristOneRR auf Mali)</string>
+    <string name="drv_auto_bundled">Auto (Turnip Gen8 auf Adreno 8xx · Turnip auf Adreno 6xx / 7xx &lt;Vk1.3 · gebündeltes PanVK FristOneRR v4.0.1 auf Mali)</string>
     <string name="drv_auto_custom">Auto (Mali/PanVK: %1$s)</string>
     <string name="drv_failed_warning">Warnung: Der eigene Vulkan-Treiber konnte beim letzten Start nicht geladen werden; stattdessen wurde System-Vulkan verwendet. Details: %1$s</string>
     <string name="drv_turnip">Turnip v26.0.0 R8 Gmem (gebündelt, Adreno)</string>
@@ -192,6 +192,11 @@
     <string name="diag_zip_message">Gespeichert unter:\n%1$s\n(%2$d KB)\n\nSende diese .zip unverändert: Sie enthält Log, Sitzungszusammenfassung, Konfigurations-Snapshot und Crash-Datei, falls vorhanden.</string>
     <string name="diag_zip_copy_path">Pfad kopieren</string>
     <string name="diag_zip_path_copied">Pfad des Diagnosepakets kopiert.</string>
+    <string name="log_export_working">Log wird exportiert…</string>
+    <string name="log_export_title">Log exportiert</string>
+    <string name="log_export_message">%1$s gespeichert unter:\n%2$s\n(%3$d KB)\n\nSende diese .txt unverändert.</string>
+    <string name="log_export_path_copied">Pfad kopiert.</string>
+    <string name="log_export_cancelled">Log-Export abgebrochen: Es wurde keine Datei gespeichert.</string>
     <string name="status_ready_to_play">%1$s Bereit zum Spielen.</string>
     <string name="status_pack_unreadable">Datenpaket nicht lesbar.</string>
     <string name="status_pack_unreadable_err">Datenpaket nicht lesbar: %1$s</string>
@@ -412,7 +417,7 @@
     <string name="save_profile_loading">Spielstand-Profile werden vorbereitet…</string>
     <string name="save_profile_degraded">Spielstand-Profile deaktiviert, Spielstände unberührt — Spielen geht trotzdem: %1$s</string>
     <string name="settings_summary_title">AKTIVE KONFIGURATION</string>
-    <string name="settings_summary_note">Aktualisiert sich live, wenn du die Optionen unten änderst.</string>
+    <string name="settings_summary_note">Aktualisiert sich live, wenn du die Optionen unten änderst. Karte antippen zum Aus-/Einklappen.</string>
     <string name="caption_preset">Gesamtqualität und Texturstärke. Niedrig ist am leichtesten; Hoch braucht mehr Speicher.</string>
     <string name="caption_res">Niedriger ist leichter für die GPU und meist flüssiger; höher ist schärfer.</string>
     <string name="caption_aspect">Wie das Bild den Bildschirm füllt. Vollbild nutzt das ganze Display.</string>

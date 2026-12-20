@@ -39,13 +39,15 @@ import java.util.zip.ZipInputStream;
  * (tools/fetch_deps.sh + tools/fetch_driver_pkg.py), never committed:
  * Turnip Gen8 V39 (Adreno 8xx), PanVK JimVulkan mali-panvk r11 (Mali)
  * and ValkyrieVK 0.2.0 malisx2 (experimental Mali-G57, never the
- * default). Auto defaults are unchanged on both vendors.
+ * default). Auto: Gen8 V39 chain on Adreno 8xx (proven SM-S936B),
+ * Turnip v26 on Adreno 6xx / 7xx <Vk1.3, FristOneRR on Mali.
  */
 final class VulkanDriverManager {
     static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnipgen8 | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | panvk-jim-r11 | malisx2-valkyrie | custom:<id>
     /** Bundled Turnip v27.0.0-R3 (StevenMXZ v40, Mesa 27.0.0, Adreno
-     *  6xx/7xx/8xx unified). Explicit only: Auto on Adreno stays on
-     *  the proven v26.0.0 R8 Gmem below. Native gates it to Adreno
+     *  6xx/7xx/8xx unified). Explicit selection, plus Auto fallback
+     *  behind Gen8 V39 on Adreno 8xx (Auto on 6xx/legacy 7xx stays
+     *  on the proven v26.0.0 R8 Gmem below). Native gates it to Adreno
      *  (vendor 0x5143); on Mali it falls back, logged, to the Mali
      *  chain (FristOneRR > rc17 > System). */
     static final String MODE_TURNIP27 = "turnip27";
@@ -62,7 +64,8 @@ final class VulkanDriverManager {
     /** Qualcomm proprietary v891.17 (Adreno 8xx): import-only, as above. */
     static final String MODE_QUALCOMM_891 = "qualcomm891";
     /** Bundled Turnip Gen8 V39 (StevenMXZ v39, Mesa v27-R2 build,
-     *  Vulkan 1.4.367, Adreno 8xx/Gen8 only). Explicit only; native
+     *  Vulkan 1.4.367, Adreno 8xx/Gen8 only). Explicit selection AND
+     *  the Adreno 8xx Auto default (native vk_driver.cpp); native
      *  gates it to Adreno (vendor 0x5143) and falls back, logged, to
      *  bundled Turnip v27 > v26 > System on load/probe failure, or to
      *  the Mali FristOneRR chain on a non-Adreno GPU. */
