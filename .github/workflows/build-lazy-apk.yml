@@ -181,7 +181,7 @@ jobs:
       - name: Restore third_party cache (exact key, no fallback)
         id: cache-third-party
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party
           key: third-party-${{ hashFiles('tools/fetch_deps.sh', 'tools/fetch_driver_pkg.py', 'tools/build_ffmpeg_android.sh', 'docker/Dockerfile') }}
@@ -189,7 +189,7 @@ jobs:
       - name: Restore libre2jit cache (unique key, stamp-validated)
         id: cache-jit
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             jit/target/aarch64-linux-android/release/libre2jit.a
@@ -205,7 +205,7 @@ jobs:
       - name: Restore Gradle cache (wrapper + Maven/Google deps)
         id: cache-gradle
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/gradle
           # Unique key per run+attempt + prefix restore (see header).
@@ -221,7 +221,7 @@ jobs:
       - name: Restore Cargo registry cache
         id: cache-cargo
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/cargo/registry
           key: cargo-registry-${{ hashFiles('jit/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -232,7 +232,7 @@ jobs:
       - name: Restore ccache (native backends, content-addressed)
         id: cache-ccache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/ccache
           # Unique key per run+attempt (a re-run of the same run_id
@@ -504,7 +504,7 @@ jobs:
       - name: Save third_party cache (only after successful build)
         if: always() && steps.build-apk.outcome == 'success' && steps.cache-third-party.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party
           key: third-party-${{ hashFiles('tools/fetch_deps.sh', 'tools/fetch_driver_pkg.py', 'tools/build_ffmpeg_android.sh', 'docker/Dockerfile') }}
@@ -512,7 +512,7 @@ jobs:
       - name: Save libre2jit cache
         if: always() && steps.build-apk.outcome != 'skipped' && hashFiles('jit/target/aarch64-linux-android/release/libre2jit.a') != '' && hashFiles('jit/target/aarch64-linux-android/release/libre2jit.a.stamp') != ''
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             jit/target/aarch64-linux-android/release/libre2jit.a
@@ -522,7 +522,7 @@ jobs:
       - name: Save Gradle cache
         if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.gradle == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/gradle
           key: gradle-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/app/build.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -530,7 +530,7 @@ jobs:
       - name: Save Cargo registry cache
         if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.cargo == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/cargo/registry
           key: cargo-registry-${{ hashFiles('jit/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -538,7 +538,7 @@ jobs:
       - name: Save ccache
         if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.ccache == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: work/ccache
           key: ccache-${{ hashFiles('docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
