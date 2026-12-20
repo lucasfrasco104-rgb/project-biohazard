@@ -9,6 +9,7 @@
  *   /tmp/test_guest_sample
  * No guest/Android code is linked (core.c hooks are stubbed below).
  */
+#define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -143,12 +144,61 @@ static void test_count(void)
     printf("count ok\n");
 }
 
+static volatile sig_atomic_t g_test_hits;
+static void test_sigusr1_handler(int sig) { (void)sig; g_test_hits++; }
+
+static void test_verdict(void)
+{
+    /* Delivery proof state machine (1.0.25: sent>0, samples=0). */
+    assert(hp_gs_window_verdict(1000, 900, 0) == HP_GS_VERDICT_CONFIRMED);
+    assert(hp_gs_window_verdict(0, 5, 0) == HP_GS_VERDICT_CONFIRMED);
+    assert(hp_gs_window_verdict(0, 0, 0) == HP_GS_VERDICT_NO_DATA);
+    assert(hp_gs_window_verdict(0, 0, 5) == HP_GS_VERDICT_NO_DATA);
+    assert(hp_gs_window_verdict(1000, 0, 0) == HP_GS_VERDICT_WARN);
+    assert(hp_gs_window_verdict(1000, 0, 1) == HP_GS_VERDICT_STOP);
+    assert(hp_gs_window_verdict(1000, 0, 7) == HP_GS_VERDICT_STOP);
+    printf("verdict ok\n");
+}
+
+static void test_unblock(void)
+{
+    /* Reproduce the 1.0.25 mask, then prove the fix on self. */
+    sigset_t set, cur;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    assert(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);
+    assert(hp_gs_unblock_sigusr1() == 1); /* was blocked */
+    assert(pthread_sigmask(SIG_BLOCK, NULL, &cur) == 0);
+    assert(sigismember(&cur, SIGUSR1) == 0); /* now unblocked */
+    assert(hp_gs_unblock_sigusr1() == 0); /* idempotent */
+    /* Handler + unblocked mask = synchronous delivery on
+     * raise (the sampler self-test mechanism). While blocked,
+     * the same raise only pends -- the 1.0.25 failure. */
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = test_sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    assert(sigaction(SIGUSR1, &sa, &old) == 0);
+    g_test_hits = 0;
+    raise(SIGUSR1);
+    assert(g_test_hits == 1);
+    assert(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);
+    raise(SIGUSR1);
+    assert(g_test_hits == 1); /* pending, handler did not run */
+    assert(hp_gs_unblock_sigusr1() == 1);
+    assert(g_test_hits == 2); /* pending signal delivered */
+    assert(sigaction(SIGUSR1, &old, NULL) == 0);
+    printf("unblock ok\n");
+}
+
 int main(void)
 {
     test_pdata();
     test_snapshot();
     test_ranges();
     test_count();
+    test_verdict();
+    test_unblock();
     printf("test_guest_sample PASS\n");
     return 0;
 }

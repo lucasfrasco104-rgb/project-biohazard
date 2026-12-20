@@ -624,11 +624,11 @@ static void *pump_thread(void *arg)
                 if (queued_now > q_max) q_max = queued_now;
             }
             if (++blocks >= 1000) {
-                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short (%lu frames), q %d..%d cap %d, volume %.2f | objpool hits %lu miss %lu recycled %lu dropped %lu retained %u bp_ep %lu bp_supp %lu bp_cap %lu",
+                w64_log("[wasapi] last 10 s: peak %.3f, %u of %u blocks short (%lu frames), q %d..%d cap %d, volume %.2f | objpool hits %lu miss %lu recycled %lu dropped %lu retained %u bp_ep %lu bp_supp %lu bp_cap %lu bp_collapse %lu",
                         peak, starved, blocks, short_frames,
                         q_min == (1 << 30) ? 0 : q_min, q_max, q_cap, cl->volume,
                         g_pool_hits, g_pool_miss, g_pool_recycled, g_pool_dropped, g_pool_objects,
-                        bp.episodes, bp.suppressed, bp.cap_expiries);
+                        bp.episodes, bp.suppressed, bp.cap_expiries, bp.collapse_bypasses);
                 peak = 0; blocks = starved = 0; short_frames = 0; q_min = 1 << 30; q_max = 0;
             }
         }

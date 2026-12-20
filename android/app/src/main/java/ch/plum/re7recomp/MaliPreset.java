@@ -116,6 +116,31 @@ final class MaliPreset {
     static final int H_FRAME_QUEUE = 2;
     static final String H_DRIVER = "auto";
 
+    /* A/B test preset (owner order "faz todos pra testar",
+     *  2026-12-20): ONLY the two variables under test -- reported
+     *  CPU count 6 -> 4 (pref cpu_cores -> W64_NCPU ->
+     *  w64_reported_cpus -> PEB NumberOfProcessors/GetSystemInfo,
+     *  which is what the game sizes its worker pool from) and
+     *  reported VRAM budget 1800 -> 1500 (pref vram_mb ->
+     *  W64_VRAM_MB -> D3DKMT budget + dxgi.maxDeviceMemory; a
+     *  reported cap the streaming pool sizes against, NOT a hard
+     *  allocation cap, so no RAM relief is promised). 1500 over
+     *  1200: a -17% step is big enough to move the pool and
+     *  small enough to limit texture-thrash confound. Graphics,
+     *  resolution, DXVK and driver are deliberately untouched so
+     *  the A/B isolates these two variables; the proven defaults
+     *  (CPU auto/6, VRAM 1800, DXVK 3.2.1 + FristOneRR) do not
+     *  change. The Launcher toggle saves the previous cpu/vram
+     *  prefs and restores them on the second tap. */
+    static final String TEST_CPU_CORES = "4";
+    static final String TEST_VRAM_MB = "1500";
+
+    /** True only while both test-preset values are in effect. */
+    static boolean matchesTestPreset(String cpuCores, String vramMb) {
+        return TEST_CPU_CORES.equals(cpuCores)
+                && TEST_VRAM_MB.equals(vramMb);
+    }
+
     /** True only while every value the Mali preset writes is still
      *  in effect. Nulls (a pref stored as null) never match. */
     static boolean matchesMali(String gfxPreset, String res,

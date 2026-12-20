@@ -16,6 +16,7 @@
     <string name="btn_export_log">Exportar log (GitHub)</string>
     <string name="btn_mali_g99_preset">Preset celular intermediário · Helio G99 (testado)</string>
     <string name="mali_g99_preset_applied">Preset intermediário aplicado (Helio G99, testado)</string>
+    <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
     <string name="preset_low">Baixo (mais rápido · Normal)</string>
@@ -75,6 +76,7 @@
     <string name="setting_res_idx_fix">Correção do índice de resolução: %1$s</string>
     <string name="status_clear_confirm">Toque de novo para limpar o cache %1$s. Isso força a recompilação na próxima inicialização.</string>
     <string name="setting_cpu_cores">Núcleos de CPU: %1$s</string>
+    <string name="setting_test_preset">Preset de teste CPU4+VRAM1500: %1$s</string>
     <string name="setting_shader_threads">Threads de shader: %1$s</string>
     <string name="setting_aspect">Proporção: %1$s</string>
     <string name="aspect_full">Tela cheia</string>
@@ -422,6 +424,7 @@
     <string name="caption_async">Compila shaders em segundo plano pra cortar travadinhas; pode aparecer pop-in rápido.</string>
     <string name="caption_vram">Orçamento de memória que o jogo pode usar. 1800 MB é o teto validado no Mali; maior pode gerar pressão.</string>
     <string name="caption_cpu_cores">Quantos núcleos de CPU o jogo pode usar. Auto deixa o sistema decidir.</string>
+    <string name="caption_test_preset">Só para teste A/B: reporta 4 núcleos de CPU para o jogo e orçamento de VRAM de 1500 MB. Toque de novo para restaurar seus valores anteriores de CPU/VRAM. O padrão provado continua CPU Auto/6 e VRAM 1800.</string>
     <string name="caption_shader_threads">Threads paralelas de compilação de shader. 2 é mais leve durante o jogo; 4 compila mais rápido, mas pode travar.</string>
     <string name="caption_thermal_adaptive">Baixa o teto de FPS quando o celular esquenta, pra evitar uma queda brusca.</string>
     <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Ligado por padrão; vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>

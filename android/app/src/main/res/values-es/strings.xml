@@ -16,6 +16,7 @@
     <string name="btn_export_log">Exportar registro (GitHub)</string>
     <string name="btn_mali_g99_preset">Preajuste gama media · Helio G99 (probado)</string>
     <string name="mali_g99_preset_applied">Preajuste gama media aplicado (Helio G99, probado)</string>
+    <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
     <string name="preset_low">Bajo (más rápido · Normal)</string>
@@ -75,6 +76,7 @@
     <string name="setting_res_idx_fix">Corrección del índice de resolución: %1$s</string>
     <string name="status_clear_confirm">Toca de nuevo para borrar la caché %1$s. Esto fuerza la recompilación en el próximo inicio.</string>
     <string name="setting_cpu_cores">Núcleos de CPU: %1$s</string>
+    <string name="setting_test_preset">Preset de prueba CPU4+VRAM1500: %1$s</string>
     <string name="setting_shader_threads">Hilos de shader: %1$s</string>
     <string name="setting_aspect">Relación de aspecto: %1$s</string>
     <string name="aspect_full">Pantalla completa</string>
@@ -422,6 +424,7 @@
     <string name="caption_async">Compila shaders en segundo plano para cortar tirones; puede verse pop-in breve.</string>
     <string name="caption_vram">Presupuesto de memoria que el juego puede usar. 1800 MB es el tope validado en Mali; más puede generar presión.</string>
     <string name="caption_cpu_cores">Cuántos núcleos de CPU puede usar el juego. Auto deja decidir al sistema.</string>
+    <string name="caption_test_preset">Solo prueba A/B: reporta 4 núcleos de CPU al juego y un presupuesto de VRAM de 1500 MB. Toca de nuevo para restaurar tus valores anteriores de CPU/VRAM. El estándar probado sigue siendo CPU Auto/6 y VRAM 1800.</string>
     <string name="caption_shader_threads">Hilos paralelos de compilación de shaders. 2 es más ligero jugando; 4 compila más rápido pero puede dar tirones.</string>
     <string name="caption_thermal_adaptive">Baja el techo de FPS cuando el teléfono se calienta, para evitar una caída brusca.</string>
     <string name="caption_topo_adapt">Permite que los workers del juego usen también los 2 núcleos potentes, por debajo del hilo principal. Activado por defecto; se aplica al próximo inicio del juego; prueba la misma escena activado/desactivado.</string>

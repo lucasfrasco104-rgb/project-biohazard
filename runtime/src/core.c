@@ -1240,6 +1240,19 @@ void w64_thread_attach(CPU *c)
     }
     g_live_threads++;
     pthread_mutex_unlock(&g_slot_mu);
+    /* Guest sampler (opt-in HP_GUEST_SAMPLE=1): unblock SIGUSR1
+     * on this guest thread. 1.0.25 proved pthread_kill alone is
+     * not delivery -- the inherited Java/ART mask had SIGUSR1
+     * blocked, so sent=1.4M and samples=0. No-op unless the
+     * sampler handler is installed. Only threads that attach to
+     * run guest code run this (guest threads, plus host callback
+     * threads such as the XAudio2 mixer / thread-pool workers,
+     * which are registered and signalled the same way); pure
+     * host threads (DXVK render, SDL, sampler) never attach and
+     * are never touched. There is no API to change another
+     * thread's mask, so attach (self) is the only correct
+     * place. */
+    hp_guest_sample_unblock_self();
 }
 
 CPU *w64_cpu(void)

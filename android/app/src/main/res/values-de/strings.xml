@@ -16,6 +16,7 @@
     <string name="btn_export_log">Log für GitHub exportieren</string>
     <string name="btn_mali_g99_preset">Mittelklasse-Preset · Helio G99 (getestet)</string>
     <string name="mali_g99_preset_applied">Mittelklasse-Preset angewendet (Helio G99, getestet)</string>
+    <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Grafik: %1$s</string>
     <string name="preset_low">Niedrig (Am schnellsten · Normal)</string>
@@ -75,6 +76,7 @@
     <string name="setting_res_idx_fix">Auflösungsindex-Fix: %1$s</string>
     <string name="status_clear_confirm">Nochmal tippen, um den %1$s-Cache zu leeren. Das erzwingt Neukompilierung beim nächsten Start.</string>
     <string name="setting_cpu_cores">CPU-Kerne: %1$s</string>
+    <string name="setting_test_preset">Test-Preset CPU4+VRAM1500: %1$s</string>
     <string name="setting_shader_threads">Shader-Threads: %1$s</string>
     <string name="setting_aspect">Seitenverhältnis: %1$s</string>
     <string name="aspect_full">Vollbild</string>
@@ -422,6 +424,7 @@
     <string name="caption_async">Kompiliert Shader im Hintergrund gegen Ruckler; kurzes Pop-in möglich.</string>
     <string name="caption_vram">Speicherbudget für das Spiel. 1800 MB ist die validierte Mali-Grenze; mehr kann Druck erzeugen.</string>
     <string name="caption_cpu_cores">Wie viele CPU-Kerne das Spiel nutzen darf. Auto überlässt es dem System.</string>
+    <string name="caption_test_preset">Nur A/B-Test: meldet dem Spiel 4 CPU-Kerne und ein VRAM-Budget von 1500 MB. Erneut tippen stellt die vorherigen CPU-/VRAM-Werte wieder her. Der bewährte Standard bleibt CPU Auto/6 und VRAM 1800.</string>
     <string name="caption_shader_threads">Parallele Shader-Kompilier-Threads. 2 ist im Spiel schonender; 4 kompiliert schneller, kann aber ruckeln.</string>
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
     <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>

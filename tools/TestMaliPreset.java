@@ -216,6 +216,24 @@ public class TestMaliPreset {
         check("L_DRIVER is auto", field(cls, "L_DRIVER"), "auto");
         check("H_DRIVER is auto", field(cls, "H_DRIVER"), "auto");
 
+        // A/B test preset CPU4+VRAM1500: constants + match logic.
+        // Defaults must NOT drift: VRAM_MB stays 1800 (above).
+        check("TEST_CPU_CORES is 4", field(cls, "TEST_CPU_CORES"), "4");
+        check("TEST_VRAM_MB is 1500", field(cls, "TEST_VRAM_MB"), "1500");
+        Method matchesTest = cls.getDeclaredMethod(
+                "matchesTestPreset", String.class, String.class);
+        matchesTest.setAccessible(true);
+        check("test preset exact match",
+                matchesTest.invoke(null, "4", "1500"), true);
+        check("test preset cpu 6 no match",
+                matchesTest.invoke(null, "6", "1500"), false);
+        check("test preset vram 1800 no match",
+                matchesTest.invoke(null, "4", "1800"), false);
+        check("test preset auto/1800 (proven) no match",
+                matchesTest.invoke(null, "auto", "1800"), false);
+        check("test preset nulls no match",
+                matchesTest.invoke(null, null, null), false);
+
         if (failures > 0) {
             System.out.println(failures + " FAILURES");
             System.exit(1);

@@ -16,6 +16,7 @@
     <string name="btn_export_log">导出日志 (GitHub)</string>
     <string name="btn_mali_g99_preset">中端手机预设 · Helio G99 (已测试)</string>
     <string name="mali_g99_preset_applied">已应用中端预设 (Helio G99, 已测试)</string>
+    <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">画质: %1$s</string>
     <string name="preset_low">低 (最快 · 普通)</string>
@@ -75,6 +76,7 @@
     <string name="setting_res_idx_fix">分辨率索引修复: %1$s</string>
     <string name="status_clear_confirm">再点一次清除 %1$s 缓存。这会强制下次启动时重新编译。</string>
     <string name="setting_cpu_cores">CPU 核心: %1$s</string>
+    <string name="setting_test_preset">测试预设 CPU4+VRAM1500: %1$s</string>
     <string name="setting_shader_threads">着色器线程: %1$s</string>
     <string name="setting_aspect">画面比例: %1$s</string>
     <string name="aspect_full">全屏</string>
@@ -422,6 +424,7 @@
     <string name="caption_async">在后台编译着色器以减少卡顿；可能出现短暂的贴图迟现。</string>
     <string name="caption_vram">游戏可用的内存预算。1800 MB 是 Mali 已验证的上限；更高可能造成内存压力。</string>
     <string name="caption_cpu_cores">游戏可使用的 CPU 核心数。自动由系统决定。</string>
+    <string name="caption_test_preset">仅用于 A/B 测试：向游戏报告 4 个 CPU 核心和 1500 MB VRAM 预算。再次点击可恢复之前的 CPU/VRAM 值。已验证的默认仍为 CPU 自动/6 和 VRAM 1800。</string>
     <string name="caption_shader_threads">并行着色器编译线程。2 在游戏中更轻；4 编译更快但可能卡顿。</string>
     <string name="caption_thermal_adaptive">手机发热时降低帧率上限，避免突然大幅掉帧。</string>
     <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。默认开启；下次启动游戏时生效；请在同一场景对比开关效果。</string>

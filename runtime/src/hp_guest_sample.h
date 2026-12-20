@@ -40,6 +40,26 @@
  *    hang/crash before its data is trusted.
  *  - If SIGUSR1 already has a handler at start, the sampler refuses
  *    to install (fail-safe) and logs why.
+ *  - 1.0.25 phone evidence: sent=1,401,967 pthread_kill successes,
+ *    samples=0 in all 43 windows. pthread_kill succeeding only
+ *    proves the signal was queued; a SIGUSR1 blocked in the guest
+ *    threads' signal mask (inherited from Java/ART, which blocks
+ *    many signals in app threads) never runs the handler. Fix:
+ *    once the handler is installed (armed), every guest thread
+ *    unblocks SIGUSR1 in w64_thread_attach (self only -- there is
+ *    no API to change another thread's mask), and the guest main
+ *    thread unblocks in hp_guest_sample_start, which runs on it.
+ *    Host callback threads that attach to run guest code (XAudio2
+ *    mixer, thread-pool workers) unblock the same way and are
+ *    sampled like guest threads; pure host threads (DXVK render,
+ *    SDL, the sampler itself apart from its self-test) never
+ *    attach and are never touched. A self-signal test on
+ *    the sampler thread proves the handler runs before any guest
+ *    thread is signalled, the JIT snapshot rebuild is deferred
+ *    until a window confirms samples>0 (the 1.0.25 rebuild cost
+ *    snap_ms median 99 ms / max 760 ms per window for nothing),
+ *    and two consecutive sent>0/samples==0 windows stop the
+ *    sampler with a loud log instead of signalling forever.
  *
  * Dump: every 150 presents (same cadence as [spike-prof]; 30 s
  * fallback when presents stall), one [guest-sample] summary line
@@ -56,6 +76,11 @@
 #ifndef HP_GUEST_SAMPLE_H
 #define HP_GUEST_SAMPLE_H
 
+#if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* sigset_t/pthread_sigmask, -std=c11 */
+#endif
+#include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -228,6 +253,48 @@ static inline int hp_gs_count(hp_gs_slot_t *slots, uint32_t mask,
     return 0;
 }
 
+/* Unblock SIGUSR1 on the CALLING thread only. Returns 1 when the
+ * signal was blocked before (the 1.0.25 failure mode), 0 when it
+ * was already unblocked, -1 on pthread_sigmask failure. Pure
+ * mask manipulation, host-testable; the caller decides whether
+ * the sampler is armed and this thread is a guest thread. */
+static inline int hp_gs_unblock_sigusr1(void)
+{
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    if (pthread_sigmask(SIG_UNBLOCK, &set, &old) != 0)
+        return -1;
+    return sigismember(&old, SIGUSR1) == 1 ? 1 : 0;
+}
+
+/* Window verdict for the delivery proof. zero_windows counts
+ * consecutive sent>0/samples==0 windows BEFORE this one.
+ *  CONFIRMED: samples arrived; snapshot rebuilds may proceed.
+ *  NO_DATA:   nothing was sent (all guest threads idle/absent);
+ *             proves nothing either way, keep waiting.
+ *  WARN:      first dead window; log loudly, keep signalling,
+ *             still no snapshot rebuild.
+ *  STOP:      second consecutive dead window; the handler is
+ *             not running on guest threads, stop the sampler
+ *             instead of paying pthread_kill + snapshot cost. */
+enum {
+    HP_GS_VERDICT_CONFIRMED = 0,
+    HP_GS_VERDICT_NO_DATA = 1,
+    HP_GS_VERDICT_WARN = 2,
+    HP_GS_VERDICT_STOP = 3
+};
+static inline int hp_gs_window_verdict(uint64_t sent, uint64_t samples,
+                                       int zero_windows_before)
+{
+    if (samples > 0)
+        return HP_GS_VERDICT_CONFIRMED;
+    if (sent == 0)
+        return HP_GS_VERDICT_NO_DATA;
+    return zero_windows_before >= 1 ? HP_GS_VERDICT_STOP
+                                    : HP_GS_VERDICT_WARN;
+}
+
 /* core.c hooks (thread registry lives there). */
 int w64_guest_sample_signal_all(int sig, int *skipped_idle_out);
 long w64_guest_sample_main_tid(void);
@@ -235,6 +302,12 @@ long w64_guest_sample_main_tid(void);
 /* hp_guest_sample.c entry: call once from w64_run_entry before the
  * guest entry runs. No-op unless HP_GUEST_SAMPLE=1 exactly. */
 void hp_guest_sample_start(void);
+
+/* Called from w64_thread_attach for every guest thread. No-op
+ * unless the sampler handler is installed (armed); then unblocks
+ * SIGUSR1 on the calling guest thread and counts how many were
+ * blocked (telemetry in the [guest-sample] dump). */
+void hp_guest_sample_unblock_self(void);
 
 #ifdef __cplusplus
 }

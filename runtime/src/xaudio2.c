@@ -567,14 +567,14 @@ static void *xa_mixer_thread(void *arg)
                           v_exh = g_voice_exhausted, submit_ovf = g_submit_overflow;
             int v_free = g_voice_nfree;
             pthread_mutex_unlock(&g_xamu);
-            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d eff_min %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu cb_max_us %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu submit_ovf %lu bp_ep %lu bp_supp %lu bp_cap %lu",
+            w64_log("[xaudio2] last %.1fs: peak %.3f frames %lu (%.1fkHz) cbs %lu q %d..%d target_q %d eff_min %d qlow %lu waits %lu underruns %lu mix_hold_max_us %lu mix_slices %lu cb_max_us %lu | voicepool allocs %lu reuses %lu free %d exhausted %lu submit_ovf %lu bp_ep %lu bp_supp %lu bp_cap %lu bp_collapse %lu",
                     dt, peak, stat_frames, dt > 0 ? (double)stat_frames / (dt * 1000.0) : 0.0,
                     stat_cbs, stat_q_min, stat_q_max, target_q,
                     stat_eff_min == 999999 ? target_q : stat_eff_min,
                     stat_qlow, stat_waits, stat_underruns,
                     stat_mix_hold_max_us, stat_mix_slices, stat_cb_max_us,
                     v_allocs, v_reuses, v_free, v_exh, submit_ovf,
-                    bp.episodes, bp.suppressed, bp.cap_expiries);
+                    bp.episodes, bp.suppressed, bp.cap_expiries, bp.collapse_bypasses);
             last_log = now;
             peak = 0.0f;
             stat_frames = stat_cbs = stat_waits = stat_underruns = stat_qlow = 0;

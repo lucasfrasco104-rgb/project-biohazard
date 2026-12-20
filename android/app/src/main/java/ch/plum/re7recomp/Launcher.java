@@ -156,6 +156,9 @@ public class Launcher extends Activity {
     static final String PREF_JIT_PRECOMPILE_WAIT = "jit_precompile_wait"; // opt-in, default OFF: hold the loading overlay until the .pdata sweep completes (implies PREF_JIT_PRECOMPILE_ALL; AOT variant seeds ON once)
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
+    static final String PREF_TEST_PREV_CPU = "test_preset_prev_cpu";   // saved cpu_cores while the CPU4+VRAM1500 test preset is on
+    static final String PREF_TEST_PREV_VRAM = "test_preset_prev_vram"; // saved vram_mb while the test preset is on
+    static final String PREF_TEST_PRESET_ON = "test_preset_on";        // explicit toggle state: restore is owed while true, even if cpu/vram were changed by hand meanwhile
     static final String PREF_SHADER_THREADS = "shader_threads"; // 3 (6.0.4 default/preset) | 2 | 4
     static final String PREF_SHADER_WARMUP = "shader_warmup"; // profile-guided: preserve/inventory DXVK recorded shader combos, default on
     static final String PREF_ASPECT = "aspect_mode";          // full | 16_9 | 16_10 | 4_3
@@ -165,7 +168,7 @@ public class Launcher extends Activity {
     static final String PREF_TBDR_SAFE = "tbdr_safe";         // true | false
     static final String PREF_DXVK_VER = "dxvk_ver";           // 3.2.1 (6.0.4 default + Mali preset) | 2.6.9 (fallback) | 1.9.2 | 1.10.3-async | 2.7.1 (test) | 3.1.1 (test) | 1.7.3 (test) | 1.7.2 (test) | 1.5.5 (test) | 1.10 Mali (panDXVK test) | 3.2.0 (test) | 3.1.0 (test) | 2.7.0 (test) | 2.6.2 (test); absent pref = 3.2.1, stored choice always wins
     static final String PREF_DXVK_ASYNC = "dxvk_async";       // gpl_async | async | off
-    static final String PREF_VRAM_MB = "vram_mb";             // auto | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
+    static final String PREF_VRAM_MB = "vram_mb";             // auto | 1500 (test preset) | 1800 | 2048 | 3072 | 4096 | 6144; first-run default 1800 (validated Mali value), saved/manual value always respected
     static final String PREF_RUMBLE = "rumble_mode";          // 3=both | 1=gamepad | 2=phone | 0=off
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
@@ -184,7 +187,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -589,6 +592,11 @@ public class Launcher extends Activity {
 
         String cpus = p.getString(PREF_CPU_CORES, "auto");
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
+        if (testPresetBtn != null) {
+            boolean testOn = p.getBoolean(PREF_TEST_PRESET_ON, false);
+            testPresetBtn.setText(getString(R.string.setting_test_preset,
+                    getString(testOn ? R.string.opt_on : R.string.opt_off)));
+        }
         String sh = p.getString(PREF_SHADER_THREADS, "3");
         shaderBtn.setText(getString(R.string.setting_shader_threads, sh));
         if (shaderWarmupBtn != null) {
@@ -648,7 +656,8 @@ public class Launcher extends Activity {
 
         String vram = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
         int vStr = R.string.vram_auto;
-        if ("1800".equals(vram)) vStr = R.string.vram_1800;
+        if ("1500".equals(vram)) vStr = R.string.vram_1500;
+        else if ("1800".equals(vram)) vStr = R.string.vram_1800;
         else if ("2048".equals(vram)) vStr = R.string.vram_2g;
         else if ("3072".equals(vram)) vStr = R.string.vram_3g;
         else if ("4096".equals(vram)) vStr = R.string.vram_4g;
@@ -4531,6 +4540,42 @@ public class Launcher extends Activity {
             p.edit().putString(PREF_CPU_CORES, next).apply();
             updateSettingButtons();
         });
+        testPresetBtn = new Button(this);
+        testPresetBtn.setOnClickListener(v -> {
+            // A/B test preset (MaliPreset.TEST_*): writes only
+            // cpu_cores=4 + vram_mb=1500, saving the previous
+            // values so the second tap restores them exactly.
+            // State is the explicit PREF_TEST_PRESET_ON flag, not
+            // a value match: changing cpu/vram by hand while the
+            // preset is on must not lose the saved originals
+            // (a match-based toggle would re-save the hand-edited
+            // values as "previous"), and hand-setting 4/1500
+            // without the preset must not fake an "on" state.
+            // Graphics/resolution/DXVK/driver untouched; proven
+            // defaults (CPU auto/6, VRAM 1800) unchanged.
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            if (p.getBoolean(PREF_TEST_PRESET_ON, false)) {
+                p.edit()
+                    .putString(PREF_CPU_CORES,
+                            p.getString(PREF_TEST_PREV_CPU, "auto"))
+                    .putString(PREF_VRAM_MB,
+                            p.getString(PREF_TEST_PREV_VRAM,
+                                    MaliPreset.VRAM_MB))
+                    .putBoolean(PREF_TEST_PRESET_ON, false)
+                    .apply();
+            } else {
+                p.edit()
+                    .putString(PREF_TEST_PREV_CPU,
+                            p.getString(PREF_CPU_CORES, "auto"))
+                    .putString(PREF_TEST_PREV_VRAM,
+                            p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB))
+                    .putString(PREF_CPU_CORES, MaliPreset.TEST_CPU_CORES)
+                    .putString(PREF_VRAM_MB, MaliPreset.TEST_VRAM_MB)
+                    .putBoolean(PREF_TEST_PRESET_ON, true)
+                    .apply();
+            }
+            updateSettingButtons();
+        });
         shaderBtn = new Button(this);
         shaderBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -4561,6 +4606,7 @@ public class Launcher extends Activity {
             updateSettingButtons();
         });
         settingsRow4.addView(cpuBtn, wp);
+        settingsRow4.addView(testPresetBtn, wp);
         settingsRow4.addView(shaderBtn, wp);
         settingsRow4.addView(aspectBtn, wp);
         settingsRow4.addView(jitPrecompileBtn, wp);
@@ -4698,7 +4744,7 @@ public class Launcher extends Activity {
         vramBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             String cur = p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB);
-            String next = "auto".equals(cur) ? "1800" : "1800".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
+            String next = "auto".equals(cur) ? "1500" : "1500".equals(cur) ? "1800" : "1800".equals(cur) ? "2048" : "2048".equals(cur) ? "3072"
                     : "3072".equals(cur) ? "4096" : "4096".equals(cur) ? "6144" : "auto";
             p.edit().putString(PREF_VRAM_MB, next).apply();
             updateSettingButtons();
@@ -5612,6 +5658,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[0], vramBtn, R.string.caption_vram);
         // Performance
         addSettingRow(pages[1], cpuBtn, R.string.caption_cpu_cores);
+        addSettingRow(pages[1], testPresetBtn, R.string.caption_test_preset);
         addSettingRow(pages[1], shaderBtn, R.string.caption_shader_threads);
         addSettingRow(pages[1], shaderWarmupBtn, R.string.caption_shader_warmup);
         addSettingRow(pages[1], thermalBtn, R.string.caption_thermal_adaptive);

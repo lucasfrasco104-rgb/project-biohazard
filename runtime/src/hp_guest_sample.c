@@ -61,6 +61,28 @@ static _Atomic uint32_t g_pdata_n;
 
 static int g_period_ms = 1;
 
+/* Armed only after the SIGUSR1 handler is installed. Guest
+ * threads unblock SIGUSR1 in w64_thread_attach only while armed,
+ * so the default-off path never touches any signal mask. */
+static _Atomic int g_armed;
+static _Atomic uint64_t g_unblocked;     /* guest threads unblocked */
+static _Atomic uint64_t g_was_blocked;   /* ...of which were blocked */
+static _Atomic uint64_t g_handler_hits;  /* every handler entry */
+static _Atomic int g_selftest;           /* handler counts, no bucket */
+
+void hp_guest_sample_unblock_self(void)
+{
+    if (!atomic_load_explicit(&g_armed, memory_order_acquire))
+        return;
+    int was = hp_gs_unblock_sigusr1();
+    if (was < 0)
+        return;
+    atomic_fetch_add_explicit(&g_unblocked, 1, memory_order_relaxed);
+    if (was == 1)
+        atomic_fetch_add_explicit(&g_was_blocked, 1,
+                                  memory_order_relaxed);
+}
+
 static long gs_gettid(void)
 {
     return (long)syscall(SYS_gettid);
@@ -71,6 +93,11 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
     (void)sig;
     (void)si;
     int saved_errno = errno;
+    atomic_fetch_add_explicit(&g_handler_hits, 1, memory_order_relaxed);
+    if (atomic_load_explicit(&g_selftest, memory_order_relaxed)) {
+        errno = saved_errno;
+        return; /* self-signal proof: count the hit, no sample */
+    }
     uint64_t pc = 0;
 #if defined(__aarch64__)
     pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext.pc;
@@ -226,7 +253,7 @@ static void gs_publish_pdata(void)
     }
 }
 
-static void gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
+static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     uint64_t sent, uint64_t skipped_idle, uint32_t snap_n,
                     uint64_t snap_ms)
 {
@@ -251,7 +278,8 @@ static void gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             "host_driver=%.1f host_libc=%.1f host_main=%.1f "
             "host_other=%.1f no_index=%.1f | main_samples=%llu "
             "main_guest=%.1f main_host_dxvk=%.1f main_host_libc=%.1f | "
-            "snap=%u snap_ms=%llu dropped=%llu nopdata=%llu",
+            "snap=%u snap_ms=%llu dropped=%llu nopdata=%llu "
+            "sig_unblocked=%llu sig_was_blocked=%llu handler_hits=%llu",
             frames, (double)dt_ns / 1e6,
             (unsigned long long)total, (unsigned long long)sent,
             (unsigned long long)skipped_idle,
@@ -264,7 +292,13 @@ static void gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             bucket_main[HP_GS_DXVK] * inv_main,
             bucket_main[HP_GS_LIBC] * inv_main,
             snap_n, (unsigned long long)snap_ms,
-            (unsigned long long)dropped, (unsigned long long)nopdata);
+            (unsigned long long)dropped, (unsigned long long)nopdata,
+            (unsigned long long)atomic_load_explicit(&g_unblocked,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_was_blocked,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_handler_hits,
+                                                     memory_order_relaxed));
 
     /* Top-30 by count (insertion, same shape as [prof] dump). */
     uint64_t top_key[30] = { 0 }, top_n[30] = { 0 }, top_main[30] = { 0 };
@@ -316,6 +350,7 @@ static void gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                 (unsigned long long)top_n[k], top_n[k] * inv,
                 top_n[k] * inv_guest, (unsigned long long)top_main[k]);
     }
+    return total;
 }
 
 static void gs_clear_table(gs_table_t *t)
@@ -337,15 +372,48 @@ static void *gs_thread(void *arg)
 {
     (void)arg;
     w64_thread_affinity_pref(0, "guest-sample");
+    /* Self-signal proof before signalling any guest thread: if
+     * the handler does not run even here (own mask unblocked
+     * first), sampling cannot work -- stop instead of paying
+     * pthread_kill + snapshot rebuilds like the 1.0.25 session
+     * (sent=1.4M, samples=0, snap_ms median 99 ms/window).
+     * Delivery of raise() to an unblocked thread is synchronous,
+     * and no guest signal can interleave: the sampler is the
+     * only sender and it has not started yet. */
+    int self_was_blocked = hp_gs_unblock_sigusr1();
+    uint64_t hits0 = atomic_load_explicit(&g_handler_hits,
+                                          memory_order_relaxed);
+    atomic_store_explicit(&g_selftest, 1, memory_order_release);
+    raise(SIGUSR1);
+    atomic_store_explicit(&g_selftest, 0, memory_order_release);
+    uint64_t hits1 = atomic_load_explicit(&g_handler_hits,
+                                          memory_order_relaxed);
+    if (hits1 == hits0) {
+        w64_log("[guest-sample] SELFTEST FAILED: SIGUSR1 handler "
+                "did not run on the sampler thread itself "
+                "(was_blocked=%d); sampler stopped, no guest "
+                "thread will be signalled", self_was_blocked);
+        atomic_store_explicit(&g_armed, 0, memory_order_release);
+        return NULL;
+    }
+    w64_log("[guest-sample] selftest ok handler_hits=%llu "
+            "sampler_was_blocked=%d",
+            (unsigned long long)(hits1 - hits0), self_was_blocked);
+
     gs_publish_pdata();
-    uint64_t snap_t0 = w64_now_ns();
-    uint32_t snap_n = gs_refresh_snapshot();
-    uint64_t snap_ms = (w64_now_ns() - snap_t0) / 1000000ull;
+    /* Snapshot deferred until a window confirms samples>0: the
+     * first window classifies as no_index, which still proves
+     * delivery. Rebuilding a 282k-entry snapshot (~99 ms median
+     * on the phone) before knowing the handler runs is exactly
+     * the cost 1.0.25 paid for nothing. */
+    uint32_t snap_n = 0;
+    uint64_t snap_ms = 0;
+    int confirmed = 0, zero_windows = 0;
     gs_refresh_ranges();
-    w64_log("[guest-sample] on period=%dms window=%uf snap=%u "
+    w64_log("[guest-sample] on period=%dms window=%uf snap=deferred "
             "pdata=%u main_tid=%ld (HP_GUEST_SAMPLE=0 disables; "
             "DXVK render thread not sampled)",
-            g_period_ms, GS_WINDOW_FRAMES, snap_n,
+            g_period_ms, GS_WINDOW_FRAMES,
             atomic_load_explicit(&g_pdata_n, memory_order_relaxed),
             w64_guest_sample_main_tid());
 
@@ -398,16 +466,54 @@ static void *gs_thread(void *arg)
              * visible as sent != samples. */
             struct timespec grace = { 0, 3000000L };
             nanosleep(&grace, NULL);
-            gs_dump(&g_tables[cur], frames - frames0, now - win_t0,
+            uint64_t samples = gs_dump(&g_tables[cur],
+                    frames - frames0, now - win_t0,
                     sent, skipped_idle, snap_n, snap_ms);
             gs_clear_table(&g_tables[cur]);
+            int verdict = confirmed
+                ? HP_GS_VERDICT_CONFIRMED
+                : hp_gs_window_verdict(sent, samples, zero_windows);
+            if (verdict == HP_GS_VERDICT_CONFIRMED && !confirmed) {
+                confirmed = 1;
+                w64_log("[guest-sample] delivery CONFIRMED "
+                        "samples=%llu sent=%llu; snapshot rebuilds "
+                        "enabled from next window",
+                        (unsigned long long)samples,
+                        (unsigned long long)sent);
+            } else if (verdict == HP_GS_VERDICT_WARN) {
+                zero_windows++;
+                w64_log("[guest-sample] WARNING sent=%llu but "
+                        "samples=0: handler not running on guest "
+                        "threads (SIGUSR1 still blocked? "
+                        "sig_was_blocked=%llu sig_unblocked=%llu); "
+                        "one more dead window stops the sampler, "
+                        "no snapshot rebuild meanwhile",
+                        (unsigned long long)sent,
+                        (unsigned long long)atomic_load_explicit(
+                            &g_was_blocked, memory_order_relaxed),
+                        (unsigned long long)atomic_load_explicit(
+                            &g_unblocked, memory_order_relaxed));
+            } else if (verdict == HP_GS_VERDICT_STOP) {
+                w64_log("[guest-sample] STOPPED sent=%llu "
+                        "samples=0 for 2 consecutive windows: "
+                        "SIGUSR1 delivery to guest threads is "
+                        "broken in this process; sampler thread "
+                        "exiting (game unaffected, "
+                        "HP_GUEST_SAMPLE=0 silences this)",
+                        (unsigned long long)sent);
+                atomic_store_explicit(&g_armed, 0,
+                                      memory_order_release);
+                return NULL;
+            }
             frames0 = frames;
             win_t0 = w64_now_ns();
             sent = 0;
             skipped_idle = 0;
-            snap_t0 = w64_now_ns();
-            snap_n = gs_refresh_snapshot();
-            snap_ms = (w64_now_ns() - snap_t0) / 1000000ull;
+            if (confirmed) {
+                uint64_t snap_t0 = w64_now_ns();
+                snap_n = gs_refresh_snapshot();
+                snap_ms = (w64_now_ns() - snap_t0) / 1000000ull;
+            }
             gs_refresh_ranges();
             clock_gettime(CLOCK_MONOTONIC, &next);
         }
@@ -447,8 +553,21 @@ void hp_guest_sample_start(void)
                 "sampler not started", strerror(errno));
         return;
     }
+    /* Handler installed: arm guest-thread unblocking, then
+     * unblock the calling thread -- w64_run_entry calls this on
+     * the guest main thread, which attached before the sampler
+     * existed and so missed the attach-time unblock. was_blocked
+     * in this log is the direct test of the 1.0.25 hypothesis
+     * (SIGUSR1 blocked by the inherited Java/ART mask). */
+    atomic_store_explicit(&g_armed, 1, memory_order_release);
+    hp_guest_sample_unblock_self();
+    w64_log("[guest-sample] armed; guest main thread SIGUSR1 "
+            "unblocked (sig_was_blocked=%llu so far)",
+            (unsigned long long)atomic_load_explicit(
+                &g_was_blocked, memory_order_relaxed));
     pthread_t th;
     if (pthread_create(&th, NULL, gs_thread, NULL) != 0) {
+        atomic_store_explicit(&g_armed, 0, memory_order_release);
         sigaction(SIGUSR1, &old, NULL); /* leave no orphan handler */
         w64_log("[guest-sample] pthread_create failed; sampler "
                 "not started");

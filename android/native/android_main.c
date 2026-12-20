@@ -1974,6 +1974,26 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         && vendor_env && strtol(vendor_env, NULL, 0) == 0x13B5;
     const char *vram_manual_env = getenv("W64_VRAM_MB");
     int vram_manual = vram_manual_env && *vram_manual_env;
+    /* Reported VRAM budget cap emitted as dxgi.maxDeviceMemory
+     * below (all DXVK branches): auto/1800 keeps the proven 1800;
+     * a manual value BELOW 1800 (the CPU4+VRAM1500 test preset)
+     * now emits that value -- previously any manual != 1800
+     * emitted NO cap, so DXVK reported the real ~2.24 GiB budget
+     * and a "lower VRAM" test would have raised the DXGI-side
+     * budget while lowering only the D3DKMT one (re2_compat.c),
+     * inverting half the experiment. Manual ABOVE 1800 keeps the
+     * exact previous behaviour (manual choice wins, no cap).
+     * This is a reported budget the streaming pool sizes against,
+     * not a hard allocation cap. */
+    int vram_cap_mb = 1800;
+    int vram_emit_cap = 1;
+    if (vram_manual) {
+        long v = strtol(vram_manual_env, NULL, 10);
+        if (v >= 1024 && v < 1800)
+            vram_cap_mb = (int)v;
+        else if (v > 1800)
+            vram_emit_cap = 0;
+    }
     if (system_mali) {
         if (!vram_manual) setenv("W64_VRAM_MB", "1800", 1);
         char mp[1200], cp[1200];
@@ -2253,11 +2273,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                 }
                 /* Verified DXVK keys (dxvk.conf reference, since 1.9.2):
                  * cap reported device/shared memory so texture streaming
-                 * stays under the real PanVK budget. Auto only -- a manual
-                 * launcher VRAM choice wins and emits no cap. Not a hard
-                 * allocation cap; the d3dkmt budget cap is the other half. */
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
-                    /* Device memory stays 1800 (owner rule). Shared
+                 * stays under the real PanVK budget. vram_emit_cap/
+                 * vram_cap_mb (above): auto/1800 = proven 1800, manual
+                 * below 1800 emits that value (test preset), manual
+                 * above 1800 emits no cap (manual choice wins). Not a
+                 * hard allocation cap; d3dkmt budget is the other half. */
+                if (vram_emit_cap) {
+                    /* Device memory = vram_cap_mb (1800 proven default). Shared
                      * memory 1024 -> 768 on Mali only: the reported
                      * shared budget is what the game's streaming pool
                      * sizes against on unified-memory PanVK; a smaller
@@ -2267,9 +2289,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                      * Authorized guess, unproven until the phone test. */
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 2.6.9 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 2.6.9 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_1103) {
                 /* 1.10.3+async (dxvk-async fork): only keys that branch
@@ -2333,7 +2355,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * d3d11.zeroInitWorkgroupMemory=False is the
                  * panDXVK spelling (upstream default False,
                  * pinned so a per-app profile cannot flip it).
-                 * VRAM cap stays 1800 (owner rule). */
+                 * VRAM cap = vram_cap_mb (1800 proven default). */
                 fprintf(cf,
                     "dxvk.numCompilerThreads = %d\n"
                     "d3d11.zeroInitWorkgroupMemory = False\n",
@@ -2361,12 +2383,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                             sampler_aniso_pan,
                             invariant_position_pan ? "True" : "False");
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 1.10 Mali VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 1.10 Mali VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_320) {
                 /* DXVK 3.2.0 (upstream doitsujin; optional test
@@ -2435,12 +2457,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     w64_log("[dxvk] Mali 3.2.0: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
                             sampler_aniso_320, lod_bias_320);
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 3.2.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 3.2.0 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_321) {
                 /* DXVK 3.2.1 (upstream doitsujin; definitive default
@@ -2508,12 +2530,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     w64_log("[dxvk] Mali 3.2.1: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
                             sampler_aniso_321, lod_bias_321);
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 3.2.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 3.2.1 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_270) {
                 /* DXVK 2.7.0 (upstream doitsujin; optional test
@@ -2585,12 +2607,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                             sampler_aniso_270, lod_bias_270,
                             invariant_position_270 ? "True" : "False");
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 2.7.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 2.7.0 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_262) {
                 /* DXVK 2.6.2 (upstream doitsujin; optional test
@@ -2661,12 +2683,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                             sampler_aniso_262, lod_bias_262,
                             invariant_position_262 ? "True" : "False");
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 2.6.2 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 2.6.2 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_271) {
                 /* DXVK 2.7.1 (upstream doitsujin; optional test
@@ -2738,12 +2760,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                             sampler_aniso_271, lod_bias_271,
                             invariant_position_271 ? "True" : "False");
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 2.7.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 2.7.1 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_310) {
                 /* DXVK 3.1.0 (upstream doitsujin; optional test
@@ -2807,12 +2829,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     w64_log("[dxvk] Mali 3.1.0: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
                             sampler_aniso_310, lod_bias_310);
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 3.1.0 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 3.1.0 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_311) {
                 /* DXVK 3.1.1 (upstream doitsujin; optional test
@@ -2876,12 +2898,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                     w64_log("[dxvk] Mali 3.1.1: tilerMode=True samplerAnisotropy=%d samplerLodBias=%.2f disableMsaa=True maxFeatureLevel=11_0 (hypothesis, phone test decides)",
                             sampler_aniso_311, lod_bias_311);
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] 3.1.1 VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] 3.1.1 VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", vram_cap_mb, shared_mb);
                 }
             } else if (is_dxvk_legacy) {
                 /* DXVK 1.7.3/1.7.2/1.5.5 (upstream doitsujin,
@@ -2952,12 +2974,12 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                             dxvk_loaded_name, sampler_aniso_old,
                             invariant_position_old ? "True" : "False", dxvk_loaded_name);
                 }
-                if (!vram_manual || strcmp(vram_manual_env, "1800") == 0) {
+                if (vram_emit_cap) {
                     int shared_mb = is_mali_gpu ? 768 : 1024;
                     fprintf(cf,
-                        "dxgi.maxDeviceMemory = 1800\n"
-                        "dxgi.maxSharedMemory = %d\n", shared_mb);
-                    w64_log("[dxvk] %s VRAM cap: dxgi.maxDeviceMemory=1800 dxgi.maxSharedMemory=%d", dxvk_loaded_name, shared_mb);
+                        "dxgi.maxDeviceMemory = %d\n"
+                        "dxgi.maxSharedMemory = %d\n", vram_cap_mb, shared_mb);
+                    w64_log("[dxvk] %s VRAM cap: dxgi.maxDeviceMemory=%d dxgi.maxSharedMemory=%d", dxvk_loaded_name, vram_cap_mb, shared_mb);
                 }
             }
             fclose(cf);

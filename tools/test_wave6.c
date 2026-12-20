@@ -178,6 +178,78 @@ int main(void)
         CHECK(hp_w6_presents() == 4242, "hp_w6_presents wrapper broken");
     }
 
+    /* 11. Sustained collapse (~8 fps, the 1.0.25 underrun band):
+     * wave6 lowering applies at first, but after fps<12 for 1 s
+     * the full target is kept (collapse bypass) for as long as
+     * the collapse lasts. */
+    {
+        unsetenv("HP_AUDIO_BP_COLLAPSE");
+        hp_w6_bp_t s; hp_w6_bp_init(&s, 1);
+        int64_t now = 0; unsigned long p = 1;
+        run_trace(&s, &now, &p, 1000, 33, QUEUED, TARGET, LOWQ, NULL);
+        int lowered_early = 0, lowered_late = 0;
+        int64_t next_frame = now + 125;
+        int64_t t0 = now;
+        for (int t = 0; t < 5000; t += 2) {
+            now += 2;
+            if (now >= next_frame) { p++; next_frame += 125; }
+            int eff = -1;
+            hp_w6_bp_decide(&s, now, p, QUEUED, TARGET, LOWQ, &eff);
+            if (eff < TARGET && now - t0 < 1500) lowered_early = 1;
+            if (eff < TARGET && now - t0 >= 4000) lowered_late = 1;
+        }
+        CHECK(lowered_early, "8 fps never lowered before collapse timer");
+        CHECK(!lowered_late, "still lowering after sustained collapse");
+        CHECK(s.collapse_bypasses > 0, "no collapse bypasses counted");
+        /* Recovery to 30 fps clears the collapse timer. */
+        int eff = -1;
+        run_trace(&s, &now, &p, 2000, 33, QUEUED, TARGET, LOWQ, &eff);
+        CHECK(s.collapse_since_ms < 0 && eff == TARGET,
+              "collapse timer not cleared on recovery");
+    }
+
+    /* 12. Transient dip below 12 fps (< 1 s) keeps exact wave6
+     * lowering; the collapse exception never engages. */
+    {
+        unsetenv("HP_AUDIO_BP_COLLAPSE");
+        hp_w6_bp_t s; hp_w6_bp_init(&s, 1);
+        int64_t now = 0; unsigned long p = 1;
+        run_trace(&s, &now, &p, 1000, 33, QUEUED, TARGET, LOWQ, NULL);
+        int eff = -1;
+        run_trace(&s, &now, &p, 700, 125, QUEUED, TARGET, LOWQ, &eff);
+        CHECK(s.episodes >= 1, "transient dip did not lower");
+        CHECK(s.collapse_bypasses == 0,
+              "collapse bypass on transient dip (%lu)",
+              s.collapse_bypasses);
+    }
+
+    /* 13. HP_AUDIO_BP_COLLAPSE=0 restores exact wave6: sustained
+     * 8 fps keeps cycling lowered/cooldown forever. */
+    {
+        setenv("HP_AUDIO_BP_COLLAPSE", "0", 1);
+        CHECK(hp_w6_collapse_enabled_from_env() == 0,
+              "HP_AUDIO_BP_COLLAPSE=0 not off");
+        hp_w6_bp_t s; hp_w6_bp_init(&s, 1);
+        unsetenv("HP_AUDIO_BP_COLLAPSE");
+        CHECK(hp_w6_collapse_enabled_from_env() == 1,
+              "unset collapse env not on (default)");
+        int64_t now = 0; unsigned long p = 1;
+        run_trace(&s, &now, &p, 1000, 33, QUEUED, TARGET, LOWQ, NULL);
+        int lowered_late = 0;
+        int64_t next_frame = now + 125;
+        int64_t t0 = now;
+        for (int t = 0; t < 5000; t += 2) {
+            now += 2;
+            if (now >= next_frame) { p++; next_frame += 125; }
+            int eff = -1;
+            hp_w6_bp_decide(&s, now, p, QUEUED, TARGET, LOWQ, &eff);
+            if (eff < TARGET && now - t0 >= 4000) lowered_late = 1;
+        }
+        CHECK(lowered_late, "collapse=0 did not restore wave6 lowering");
+        CHECK(s.collapse_bypasses == 0,
+              "collapse bypasses with kill-switch off");
+    }
+
     if (g_fail) {
         printf("test_wave6: %d FAILURE(S)\n", g_fail);
         return 1;

@@ -28,6 +28,21 @@
  * signal sticks), presents==0 (no frame yet / loading) is fail-open, and
  * HP_AUDIO_LOOKAHEAD_BP=0 restores the exact previous targets.
  *
+ * Sustained-collapse exception (1.0.25 dinner-scene evidence: 787
+ * underruns concentrated at FPS 6-11): deferring lookahead out of a
+ * transient spike is right, but in a sustained collapse the lowered
+ * target (target/2, ~85 ms of the ~171 ms reserve) is exactly what
+ * lets the sink drain between guest refills -- the guest producer is
+ * starved by the same collapse, so it cannot refill faster when the
+ * watermark is finally reached. When fps stays below
+ * HP_W6_COLLAPSE_FPS for HP_W6_COLLAPSE_MS, the gate therefore stops
+ * lowering and the full target is kept until fps recovers to the
+ * spike-entry threshold. Transient hitches (< 1 s below 12 fps)
+ * keep the original wave6 behaviour. HP_AUDIO_BP_COLLAPSE=0
+ * restores the exact wave6 behaviour for A/B; no FPS promise --
+ * this only trades lookahead deferral for audio reserve while the
+ * frame rate is already collapsed.
+ *
  * Pure decision logic (no locks, no allocation) so tools/test_wave6.c can
  * drive it with synthetic present/queue traces under ASan+UBSan. One state
  * per audio thread; not thread-safe by design.
@@ -67,6 +82,14 @@ static inline int hp_w6_enabled_from_env(void)
     return !(e && e[0] == '0' && e[1] == '\0');
 }
 
+/* Kill-switch for the sustained-collapse exception only:
+ * HP_AUDIO_BP_COLLAPSE=0 restores exact wave6 lowering. */
+static inline int hp_w6_collapse_enabled_from_env(void)
+{
+    const char *e = getenv("HP_AUDIO_BP_COLLAPSE");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
+
 /* Spike entry/exit (hysteresis): a present age >= 60 ms (a hitch well past
  * the 33 ms of a 30 fps cap) or a sustained < 18 fps over a 250 ms window
  * enters; exit needs age < 40 ms AND >= 24 fps. A steady 30/48/60 fps cap
@@ -80,6 +103,12 @@ static inline int hp_w6_enabled_from_env(void)
  * 400 ms at the normal target even if the spike persists. */
 #define HP_W6_MAX_ACTIVE_MS  400
 #define HP_W6_COOLDOWN_MS    400
+/* Sustained collapse: fps below 12 (the 1.0.25 underrun band was
+ * 6-11) for a full second stops the lowering; recovery to the
+ * spike-entry fps (18) re-arms it. 12..17 neither starts nor
+ * clears the collapse timer (hysteresis). */
+#define HP_W6_COLLAPSE_FPS   12
+#define HP_W6_COLLAPSE_MS    1000
 
 typedef struct {
     int enabled;
@@ -93,10 +122,14 @@ typedef struct {
     int fps;                 /* last completed window, -1 = none yet */
     int64_t active_since_ms;
     int64_t cooldown_until_ms;
+    int collapse_enabled;
+    int64_t collapse_since_ms;   /* -1 = not in a low-fps stretch */
     /* Telemetry (cumulative; callers log them rate-limited). */
     unsigned long episodes;      /* activations of the lowered target */
     unsigned long suppressed;    /* checks held that old target would pass */
     unsigned long cap_expiries;  /* fail-open cap hits */
+    unsigned long collapse_bypasses; /* checks kept at full target
+                                        by the collapse exception */
 } hp_w6_bp_t;
 
 static inline void hp_w6_bp_init(hp_w6_bp_t *s, int enabled)
@@ -112,9 +145,15 @@ static inline void hp_w6_bp_init(hp_w6_bp_t *s, int enabled)
     s->fps = -1;
     s->active_since_ms = 0;
     s->cooldown_until_ms = 0;
+    /* Read here so both audio threads (xaudio2/wasapi) get the
+     * kill-switch without a signature change; init runs once on
+     * the audio thread before the loop. */
+    s->collapse_enabled = hp_w6_collapse_enabled_from_env();
+    s->collapse_since_ms = -1;
     s->episodes = 0;
     s->suppressed = 0;
     s->cap_expiries = 0;
+    s->collapse_bypasses = 0;
 }
 
 /*
@@ -168,6 +207,25 @@ static inline int hp_w6_bp_decide(hp_w6_bp_t *s, int64_t now_ms,
     } else if (age < HP_W6_AGE_EXIT_MS &&
                (s->fps < 0 || s->fps >= HP_W6_FPS_EXIT)) {
         s->spike = 0;
+    }
+
+    /* Sustained-collapse tracking on the completed fps windows.
+     * fps<0 (no window yet) neither starts nor clears it. */
+    if (s->fps >= 0 && s->fps < HP_W6_COLLAPSE_FPS) {
+        if (s->collapse_since_ms < 0)
+            s->collapse_since_ms = now_ms;
+    } else if (s->fps >= HP_W6_FPS_ENTER) {
+        s->collapse_since_ms = -1;
+    }
+    if (s->collapse_enabled && s->spike &&
+        s->collapse_since_ms >= 0 &&
+        now_ms - s->collapse_since_ms >= HP_W6_COLLAPSE_MS) {
+        /* Full reserve while collapsed: eff stays == target.
+         * was_active cleared so a later re-lowering (after fps
+         * recovery) counts as a fresh episode with a fresh cap. */
+        s->was_active = 0;
+        s->collapse_bypasses++;
+        return 0;
     }
 
     int active = s->spike && now_ms >= s->cooldown_until_ms;

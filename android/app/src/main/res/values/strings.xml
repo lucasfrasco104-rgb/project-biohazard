@@ -16,6 +16,7 @@
     <string name="btn_export_log">Export Log (GitHub)</string>
     <string name="btn_mali_g99_preset">Mid-range phone preset · Helio G99 (tested)</string>
     <string name="mali_g99_preset_applied">Mid-range preset applied (Helio G99, tested)</string>
+    <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Graphics: %1$s</string>
     <string name="preset_low">Low (Fastest · Normal)</string>
@@ -75,6 +76,7 @@
     <string name="setting_res_idx_fix">Resolution Index Fix: %1$s</string>
     <string name="status_clear_confirm">Tap again to clear the %1$s cache. This forces recompilation on next launch.</string>
     <string name="setting_cpu_cores">CPU Cores: %1$s</string>
+    <string name="setting_test_preset">Test preset CPU4+VRAM1500: %1$s</string>
     <string name="setting_shader_threads">Shader Threads: %1$s</string>
     <string name="setting_aspect">Aspect: %1$s</string>
     <string name="aspect_full">Full Screen</string>
@@ -422,6 +424,7 @@
     <string name="caption_async">Compiles shaders in the background to cut stutter; may show brief pop-in.</string>
     <string name="caption_vram">Memory budget the game may use. 1800 MB is the validated Mali cap; higher can cause pressure.</string>
     <string name="caption_cpu_cores">How many CPU cores the game may use. Auto lets the system decide.</string>
+    <string name="caption_test_preset">A/B test only: reports 4 CPU cores to the game and a 1500 MB VRAM budget. Tap again to restore your previous CPU/VRAM values. The proven default stays CPU Auto/6 and VRAM 1800.</string>
     <string name="caption_shader_threads">Parallel shader compilation threads. 2 is gentler during gameplay; 4 compiles faster but can hitch.</string>
     <string name="caption_thermal_adaptive">Lowers the FPS cap when the phone heats up, to avoid a hard slowdown.</string>
     <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
