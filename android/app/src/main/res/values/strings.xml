@@ -543,5 +543,5 @@
     <string name="err_update_generic">Update failed: %1$s</string>
     <string name="status_update_busy_other">Wait for the current operation to finish, then tap update again</string>
     <string name="setting_shader_warmup">Shader warmup (recorded combos): %1$s</string>
-    <string name="caption_shader_warmup">Keeps the shader/pipeline combinations recorded while playing preserved (backup + inventory) so DXVK pre-compiles them in the background on the next opening. Does not block PLAY and does not promise more FPS; new areas still compile when first seen.</string>
+    <string name="caption_shader_warmup">Keeps the shader/pipeline combinations recorded while playing preserved (backup + inventory, most-used caches first) so DXVK pre-compiles them in the background on the next opening. Does not block PLAY and does not promise more FPS; new areas still compile when first seen.</string>
 </resources>

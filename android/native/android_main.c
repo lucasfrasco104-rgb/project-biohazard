@@ -1787,6 +1787,31 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         w64_log("[dxvk] R11G11B10->RGBA16F remap=%s (kfail470 Kraid guard; mali=%d frist=%d dxvk321=%d dxvk311=%d dxvk320=%d dxvk310=%d dxvk270=%d dxvk262=%d dxvk271=%d; HP_R11G11B10_RGBA16F=0 disables)",
                 getenv("HP_R11G11B10_RGBA16F") ? getenv("HP_R11G11B10_RGBA16F") : "0(unset)",
                 is_mali_gpu, frist_effective, is_dxvk_321, is_dxvk_311, is_dxvk_320, is_dxvk_310, is_dxvk_270, is_dxvk_262, is_dxvk_271);
+        /* HP hot-first shader compilation (owner-authorized
+         * 2026-12-20, AOT variant experiment): prepare_321.py
+         * step 16 records shaders bound while still uncompiled
+         * in dxvk321_cache/hp_hotfirst.txt and, on the next boot,
+         * queues the first 1024 recorded at High priority (all
+         * compiler workers); everything else stays Normal
+         * (upstream -- unrecorded is never demoted, the signal
+         * is incomplete: compute/already-compiled never record).
+         * DXVK 3.2.1 only; other backends have no such patch.
+         * Default ON in this AOT tree; setenv overwrite=0 so an
+         * explicit HP_DXVK_HOTFIRST=0 always wins (kill-switch =
+         * exact upstream scheduling, no file touched). Porting
+         * to the main line needs the owner's explicit decision.
+         * Master catalog (1.0.23-aot.1): the launcher installs
+         * dxvk321_cache/hp_hotfirst_master.txt (bundled asset or
+         * user update file, validated in HotFirstCatalog.java);
+         * DXVK grants it only the High slots the local recording
+         * does not use, gameplay-tagged first, so a new install
+         * starts mapped and an established user is never
+         * reordered. Same kill-switch disables both files. */
+        if (is_dxvk_321) {
+            setenv("HP_DXVK_HOTFIRST", "1", 0);
+            w64_log("[dxvk] hot-first=%s (3.2.1 only; compile-miss order in dxvk321_cache/hp_hotfirst.txt + master catalog hp_hotfirst_master.txt filling unused High slots; HP_DXVK_HOTFIRST=0 disables)",
+                    getenv("HP_DXVK_HOTFIRST") ? getenv("HP_DXVK_HOTFIRST") : "0(unset)");
+        }
         if (is_dxvk_legacy && is_mali_gpu && frist_effective)
             /* prepare_173/172/155.py do not port the remap
              * (1.7.3/1.7.2/1.5.5 have no formatsAreBufferCopyCompatible

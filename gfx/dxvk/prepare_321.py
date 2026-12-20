@@ -843,6 +843,353 @@ replace(
     }""",
 )
 
+# 16. HP hot-first shader compilation (owner-authorized 2026-12-20,
+# "entao mexa ue"; AOT variant experiment, DXVK 3.2.1 ONLY -- the
+# other 13 backends keep upstream scheduling untouched).
+#
+# How 3.2.1 actually compiles (verified on the 3.1.1 tree, whose
+# prepare anchors match this tree 40/40; startWorkers text also
+# matches the upstream priority commit): there is no state-cache
+# entry list to reorder. DxvkPipelineWorkers has three FIFO buckets
+# (High/Normal/Low). registerShader() -- called when the game
+# creates a D3D shader -- queues the shader library at Normal;
+# BindShader promotes a still-uncompiled shader via
+# requestCompileShader() at High; the optimized graphics pipeline
+# variant queues at Low. With numCompilerThreads=3 the tier formula
+# yields 1 Low-capable worker (drains High+Normal+Low) and 2
+# High-only workers, so bulk Normal work effectively compiles on ONE
+# thread while two workers idle unless binds promote work to High.
+# With GPL off (our conf), the library job is the dxbc-spirv IR
+# compile + layout; the Vulkan base pipeline is still created
+# synchronously on first draw -- this patch does not change that.
+#
+# Hot-first: record shaders bound while still uncompiled (stable
+# debugName = stage + shader hash; BindShader only calls
+# requestCompileShader while needsCompile() is true, so this is a
+# compile-miss signal, not every first bind -- shaders that finished
+# compiling before their first bind, and compute shaders, whose
+# bind path never calls requestCompileShader, are never recorded)
+# in $DXVK_STATE_CACHE_PATH/hp_hotfirst.txt (dxvk321_cache/,
+# append-only, deduped on load, capped at 16384 entries). On the
+# next boot, registerShader() queues the first 1024 recorded
+# shaders at High (all 3 workers); everything else stays Normal
+# (upstream). Reviewer fix 2026-12-20: unrecorded shaders must NOT
+# be demoted to Low -- the signal is incomplete (see above), so
+# demotion would punish hot-but-already-compiled and compute
+# shaders, and would make the very first (recording) session
+# all-Low, strictly worse ordered than upstream. High alone still
+# jumps the Normal bulk. Within the High bucket the order is
+# still shader-creation order (fine-grained rank ordering of the
+# bucket is a possible step 2 if the log shows it matters).
+# Gate: HP_DXVK_HOTFIRST=1 exactly; unset/anything else = upstream
+# scheduling (registerShader Normal, no file read or written; only
+# a lock + hash lookup per register/request remains). The host
+# sets =1 by default only in the
+# AOT variant tree, with =0 as kill-switch. No cache format change:
+# deleting hp_hotfirst.txt just resets the ranking.
+#
+# 17. Master catalog + phase metadata (owner-authorized 2026-12-20,
+# "Faca"; extends step 16 in the same inserted helper, same three
+# anchors -- no new anchor surface):
+#  - hp_hotfirst_master.txt next to the local file (installed by
+#    the launcher from a bundled asset or a user-dropped update,
+#    strictly validated there: magic, catalog_version, count,
+#    SHA-256, entry shape; see HotFirstCatalog.java). Here it is
+#    re-checked structurally (magic first line, caps, phase token)
+#    and ignored whole on any problem: local-only fallback.
+#  - Merge rule: the LOCAL recording has absolute priority. The
+#    1024 High slots go to local ranks first; master entries not
+#    in the local file only fill the remaining slots, ordered by
+#    curated phase (gameplay 'g', then untagged, then menu 'm'),
+#    file order inside a phase. A new install (no local file)
+#    therefore starts with the catalog's gameplay shaders High;
+#    an established user is never reordered by a catalog update.
+#  - Recording now appends "<name> <elapsed_sec>" (seconds since
+#    hot-first load, ~device creation, before logos). Elapsed is
+#    metadata ONLY: it does not change any priority. There is no
+#    reliable menu-vs-gameplay signal in this codebase (presents
+#    flow in both; hp_wave3.h documents this, MF activity only
+#    proves cutscene video), and time-since-boot is a weak proxy
+#    (menu dwell varies, fast save-load puts gameplay early), so
+#    demoting early-recorded shaders could punish real gameplay.
+#    The elapsed field exists so a master catalog can be curated
+#    into g/m phases at generation time (make_hotfirst_master.py)
+#    from a known session, which is where phase is actually known.
+#  - Pausing background compilation in heavy scenes is NOT
+#    implemented: DxvkPipelineWorkers exposes no pause API (only
+#    stopWorkers, which discards queued work), there is no
+#    host->DXVK runtime channel (env is read before dlopen; no
+#    exported control symbol), and starving compilation trades
+#    present stutter for worse compile-miss stalls later (the
+#    wave2 demotion lesson). Workers already run at Lowest
+#    priority with numCompilerThreads capped by the host.
+replace(
+    "src/dxvk/dxvk_pipemanager.cpp",
+    '#include <optional>\n\n#include "dxvk_device.h"\n#include "dxvk_pipemanager.h"\n\nnamespace dxvk {',
+    '#include <optional>\n'
+    '#include <chrono>\n'
+    '#include <cstdio>\n'
+    '#include <cstdlib>\n'
+    '#include <string>\n'
+    '#include <unordered_map>\n'
+    '#include <unordered_set>\n'
+    '#include <utility>\n'
+    '#include <vector>\n'
+    '\n'
+    '#include "dxvk_device.h"\n'
+    '#include "dxvk_pipemanager.h"\n'
+    '\n'
+    'namespace dxvk {\n'
+    '\n'
+    '  // HP hot-first (prepare_321.py steps 16+17): compile-miss order\n'
+    '  // of shaders from previous sessions decides the compile bucket\n'
+    '  // at registerShader time. HP_DXVK_HOTFIRST=1 enables; any other\n'
+    '  // value keeps upstream scheduling and touches no file. The local\n'
+    '  // recording (hp_hotfirst.txt) has absolute priority for the 1024\n'
+    '  // High slots; the optional master catalog\n'
+    '  // (hp_hotfirst_master.txt, installed/validated by the launcher)\n'
+    '  // only fills remaining slots, gameplay-tagged entries first, so\n'
+    '  // a new install starts mapped without ever reordering a user\n'
+    '  // who already has a recording. Recorded lines carry elapsed\n'
+    '  // seconds as metadata for catalog curation; elapsed never\n'
+    '  // changes priority (no reliable menu signal exists -- see the\n'
+    '  // prepare script comment).\n'
+    '  namespace {\n'
+    '    struct HpHotFirst {\n'
+    '      dxvk::mutex lock;\n'
+    '      bool loaded = false;\n'
+    '      bool enabled = false;\n'
+    '      std::string path;\n'
+    '      std::unordered_map<std::string, uint32_t> rank;\n'
+    '      std::unordered_set<std::string> masterHigh;\n'
+    '      std::unordered_set<std::string> sessionSeen;\n'
+    '      uint32_t recorded = 0;\n'
+    '      std::chrono::steady_clock::time_point loadTime;\n'
+    '    };\n'
+    '\n'
+    '    HpHotFirst& hpHotFirst() {\n'
+    '      static HpHotFirst state;\n'
+    '      return state;\n'
+    '    }\n'
+    '\n'
+    '    bool hpHotFirstNameOk(const std::string& name) {\n'
+    '      return !name.empty() && name.size() < 200u\n'
+    '        && name.find_first_of(" \\t\\r\\n") == std::string::npos;\n'
+    '    }\n'
+    '\n'
+    '    std::string hpHotFirstTrim(std::string v) {\n'
+    '      while (!v.empty() && (v.back() == \'\\n\' || v.back() == \'\\r\'\n'
+    '          || v.back() == \' \' || v.back() == \'\\t\'))\n'
+    '        v.pop_back();\n'
+    '      size_t b = v.find_first_not_of(" \\t");\n'
+    '      return b == std::string::npos ? std::string() : v.substr(b);\n'
+    '    }\n'
+    '\n'
+    '    // "name rest" -> name + rest (rest may be empty).\n'
+    '    void hpHotFirstSplit(const std::string& line,\n'
+    '        std::string& name, std::string& rest) {\n'
+    '      size_t sp = line.find_first_of(" \\t");\n'
+    '      if (sp == std::string::npos) {\n'
+    '        name = line;\n'
+    '        rest.clear();\n'
+    '      } else {\n'
+    '        name = line.substr(0, sp);\n'
+    '        rest = hpHotFirstTrim(line.substr(sp + 1));\n'
+    '      }\n'
+    '    }\n'
+    '\n'
+    '    // Master catalog: structurally re-checked here (the launcher\n'
+    '    // already validated magic/version/count/SHA-256/entry shape\n'
+    '    // before installing). Any problem ignores the whole catalog;\n'
+    '    // the local recording alone decides, exactly as before.\n'
+    '    void hpHotFirstLoadMasterLocked(HpHotFirst& s,\n'
+    '        const std::string& dir) {\n'
+    '      std::string mpath = dir + "/hp_hotfirst_master.txt";\n'
+    '      FILE* f = std::fopen(mpath.c_str(), "rb");\n'
+    '      if (!f)\n'
+    '        return;\n'
+    '      std::vector<std::pair<std::string, char>> entries;\n'
+    '      std::unordered_set<std::string> seen;\n'
+    '      long version = -1;\n'
+    '      bool ok = true;\n'
+    '      bool first = true;\n'
+    '      char buf[256];\n'
+    '      while (ok && std::fgets(buf, sizeof(buf), f)) {\n'
+    '        std::string line = hpHotFirstTrim(std::string(buf));\n'
+    '        if (first) {\n'
+    '          first = false;\n'
+    '          ok = line == "# hp-hotfirst-master v1";\n'
+    '          continue;\n'
+    '        }\n'
+    '        if (line.empty()) {\n'
+    '          ok = false;\n'
+    '        } else if (line[0] == \'#\') {\n'
+    '          const std::string key = "# catalog_version: ";\n'
+    '          if (!entries.empty())\n'
+    '            ok = false;\n'
+    '          else if (line.compare(0, key.size(), key) == 0)\n'
+    '            version = std::strtol(\n'
+    '              line.c_str() + key.size(), nullptr, 10);\n'
+    '        } else {\n'
+    '          std::string name, rest;\n'
+    '          hpHotFirstSplit(line, name, rest);\n'
+    '          char phase = 0;\n'
+    '          if (rest == "g" || rest == "m")\n'
+    '            phase = rest[0];\n'
+    '          else if (!rest.empty())\n'
+    '            ok = false;\n'
+    '          if (ok && (!hpHotFirstNameOk(name)\n'
+    '              || entries.size() >= 16384u\n'
+    '              || !seen.insert(name).second))\n'
+    '            ok = false;\n'
+    '          if (ok)\n'
+    '            entries.emplace_back(name, phase);\n'
+    '        }\n'
+    '      }\n'
+    '      std::fclose(f);\n'
+    '      if (!ok || first || version < 0) {\n'
+    '        Logger::warn(str::format(\n'
+    '          "DXVK-321 hot-first: master catalog ignored "\n'
+    '          "(invalid format), path=", mpath));\n'
+    '        return;\n'
+    '      }\n'
+    '      // Local priority is absolute: master entries only fill the\n'
+    '      // High slots the local recording does not already use,\n'
+    '      // gameplay-tagged first, then untagged, then menu-tagged.\n'
+    '      uint32_t localHigh = s.rank.size() < 1024u\n'
+    '        ? uint32_t(s.rank.size()) : 1024u;\n'
+    '      uint32_t remaining = 1024u - localHigh;\n'
+    '      uint32_t granted = 0;\n'
+    '      const char phases[3] = { \'g\', 0, \'m\' };\n'
+    '      for (char phase : phases) {\n'
+    '        for (const auto& e : entries) {\n'
+    '          if (!remaining)\n'
+    '            break;\n'
+    '          if (e.second == phase && !s.rank.count(e.first)) {\n'
+    '            s.masterHigh.insert(e.first);\n'
+    '            remaining -= 1;\n'
+    '            granted += 1;\n'
+    '          }\n'
+    '        }\n'
+    '      }\n'
+    '      Logger::info(str::format(\n'
+    '        "DXVK-321 hot-first: master catalog v", version,\n'
+    '        ", ", entries.size(), " entries, ", granted,\n'
+    '        " granted High slot(s) after local priority (local=",\n'
+    '        s.rank.size(), ")"));\n'
+    '    }\n'
+    '\n'
+    '    void hpHotFirstLoadLocked(HpHotFirst& s) {\n'
+    '      if (s.loaded)\n'
+    '        return;\n'
+    '      s.loaded = true;\n'
+    '      s.loadTime = std::chrono::steady_clock::now();\n'
+    '      const char* env = std::getenv("HP_DXVK_HOTFIRST");\n'
+    '      s.enabled = env && env[0] == \'1\' && env[1] == \'\\0\';\n'
+    '      if (!s.enabled)\n'
+    '        return;\n'
+    '      const char* dir = std::getenv("DXVK_STATE_CACHE_PATH");\n'
+    '      if (!dir || !*dir) {\n'
+    '        s.enabled = false;\n'
+    '        return;\n'
+    '      }\n'
+    '      s.path = std::string(dir) + "/hp_hotfirst.txt";\n'
+    '      if (FILE* f = std::fopen(s.path.c_str(), "rb")) {\n'
+    '        char line[256];\n'
+    '        while (std::fgets(line, sizeof(line), f)) {\n'
+    '          // "<name>" (old) or "<name> <elapsed_sec>" (metadata\n'
+    '          // for catalog curation; never affects priority).\n'
+    '          std::string name, rest;\n'
+    '          hpHotFirstSplit(\n'
+    '            hpHotFirstTrim(std::string(line)), name, rest);\n'
+    '          if (hpHotFirstNameOk(name) && s.rank.size() < 16384u\n'
+    '              && !s.rank.count(name))\n'
+    '            s.rank.emplace(name, uint32_t(s.rank.size()));\n'
+    '        }\n'
+    '        std::fclose(f);\n'
+    '      }\n'
+    '      hpHotFirstLoadMasterLocked(s, std::string(dir));\n'
+    '      Logger::info(str::format("DXVK-321 hot-first: enabled, ",\n'
+    '        s.rank.size(), " recorded shader(s), ",\n'
+    '        s.masterHigh.size(), " master High, path=", s.path));\n'
+    '    }\n'
+    '\n'
+    '    DxvkPipelinePriority hpHotFirstPriority(const std::string& name) {\n'
+    '      HpHotFirst& s = hpHotFirst();\n'
+    '      std::lock_guard<dxvk::mutex> lk(s.lock);\n'
+    '      hpHotFirstLoadLocked(s);\n'
+    '      if (!s.enabled || !hpHotFirstNameOk(name))\n'
+    '        return DxvkPipelinePriority::Normal;\n'
+    '      auto it = s.rank.find(name);\n'
+    '      if (it != s.rank.end())\n'
+    '        return it->second < 1024u\n'
+    '          ? DxvkPipelinePriority::High\n'
+    '          : DxvkPipelinePriority::Normal;\n'
+    '      if (s.masterHigh.count(name))\n'
+    '        return DxvkPipelinePriority::High;\n'
+    '      return DxvkPipelinePriority::Normal; // unrecorded: upstream, never demoted (incomplete signal)\n'
+    '    }\n'
+    '\n'
+    '    void hpHotFirstRecord(const std::string& name) {\n'
+    '      if (!hpHotFirstNameOk(name))\n'
+    '        return;\n'
+    '      HpHotFirst& s = hpHotFirst();\n'
+    '      std::lock_guard<dxvk::mutex> lk(s.lock);\n'
+    '      hpHotFirstLoadLocked(s);\n'
+    '      if (!s.enabled || s.rank.count(name)\n'
+    '          || !s.sessionSeen.insert(name).second)\n'
+    '        return;\n'
+    '      if (s.rank.size() >= 16384u)\n'
+    '        return;\n'
+    '      // Append-only, one line per shader, closed per record:\n'
+    '      // at most once per shader per session, survives a kill.\n'
+    '      // Elapsed seconds since load is curation metadata only.\n'
+    '      long long elapsed = std::chrono::duration_cast<\n'
+    '        std::chrono::seconds>(\n'
+    '          std::chrono::steady_clock::now() - s.loadTime).count();\n'
+    '      if (elapsed < 0)\n'
+    '        elapsed = 0;\n'
+    '      if (elapsed > 86400)\n'
+    '        elapsed = 86400;\n'
+    '      std::string line = name + " "\n'
+    '        + std::to_string(elapsed) + "\\n";\n'
+    '      if (FILE* f = std::fopen(s.path.c_str(), "ab")) {\n'
+    '        std::fwrite(line.data(), 1, line.size(), f);\n'
+    '        std::fclose(f);\n'
+    '        s.rank.emplace(name, uint32_t(s.rank.size()));\n'
+    '        s.recorded += 1;\n'
+    '        if (s.recorded == 1u || (s.recorded % 256u) == 0u)\n'
+    '          Logger::info(str::format("DXVK-321 hot-first: recorded ",\n'
+    '            s.recorded, " new shader(s) this session, total=",\n'
+    '            s.rank.size()));\n'
+    '      }\n'
+    '    }\n'
+    '  }\n',
+)
+replace(
+    "src/dxvk/dxvk_pipemanager.cpp",
+    """    auto library = createShaderPipelineLibrary(key);
+    m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);""",
+    """    auto library = createShaderPipelineLibrary(key);
+    // HP hot-first (step 16): bucket from previous sessions'
+    // first-bind order; Normal (upstream) when the gate is off.
+    m_workers.compilePipelineLibrary(library,
+      hpHotFirstPriority(shader->debugName()));""",
+)
+replace(
+    "src/dxvk/dxvk_pipemanager.cpp",
+    """  void DxvkPipelineManager::requestCompileShader(
+    const Rc<DxvkShader>&         shader) {
+    // Notify immediately so that this only gets called""",
+    """  void DxvkPipelineManager::requestCompileShader(
+    const Rc<DxvkShader>&         shader) {
+    // HP hot-first (step 16): first bind needing compile is the
+    // usage signal recorded for the next boot. No-op when off.
+    hpHotFirstRecord(shader->debugName());
+
+    // Notify immediately so that this only gets called""",
+)
+
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE
 # as the pipeline cache (same guard as prepare_269.py).
 _unwired = []

@@ -24,10 +24,22 @@ android {
         // Own version line for the separate package: 10000 + base code
         // (91 = main 1.0.19 fixed-key/shader-warmup base) so it can
         // never be confused with a main-line code (88/89/90/91 taken
-        // there) nor with the previous AOT build (10090, never
-        // reused). Next AOT build increments from 10091.
-        versionCode = 10091
-        versionName = "1.0.19-aot.1"
+        // there) nor with previous AOT builds (10090/10091, never
+        // reused). 10092 = hot-first warmup metadata/preservation
+        // order (compile order itself stays internal to DXVK).
+        // 10093 = real DXVK 3.2.1 hot-first compile buckets
+        // (prepare_321.py step 16, HP_DXVK_HOTFIRST, AOT only).
+        // 10094 = reviewer fix: unrecorded shaders stay Normal
+        // (never demoted to Low; signal is compile-miss only).
+        // 10095 = master hot-first catalog (bundled placeholder
+        // asset + user update file, local recording keeps
+        // absolute priority, gameplay-tagged master entries fill
+        // unused High slots) + elapsed-seconds recording metadata
+        // for catalog curation (no priority change from elapsed;
+        // no reliable menu signal, see CATALOGO_MESTRE_REPORT.md).
+        // Next AOT build increments from 10095.
+        versionCode = 10095
+        versionName = "1.0.23-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

@@ -1,0 +1,11 @@
+# hp-hotfirst-master v1
+# catalog_version: 0
+# dxvk: 3.2.1
+# entries: 0
+# sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+# note: PLACEHOLDER - no master catalog recorded yet. Mechanism only:
+# a real catalog (catalog_version >= 1) is generated from a played
+# hp_hotfirst.txt with tools/make_hotfirst_master.py (hashes only,
+# no personal data) and replaces this asset, or is dropped by the
+# user as user/hp_hotfirst_master_update.txt. See
+# CATALOGO_MESTRE_REPORT.md. Zero entries = no effect.

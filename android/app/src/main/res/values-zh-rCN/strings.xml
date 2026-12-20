@@ -543,5 +543,5 @@
     <string name="err_update_generic">更新失败：%1$s</string>
     <string name="status_update_busy_other">请等待当前操作完成，然后再次点按更新</string>
     <string name="setting_shader_warmup">着色器预热（已记录组合）：%1$s</string>
-    <string name="caption_shader_warmup">保留游玩时记录的着色器/管线组合（备份+清单），以便 DXVK 在下次启动时在后台预编译。不会阻塞开始游戏，也不承诺更高帧率；新区域首次出现时仍需编译。</string>
+    <string name="caption_shader_warmup">保留游玩时记录的着色器/管线组合（备份+清单，最常用的缓存优先），以便 DXVK 在下次启动时在后台预编译。不会阻塞开始游戏，也不承诺更高帧率；新区域首次出现时仍需编译。</string>
 </resources>

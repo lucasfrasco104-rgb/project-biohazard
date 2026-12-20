@@ -543,5 +543,5 @@
     <string name="err_update_generic">La actualización falló: %1$s</string>
     <string name="status_update_busy_other">Espera a que termine la operación actual y toca actualizar de nuevo</string>
     <string name="setting_shader_warmup">Calentamiento de shaders (combinaciones grabadas): %1$s</string>
-    <string name="caption_shader_warmup">Conserva (copia + inventario) las combinaciones de shader/pipeline grabadas jugando para que DXVK las precompile en segundo plano en la siguiente apertura. No bloquea JUGAR ni promete más FPS; las zonas nuevas aún compilan la primera vez.</string>
+    <string name="caption_shader_warmup">Conserva (copia + inventario, cachés más usadas primero) las combinaciones de shader/pipeline grabadas jugando para que DXVK las precompile en segundo plano en la siguiente apertura. No bloquea JUGAR ni promete más FPS; las zonas nuevas aún compilan la primera vez.</string>
 </resources>

@@ -5777,8 +5777,22 @@ public class Launcher extends Activity {
         if (now - lastShaderWarmupPassMs < 60_000) return;
         lastShaderWarmupPassMs = now;
         final File user = userDir(this);
-        new Thread(() -> ShaderWarmup.runPass(user),
-                "shader-warmup").start();
+        new Thread(() -> {
+            // Master hot-first catalog first (small file, atomic
+            // install next to the local recording; invalid or
+            // older catalogs are ignored inside). Never blocks
+            // PLAY: if PLAY wins this race the catalog applies
+            // from the next boot.
+            try (InputStream in = getAssets()
+                    .open(HotFirstCatalog.ASSET_NAME)) {
+                HotFirstCatalog.install(user,
+                        HotFirstCatalog.readCapped(in));
+            } catch (Exception e) {
+                Log.w("RE7Recomp", "[hotfirst-catalog] bundled"
+                        + " asset unreadable, skipped: " + e);
+            }
+            ShaderWarmup.runPass(user);
+        }, "shader-warmup").start();
     }
 
     /** GameHub-style settings row: full-width card in the hero

@@ -543,5 +543,5 @@
     <string name="err_update_generic">Update fehlgeschlagen: %1$s</string>
     <string name="status_update_busy_other">Warten, bis der laufende Vorgang fertig ist, dann Update erneut tippen</string>
     <string name="setting_shader_warmup">Shader-Warmup (aufgezeichnete Kombinationen): %1$s</string>
-    <string name="caption_shader_warmup">Bewahrt die beim Spielen aufgezeichneten Shader-/Pipeline-Kombinationen (Backup + Inventar), damit DXVK sie beim nächsten Start im Hintergrund vorkompiliert. Blockiert SPIELEN nicht und verspricht keine höhere FPS; neue Gebiete kompilieren weiterhin beim ersten Sehen.</string>
+    <string name="caption_shader_warmup">Bewahrt die beim Spielen aufgezeichneten Shader-/Pipeline-Kombinationen (Backup + Inventar, meistgenutzte Caches zuerst), damit DXVK sie beim nächsten Start im Hintergrund vorkompiliert. Blockiert SPIELEN nicht und verspricht keine höhere FPS; neue Gebiete kompilieren weiterhin beim ersten Sehen.</string>
 </resources>
