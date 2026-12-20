@@ -405,6 +405,10 @@ final class AutoBackup {
                 // Cache payloads barely compress; fastest level keeps
                 // the background thread cheap on little cores.
                 zos.setLevel(Deflater.BEST_SPEED);
+                // Paths come from the real dirs, never hardcoded:
+                // the .aot variant's saves live under its own
+                // package, and pointing at the main app's folder
+                // could make the user restore over the wrong app.
                 String info = "Project Biohazard automatic backup\n"
                         + "Created: " + new Date() + "\n"
                         + "Reason: " + reason + "\n"
@@ -413,8 +417,11 @@ final class AutoBackup {
                         + "Cache bytes: " + cacheBytes + "\n"
                         + "Backups folder: " + backupDir.getAbsolutePath() + "\n"
                         + "\nRestore (manual only, game closed):\n"
-                        + "1. Copy saves/* into the accessible saves folder\n"
-                        + "   (Android/media/ch.plum.re7recomp/saves).\n"
+                        + "1. Copy saves/* into the accessible saves folder:\n"
+                        + "   " + (saveDir != null
+                                ? saveDir.getAbsolutePath()
+                                : "Android/media/<this app package>/saves")
+                        + "\n"
                         + "2. Copy jit_cache/ and dxvk269_cache/ (and any other\n"
                         + "   dxvk*_cache) into the user folder shown in Help,\n"
                         + "   replacing the folders there.\n"

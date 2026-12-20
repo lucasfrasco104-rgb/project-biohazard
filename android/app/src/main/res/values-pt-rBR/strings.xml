@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Biohazard 7</string>
+    <string name="app_name">Biohazard 7 AOT</string>
     <string name="subtitle_lazy">Clean-Room Lazy JIT para Android (v%1$s)</string>
     <string name="subtitle_aot">ARM64 AOT + Lazy JIT de reserva para Android (v%1$s)</string>
     <string name="btn_play">Jogar</string>

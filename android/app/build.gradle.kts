@@ -14,13 +14,29 @@ android {
     buildToolsVersion = "35.0.0"
     defaultConfig {
         applicationId = "ch.plum.re7recomp"
+        // Separate AOT/full-precompile variant (exp/aot-compilar-tudo):
+        // installs BESIDE the main app as ch.plum.re7recomp.aot with its
+        // own data (game import, saves, caches, prefs all separate), so
+        // comparing it never overwrites the proven Lazy JIT install.
+        applicationIdSuffix = ".aot"
         minSdk = 29
         targetSdk = 35
-        versionCode = 90
-        versionName = "1.0.18"
+        // Own version line for the separate package: 10000 + base code
+        // (90 = main 1.0.18) so it can never be confused with a main-line
+        // code (88/89/90 are taken there; 91+ will be). Next AOT build
+        // increments from 10090, never reuses it.
+        versionCode = 10090
+        versionName = "1.0.18-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
+        // Gates the first-run seeding of compile-all + wait defaults in
+        // Launcher. The field must exist: Launcher references
+        // BuildConfig.AOT_VARIANT, so a build without it fails to
+        // compile (fail-safe) instead of silently keeping main-line
+        // defaults. Porting this to the main line means setting it
+        // false there, explicitly.
+        buildConfigField("boolean", "AOT_VARIANT", "true")
     }
     buildFeatures { buildConfig = true }
     packaging {

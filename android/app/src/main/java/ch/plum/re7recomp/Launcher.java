@@ -151,8 +151,8 @@ public class Launcher extends Activity {
     static final String PREF_PERF_LOG = "perf_log"; // opt-in, default off (0.4.4); a stored value is always respected
     static final String PREF_JIT_COMPAT = "jit_compat"; // true = pre-0.4.4 JIT (full reload, no staging pack); default off
     static final String PREF_JIT_PRECOMPILE = "jit_precompile"; // default ON (0.4.6): background precompile of stale-cache manifest; forced off in JIT Compat
-    static final String PREF_JIT_PRECOMPILE_ALL = "jit_precompile_all"; // opt-in .pdata sweep, resumable; default OFF
-    static final String PREF_JIT_PRECOMPILE_WAIT = "jit_precompile_wait"; // opt-in, default OFF: hold the loading overlay until the .pdata sweep completes (implies PREF_JIT_PRECOMPILE_ALL)
+    static final String PREF_JIT_PRECOMPILE_ALL = "jit_precompile_all"; // opt-in .pdata sweep, resumable; default OFF (AOT variant seeds ON once, see onCreate)
+    static final String PREF_JIT_PRECOMPILE_WAIT = "jit_precompile_wait"; // opt-in, default OFF: hold the loading overlay until the .pdata sweep completes (implies PREF_JIT_PRECOMPILE_ALL; AOT variant seeds ON once)
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 3 (6.0.4 default/preset) | 2 | 4
@@ -4234,6 +4234,26 @@ public class Launcher extends Activity {
         for (File d : allImportDirs(this)) d.mkdirs();
         userDir(this).mkdirs();
         saveDir(this);
+        /* AOT/full-precompile variant defaults (exp/aot-compilar-tudo):
+         * seed compile-all + wait ON exactly once, only when the pref
+         * was never stored. A saved choice always wins afterwards --
+         * "Play now", the Settings toggles and the hero 2-COMPILE
+         * segment all write these same prefs, so turning wait/all off
+         * sticks across boots and is never re-forced. With a complete
+         * cache the existing coverage gate releases in ~1.7 s with
+         * zero workers, so later boots do not recompile anything. */
+        if (BuildConfig.AOT_VARIANT) {
+            SharedPreferences ap = getSharedPreferences(PREFS, MODE_PRIVATE);
+            if (!ap.contains(PREF_JIT_PRECOMPILE_ALL)
+                    || !ap.contains(PREF_JIT_PRECOMPILE_WAIT)) {
+                SharedPreferences.Editor ae = ap.edit();
+                if (!ap.contains(PREF_JIT_PRECOMPILE_ALL))
+                    ae.putBoolean(PREF_JIT_PRECOMPILE_ALL, true);
+                if (!ap.contains(PREF_JIT_PRECOMPILE_WAIT))
+                    ae.putBoolean(PREF_JIT_PRECOMPILE_WAIT, true);
+                ae.apply();
+            }
+        }
         // Isolated save profiles: adopt existing saves into the
         // default profile on first run and recover any interrupted
         // switch before PLAY/autostart can touch the live saves.
