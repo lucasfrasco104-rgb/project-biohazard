@@ -1,4 +1,12 @@
-# Clean-room Lazy JIT ARM64 Android APK builder (ZERO copyrighted game files, ZERO secrets).
+# Clean-room Lazy JIT ARM64 Android APK builder (ZERO copyrighted game files).
+# Signing uses a FIXED key from repo secrets so updates
+# install over the top. TWO separate fixed keys (owner order
+# 2026-12-19), never the same keystore for both:
+#   main variant: RE7_KEYSTORE_BASE64/PASSWORD,
+#                 RE7_KEY_ALIAS/PASSWORD
+#   AOT/test variant: RE7_AOT_KEYSTORE_BASE64/PASSWORD,
+#                 RE7_AOT_KEY_ALIAS/PASSWORD
+# See NOVA_VERSAO_CHAVE_FIXA_REPORT.md.
 name: Build Lazy JIT APK (Clean-Room)
 
 on:
@@ -17,6 +25,12 @@ on:
         type: string
         required: false
         default: 'v0.1.0-lazy'
+      variant:
+        description: 'Signing variant: aot (RE7_AOT_KEYSTORE_* secrets; this is the AOT branch, package ch.plum.re7recomp.aot) or main (RE7_KEYSTORE_* secrets, refused here by the package guard). Tag pushes on this branch build aot.'
+        type: choice
+        options: [main, aot]
+        required: false
+        default: aot
 
 permissions:
   contents: write
@@ -31,6 +45,61 @@ jobs:
 
       - name: Run clean-tree audit (zero copyrighted game bytes)
         run: python3 tools/audit_clean_tree.py
+
+      # Fixed release signing key: PRESENCE of the 4 secrets is
+      # checked EARLY (right after the audit) so a missing
+      # secret fails in seconds, not after the compile -- but
+      # nothing is decoded here. The keystore materializes
+      # only immediately before the build step below, so the
+      # decoded key is not sitting on the runner through the
+      # long test/fetch steps. Secret values are never printed.
+      - name: Check signing secrets present (no decode yet)
+        env:
+          VARIANT: ${{ inputs.variant || 'aot' }}
+          RE7_KEYSTORE_BASE64: ${{ secrets.RE7_KEYSTORE_BASE64 }}
+          RE7_KEYSTORE_PASSWORD: ${{ secrets.RE7_KEYSTORE_PASSWORD }}
+          RE7_KEY_ALIAS: ${{ secrets.RE7_KEY_ALIAS }}
+          RE7_KEY_PASSWORD: ${{ secrets.RE7_KEY_PASSWORD }}
+          RE7_AOT_KEYSTORE_BASE64: ${{ secrets.RE7_AOT_KEYSTORE_BASE64 }}
+          RE7_AOT_KEYSTORE_PASSWORD: ${{ secrets.RE7_AOT_KEYSTORE_PASSWORD }}
+          RE7_AOT_KEY_ALIAS: ${{ secrets.RE7_AOT_KEY_ALIAS }}
+          RE7_AOT_KEY_PASSWORD: ${{ secrets.RE7_AOT_KEY_PASSWORD }}
+        run: |
+          # Variant/key separation guard: the AOT key must only
+          # ever sign the AOT package (applicationId *.aot, AOT
+          # branch) and the main key only the main package.
+          # Signing main with the AOT key (or vice versa) would
+          # break over-the-top updates for that variant.
+          # applicationId AND applicationIdSuffix: the AOT
+          # branch keeps applicationId = "ch.plum.re7recomp"
+          # and adds applicationIdSuffix = ".aot" on its own
+          # line -- grepping only the first line would miss it
+          # and sign the AOT package with the main key.
+          APP_ID=$(grep -E 'applicationId(Suffix)?[[:space:]]*=' android/app/build.gradle.kts | tr '\n' ' ')
+          case "$VARIANT" in
+            main)
+              case "$APP_ID" in *.aot*) echo "::error::variant=main but applicationId is AOT ($APP_ID); refusing to sign the AOT package with the main key."; exit 1;; esac
+              missing=""
+              [ -n "$RE7_KEYSTORE_BASE64" ] || missing="$missing RE7_KEYSTORE_BASE64"
+              [ -n "$RE7_KEYSTORE_PASSWORD" ] || missing="$missing RE7_KEYSTORE_PASSWORD"
+              [ -n "$RE7_KEY_ALIAS" ] || missing="$missing RE7_KEY_ALIAS"
+              [ -n "$RE7_KEY_PASSWORD" ] || missing="$missing RE7_KEY_PASSWORD"
+              ;;
+            aot)
+              case "$APP_ID" in *.aot*) ;; *) echo "::error::variant=aot but applicationId is not the AOT package ($APP_ID); run this from the AOT branch. Refusing to sign the main package with the AOT key."; exit 1;; esac
+              missing=""
+              [ -n "$RE7_AOT_KEYSTORE_BASE64" ] || missing="$missing RE7_AOT_KEYSTORE_BASE64"
+              [ -n "$RE7_AOT_KEYSTORE_PASSWORD" ] || missing="$missing RE7_AOT_KEYSTORE_PASSWORD"
+              [ -n "$RE7_AOT_KEY_ALIAS" ] || missing="$missing RE7_AOT_KEY_ALIAS"
+              [ -n "$RE7_AOT_KEY_PASSWORD" ] || missing="$missing RE7_AOT_KEY_PASSWORD"
+              ;;
+            *) echo "::error::Unknown variant '$VARIANT' (main|aot)"; exit 1;;
+          esac
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required signing secret(s) for variant $VARIANT:$missing -- add them in repo Settings > Secrets and variables > Actions (see NOVA_VERSAO_CHAVE_FIXA_REPORT.md). Refusing to sign with an ephemeral key."
+            exit 1
+          fi
+          echo "All 4 signing secrets present for variant $VARIANT (values not printed; keystore decoded just before the build)."
 
       - name: JIT unit tests (cache migration, parallel compile, publish race)
         run: cargo test --locked --manifest-path jit/Cargo.toml --lib
@@ -113,7 +182,51 @@ jobs:
           fi
           echo "Integrated cache OK ($(stat -c%s "$DEST") bytes), will be embedded at assets/re7_mali_cache.zip"
 
+      # Decode + validate the fixed keystore IMMEDIATELY before
+      # the build (presence was checked early, above): the
+      # decoded key exists on the runner only for the build
+      # itself and is removed by the always() cleanup step
+      # right after it. Lands in work/ (gitignored, and
+      # *.keystore is ignored too). Password via env:, never
+      # argv; secret values are never printed.
+      - name: Decode fixed keystore for variant (secrets)
+        env:
+          VARIANT: ${{ inputs.variant || 'aot' }}
+          RE7_KEYSTORE_BASE64: ${{ secrets.RE7_KEYSTORE_BASE64 }}
+          RE7_KEYSTORE_PASSWORD: ${{ secrets.RE7_KEYSTORE_PASSWORD }}
+          RE7_KEY_ALIAS: ${{ secrets.RE7_KEY_ALIAS }}
+          RE7_AOT_KEYSTORE_BASE64: ${{ secrets.RE7_AOT_KEYSTORE_BASE64 }}
+          RE7_AOT_KEYSTORE_PASSWORD: ${{ secrets.RE7_AOT_KEYSTORE_PASSWORD }}
+          RE7_AOT_KEY_ALIAS: ${{ secrets.RE7_AOT_KEY_ALIAS }}
+        run: |
+          mkdir -p work
+          if [ "$VARIANT" = "aot" ]; then
+            KS_B64="$RE7_AOT_KEYSTORE_BASE64"; KS_PASS_VAR=RE7_AOT_KEYSTORE_PASSWORD; KS_ALIAS="$RE7_AOT_KEY_ALIAS"
+          else
+            KS_B64="$RE7_KEYSTORE_BASE64"; KS_PASS_VAR=RE7_KEYSTORE_PASSWORD; KS_ALIAS="$RE7_KEY_ALIAS"
+          fi
+          printf '%s' "$KS_B64" | base64 -d > work/release.keystore
+          chmod 600 work/release.keystore
+          if [ ! -s work/release.keystore ]; then
+            echo "::error::Decoded keystore is empty; the $VARIANT keystore secret is not valid base64 of a keystore file."
+            rm -f work/release.keystore
+            exit 1
+          fi
+          if ! keytool -list -keystore work/release.keystore -storepass:env "$KS_PASS_VAR" -alias "$KS_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Keystore does not open with the $VARIANT password/alias secrets; check them (values not printed)."
+            rm -f work/release.keystore
+            exit 1
+          fi
+          echo "Fixed $VARIANT keystore decoded and validated (values not printed)."
+
       - name: Build clean-room Lazy JIT APK
+        env:
+          # Path INSIDE the Docker container (repo mounted at /w);
+          # root build.sh forwards these env vars into the container.
+          RE2_KEYSTORE: /w/work/release.keystore
+          RE2_KEYSTORE_PASSWORD: ${{ (inputs.variant || 'aot') == 'aot' && secrets.RE7_AOT_KEYSTORE_PASSWORD || secrets.RE7_KEYSTORE_PASSWORD }}
+          RE2_KEY_ALIAS: ${{ (inputs.variant || 'aot') == 'aot' && secrets.RE7_AOT_KEY_ALIAS || secrets.RE7_KEY_ALIAS }}
+          RE2_KEY_PASSWORD: ${{ (inputs.variant || 'aot') == 'aot' && secrets.RE7_AOT_KEY_PASSWORD || secrets.RE7_KEY_PASSWORD }}
         run: |
           chmod +x build.sh tools/build.sh tools/build_android_so.sh tools/fetch_deps.sh
           ./build.sh --lazy
@@ -121,12 +234,17 @@ jobs:
           # runner cannot write SHA256SUMS.txt inside it (run 10 built and
           # signed the APK, then failed here with "Permission denied").
           sudo chown -R "$(id -u):$(id -g)" out
-          # tools/build.sh names the APK project-biohazard-v<ver>-b<code>-<hash>.apk
+          # tools/build.sh names the APK project-biohazard-aot-v<ver>-b<code>-<hash>.apk
+          # on this AOT branch (project-biohazard-v... on the main line)
           # (unique per version/code/commit; APK_BASENAME exported to GITHUB_ENV).
           (cd out && sha256sum project-biohazard-*.apk > SHA256SUMS.txt)
           echo "APK_BASENAME=$(basename out/project-biohazard-*.apk .apk)" >> "$GITHUB_ENV"
           ls -lh out/*.apk out/SHA256SUMS.txt
           cat out/SHA256SUMS.txt
+
+      - name: Remove decoded release keystore
+        if: always()
+        run: sudo rm -f work/release.keystore
 
       - name: Verify APK contains all required native libs
         run: |
@@ -135,13 +253,29 @@ jobs:
           APK=$(ls out/project-biohazard-*.apk | head -n 1)
           echo "Checking native libs in $APK"
           unzip -l "$APK" | grep -E 'lib/arm64-v8a/' || true
-          for so in libmain.so libSDL3.so libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so; do
+          for so in libmain.so libSDL3.so libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so libhp_dxvk_321.so libhp_dxvk_271.so libhp_dxvk_311.so libhp_dxvk_173.so libhp_dxvk_172.so libhp_dxvk_155.so libhp_dxvk_pan.so libhp_dxvk_320.so libhp_dxvk_310.so libhp_dxvk_270.so libhp_dxvk_262.so; do
             unzip -l "$APK" | grep -q "lib/arm64-v8a/$so" || { echo "ERROR: APK is missing lib/arm64-v8a/$so" >&2; exit 1; }
           done
           # The FristOneRR Vulkan wrapper was removed in 0.4.4; fail if a
           # stale copy ever sneaks back into the APK.
           if unzip -l "$APK" | grep -q "lib/arm64-v8a/libvulkan_wrapper.so"; then
             echo "ERROR: libvulkan_wrapper.so present in APK (wrapper removed in 0.4.4)" >&2; exit 1
+          fi
+          # Bundled Turnip drivers (licensed: Mesa MIT; v27 R3 and
+          # Gen8 V39 patch sets GPL-3.0, source in
+          # THIRD_PARTY_NOTICES.md) and bundled explicit Mali options
+          # (PanVK JimVulkan r11 MIT; ValkyrieVK malisx2 MIT,
+          # experimental, never the default): all are advertised
+          # menu options, so a missing one fails the run instead of
+          # shipping a dead menu entry.
+          for so in libvulkan_turnip.so libvulkan_turnip27.so libvulkan_turnip_gen8.so libvulkan_panvk_jim.so libvulkan_malisx2_valkyrie.so; do
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/$so" || { echo "ERROR: APK is missing lib/arm64-v8a/$so (bundled driver)" >&2; exit 1; }
+          done
+          # Qualcomm proprietary drivers (v886.6/v891.17) are
+          # import-only: no redistribution licence, so no Qualcomm
+          # Vulkan library may ever be bundled in the APK.
+          if unzip -l "$APK" | grep -qiE 'lib/arm64-v8a/(libvulkan_adreno|vulkan\.adreno|libvulkan_qcom)[^ ]*\.so'; then
+            echo "ERROR: Qualcomm proprietary Vulkan driver bundled in APK (import-only, no redistribution licence)" >&2; exit 1
           fi
           if ! unzip -l "$APK" | grep -q "assets/re7_mali_cache.zip"; then
             echo "ERROR: APK is missing assets/re7_mali_cache.zip (integrated cache)" >&2; exit 1
@@ -151,6 +285,18 @@ jobs:
           for part in 01 02 03 04 05; do
             unzip -l "$APK" | grep -q "assets/panvk_rc17.adpkg.zip.b64.part$part" || { echo "ERROR: APK is missing assets/panvk_rc17.adpkg.zip.b64.part$part (bundled PanVK)" >&2; exit 1; }
           done
+          # Bundled OPTIONAL PanVK FristOneRR v4.0.1 test driver
+          # (base64 asset parts, extracted only when selected in the
+          # launcher; auto/default stays faux123 rc17 above): refuse
+          # an APK silently missing a part, and verify the decoded
+          # ZIP size matches the owner-supplied package exactly.
+          for part in 01 02 03 04 05 06 07; do
+            unzip -l "$APK" | grep -q "assets/panvk_frist401.adpkg.zip.b64.part$part" || { echo "ERROR: APK is missing assets/panvk_frist401.adpkg.zip.b64.part$part (bundled FristOneRR test driver)" >&2; exit 1; }
+          done
+          FRIST_BYTES=$(for part in 01 02 03 04 05 06 07; do unzip -p "$APK" "assets/panvk_frist401.adpkg.zip.b64.part$part"; done | base64 -d 2>/dev/null | wc -c)
+          if [ "$FRIST_BYTES" -ne 8652867 ]; then
+            echo "ERROR: FristOneRR driver asset decoded to $FRIST_BYTES bytes, expected 8652867 (truncated/corrupt base64 part)" >&2; exit 1
+          fi
           # Launcher backdrop/music base64 assets: every runtime
           # consumer falls back silently (photo, flat fill, silence),
           # so a missing/truncated part would ship unnoticed and read
