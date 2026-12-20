@@ -163,7 +163,20 @@ medição antes de qualquer padrão ligado.
    realmente começou naquela sessão; ajustar):
    `python3 tools/make_hotfirst_master.py --catalog-version 1 --gameplay-after-seconds 180 --out hp_hotfirst_master.txt hp_hotfirst.txt`
    Alternativa em duas sessões: `--menu-file A --gameplay-file B`
-   (entradas de B = `g`, só de A = `m`).
+   (entradas de A = `m`, pois já apareciam no menu; entradas de B
+   que não estão em A = `g`, pois só apareceram depois do menu —
+   a sessão que chega ao gameplay também passou pelo boot/menu,
+   então entrada presente nas duas é menu/cedo, não gameplay).
+   Correção local de 2026-12-20: a semântica anterior era invertida
+   na prática (tudo de B virava `g`, só o exclusivo de A virava
+   `m`); corrigida em `tools/make_hotfirst_master.py` + teste
+   `test_two_session_split`, **ainda não subiu** (sem commit/push).
+   Ordem emitida: bloco `g` primeiro, depois `m`, ordem de gravação
+   preservada dentro de cada fase — compatível com o consumo
+   (HotFirstCatalog só valida/instala; o DXVK preenche os slots
+   High por balde de fase g → sem fase → m, usando a ordem do
+   arquivo só dentro da fase) e o corte no teto de entradas
+   descarta a cauda `m`, nunca gameplay.
    O gerador sanitiza (descarta e conta qualquer linha que não seja
    hash de shader — caminho/nome/texto livre nunca passa), deduplica
    mantendo a primeira ocorrência, recusa versão 0 e catálogo vazio,

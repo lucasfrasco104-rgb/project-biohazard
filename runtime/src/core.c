@@ -3,16 +3,19 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_guest_sample.h"
 #include "hp_wave7.h"
 #include "hp_sched.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -871,10 +874,18 @@ const char *w64_hostfn_name(uint64_t va)
 
 static __thread uint64_t t_cur_slot;
 /* thread registry for the watchdog (W64_WATCH=<seconds>) */
-typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked; } treg_t;
+typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked;
+                 pthread_t host_thread; long host_tid; int is_main; } treg_t;
 static treg_t g_threads[256];
 static int g_nthreads, g_live_threads;
 static __thread treg_t *t_reg;
+/* Guest sampler (hp_guest_sample.c, HP_GUEST_SAMPLE=1 opt-in): the
+ * next w64_thread_attach is the guest main thread (set by
+ * w64_run_entry); its host tid lets the signal handler tag
+ * main-thread samples. Zero cost when the sampler is off. */
+static atomic_int g_next_attach_is_main;
+static atomic_long g_main_host_tid;
+long w64_guest_sample_main_tid(void) { return atomic_load_explicit(&g_main_host_tid, memory_order_relaxed); }
 const char *w64_current_hostfn(void) { return g_slots[t_cur_slot].name ? g_slots[t_cur_slot].name : "?"; }
 void w64_reset_prof_slot(void) { if (t_reg) t_reg->slot = -1; t_cur_slot = 0; }
 /* Not implemented: by default log it (once per import) and return 0 like a failed call, so a
@@ -1219,7 +1230,14 @@ void w64_thread_attach(CPU *c)
     t_reg = NULL;
     for (int i = 0; i < g_nthreads && !t_reg; i++) if (!g_threads[i].c) t_reg = &g_threads[i];   /* entry of an exited thread */
     if (!t_reg && g_nthreads < 256) t_reg = &g_threads[g_nthreads++];
-    if (t_reg) { t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid; }
+    if (t_reg) {
+        t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid;
+        t_reg->host_thread = pthread_self();
+        t_reg->host_tid = (long)syscall(SYS_gettid);
+        t_reg->is_main = atomic_exchange_explicit(&g_next_attach_is_main, 0, memory_order_relaxed);
+        if (t_reg->is_main)
+            atomic_store_explicit(&g_main_host_tid, t_reg->host_tid, memory_order_relaxed);
+    }
     g_live_threads++;
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -1243,7 +1261,7 @@ void w64_thread_detach(void)
     uint8_t *teb = w64_teb;
     if (!c || !teb) return;
     pthread_mutex_lock(&g_slot_mu);
-    if (t_reg) { t_reg->c = NULL; t_reg->teb = NULL; t_reg->slot = -1; t_reg->tid = 0; }
+    if (t_reg) { t_reg->c = NULL; t_reg->teb = NULL; t_reg->slot = -1; t_reg->tid = 0; t_reg->host_tid = 0; t_reg->is_main = 0; }
     g_live_threads--;
     pthread_mutex_unlock(&g_slot_mu);
     t_reg = NULL;
@@ -1430,6 +1448,33 @@ static int is_idle_import(const char *nm)
         || !strcmp(nm, "SleepConditionVariableCS") || !strcmp(nm, "SleepConditionVariableSRW")
         || !strcmp(nm, "SwitchToThread") || !strcmp(nm, "MsgWaitForMultipleObjectsEx")
         || !strcmp(nm, "GetMessageW") || !strcmp(nm, "GetMessageA");
+}
+
+/* Guest sampler (hp_guest_sample.c): signal every registered guest
+ * thread except those parked in a known idle import (waking a
+ * waiter buys no data and risks EINTR in its wait). Kills happen
+ * under g_slot_mu so a pthread_t cannot exit and be reused between
+ * the registry read and pthread_kill; the handler never takes this
+ * mutex. Returns signals sent. */
+int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
+{
+    int sent = 0, skipped = 0;
+    pthread_mutex_lock(&g_slot_mu);
+    for (int i = 0; i < g_nthreads && i < 256; i++) {
+        treg_t *t = &g_threads[i];
+        if (!t->c || !t->host_tid) continue;
+        int64_t sl = t->slot;
+        if (sl >= 0 && sl < (int64_t)W64_SENT_SLOTS &&
+            is_idle_import(g_slots[sl].name)) {
+            skipped++;
+            continue;
+        }
+        if (pthread_kill(t->host_thread, sig) == 0)
+            sent++;
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    if (skipped_idle_out) *skipped_idle_out = skipped;
+    return sent;
 }
 
 static long read_sysfs_long(const char *path)
@@ -1642,8 +1687,10 @@ int w64_run_entry(void)
 {
     if (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) { g_w64_prof_enabled = 1; pthread_t th; pthread_create(&th, NULL, profiler, NULL); }
     if (getenv("W64_WATCH")) { pthread_t th; pthread_create(&th, NULL, watchdog, (void *)(intptr_t)atoi(getenv("W64_WATCH"))); }
+    atomic_store_explicit(&g_next_attach_is_main, 1, memory_order_relaxed);
     CPU *c = calloc(1, sizeof(CPU));
     w64_thread_attach(c);
+    hp_guest_sample_start(); /* no-op unless HP_GUEST_SAMPLE=1 */
     if (w64_module_attach(&g_mods[0])) w64_fatal(c, "module initialisation failed");
     w64_log("[run] entry %#llx", (unsigned long long)w64_entry);
     uint64_t r = w64_call(c, w64_entry, 0);

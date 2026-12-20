@@ -479,6 +479,37 @@ impl CodeTable {
         )
     }
 
+    /// Snapshot of the compiled-code map for the guest sampling
+    /// profiler (HP_GUEST_SAMPLE): writes interleaved
+    /// (host_ptr, guest_va) pairs for occupied slots into `pairs`
+    /// (capacity pairs.len()/2) and returns the total occupied
+    /// count, which may exceed capacity. Unsorted; the caller
+    /// sorts. Lock-free relaxed reads: a slot being published
+    /// concurrently may appear with a stale target or be missed
+    /// until the next snapshot -- acceptable for sampling, never
+    /// used for execution. Fallback-map entries are not included
+    /// (same blind spot as lookup_host_pc).
+    pub fn snapshot_code_map(&self, pairs: &mut [u64]) -> usize {
+        let cap = pairs.len() / 2;
+        let mut total = 0usize;
+        for slot in self.slots.iter() {
+            let p = (slot.fn_ptr.load(Ordering::Relaxed) as usize) & !1usize;
+            if p == 0 {
+                continue;
+            }
+            let target = slot.target.load(Ordering::Relaxed);
+            if target == 0 {
+                continue;
+            }
+            if total < cap {
+                pairs[total * 2] = p as u64;
+                pairs[total * 2 + 1] = target;
+            }
+            total += 1;
+        }
+        total
+    }
+
     pub fn clear(&self) {
         for slot in self.slots.iter() {
             slot.fn_ptr.store(ptr::null_mut(), Ordering::Release);

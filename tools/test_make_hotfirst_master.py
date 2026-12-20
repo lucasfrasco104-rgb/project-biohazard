@@ -106,8 +106,12 @@ class TestCli(unittest.TestCase):
                  "--menu-file", menu, "--gameplay-file", game])
         self.assertEqual(code, 0)
         _, entries = m.parse_catalog(out)
-        # VS+GS reached gameplay ('g', gameplay order), FS menu-only.
-        self.assertEqual(entries, [(VS, "g"), (GS, "g"), (FS, "m")])
+        # The gameplay session also passed through the menu, so
+        # VS (in both) and FS (menu only) are 'm' in menu order;
+        # GS (gameplay only) first appeared after the menu: 'g'.
+        # 'g' block first (consumer buckets by phase; see
+        # make_hotfirst_master.py), order kept within each phase.
+        self.assertEqual(entries, [(GS, "g"), (VS, "m"), (FS, "m")])
 
     def test_version_zero_refused_for_real_catalog(self):
         import tempfile

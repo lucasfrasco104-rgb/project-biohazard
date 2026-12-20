@@ -654,6 +654,22 @@ pub unsafe extern "C" fn w64_jit_lookup_host_pc(host_pc: usize, off_out: *mut us
     0
 }
 
+/// Guest sampling profiler (HP_GUEST_SAMPLE): snapshot the
+/// compiled-code map as interleaved (host_ptr, guest_va) pairs.
+/// Returns total occupied entries (may exceed cap_pairs).
+/// See CodeTable::snapshot_code_map for the consistency contract.
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_snapshot_code_map(pairs: *mut u64, cap_pairs: usize) -> usize {
+    if pairs.is_null() || cap_pairs == 0 {
+        return 0;
+    }
+    if let Some(eng) = ENGINE.get() {
+        let slice = std::slice::from_raw_parts_mut(pairs, cap_pairs * 2);
+        return eng.nt_table.snapshot_code_map(slice);
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn w64_jit_lookup_stats(hits_out: *mut u64, miss_out: *mut u64, slow_out: *mut u64) {
     if let Some(eng) = ENGINE.get() {

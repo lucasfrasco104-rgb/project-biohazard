@@ -1190,6 +1190,66 @@ replace(
     // Notify immediately so that this only gets called""",
 )
 
+# 18. UAV swizzle warn-once (owner-authorized 2026-12-20): the
+# "UAV format N has non-identity swizzle" warning in
+# d3d11_view_uav.cpp fired 1,632x in one 6-minute session (format 26
+# = R11G11B10_FLOAT, the kfail470 format; duplicated lines were
+# 3,264 of 5,205 log lines), drowning real diagnostics and costing
+# log IO on the render path. Warn once per DXGI format instead:
+# atomic bitmask for format < 64 (format 26 covered); format >= 64
+# keeps the exact upstream behavior (warn every time -- safe, no
+# out-of-range shift, and those formats are not the spam source).
+# Kill-switch HP_DXVK_UAV_WARN_ONCE=0 restores upstream exactly
+# (env read once, cached; any other value/unset = warn-once on).
+# Only the warning is gated: view creation, swizzle handling and
+# every other behavior are untouched. DXVK 3.2.1 only; the other
+# 13 backends keep their own prepare scripts unchanged.
+HP_UAV_HELPER = """  // HP UAV warn-once (prepare_321.py step 18): true = warn now.
+  // Once per DXGI format < 64; >= 64 always warns (upstream).
+  // HP_DXVK_UAV_WARN_ONCE=0 restores upstream warn-every-time.
+  static bool hpUavWarnOnce(uint32_t format) {
+    static std::atomic<uint64_t> seen{0};
+    static std::atomic<int> gate{-1};
+    int g = gate.load(std::memory_order_relaxed);
+    if (g < 0) {
+      const char* env = std::getenv("HP_DXVK_UAV_WARN_ONCE");
+      g = (env && env[0] == '0' && env[1] == '\\0') ? 0 : 1;
+      gate.store(g, std::memory_order_relaxed);
+    }
+    if (!g || format >= 64)
+      return true;
+    uint64_t bit = uint64_t(1) << format;
+    uint64_t prev = seen.fetch_or(bit, std::memory_order_relaxed);
+    return !(prev & bit);
+  }
+
+"""
+replace(
+    "src/d3d11/d3d11_view_uav.cpp",
+    '#include "d3d11_view_uav.h"\n',
+    '#include "d3d11_view_uav.h"\n'
+    '\n'
+    '// HP UAV warn-once (prepare_321.py step 18)\n'
+    '#include <atomic>\n'
+    '#include <cstdint>\n'
+    '#include <cstdlib>\n',
+)
+replace(
+    "src/d3d11/d3d11_view_uav.cpp",
+    "namespace dxvk {\n",
+    "namespace dxvk {\n\n" + HP_UAV_HELPER,
+)
+HP_UAV_OLD_WARN = """      if (!util::isIdentityMapping(formatInfo.Swizzle))
+        Logger::warn(str::format("UAV format ", pDesc->Format, " has non-identity swizzle, but UAV swizzles are not supported"));"""
+HP_UAV_NEW_WARN = """      if (!util::isIdentityMapping(formatInfo.Swizzle)
+          && hpUavWarnOnce(uint32_t(pDesc->Format)))
+        Logger::warn(str::format("UAV format ", pDesc->Format, " has non-identity swizzle, but UAV swizzles are not supported"));"""
+replace(
+    "src/d3d11/d3d11_view_uav.cpp",
+    HP_UAV_OLD_WARN,
+    HP_UAV_NEW_WARN,
+)
+
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE
 # as the pipeline cache (same guard as prepare_269.py).
 _unwired = []

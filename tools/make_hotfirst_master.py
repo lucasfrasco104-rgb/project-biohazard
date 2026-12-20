@@ -25,8 +25,11 @@ Recording a real catalog from a device:
      detected menu signal -- there is no reliable one (hp_wave3.h).
      Old recordings without the elapsed field stay untagged.
      Alternatively record two sessions and use
-     --menu-file A --gameplay-file B: entries in B are 'g',
-     entries only in A are 'm'.
+     --menu-file A --gameplay-file B: entries in A are 'm' (they
+     already appeared by the menu), entries in B but not in A are
+     'g' (they only appeared after the menu -- a session reaching
+     gameplay also passed through boot/menu, so shared entries
+     are menu/early, not gameplay).
   3. Ship it either by replacing
      android/app/src/main/assets/hp_hotfirst_master.txt (bump
      catalog_version every time; the launcher never downgrades an
@@ -149,9 +152,11 @@ def main(argv=None):
     ap.add_argument("input", nargs="?",
                     help="recorded hp_hotfirst.txt (single session)")
     ap.add_argument("--menu-file",
-                    help="recording of boot->menu session (phase m)")
+                    help="recording of boot->menu session; its "
+                         "entries are phase m")
     ap.add_argument("--gameplay-file",
-                    help="recording reaching gameplay (phase g)")
+                    help="recording reaching gameplay; entries "
+                         "absent from --menu-file are phase g")
     ap.add_argument("--gameplay-after-seconds", type=int, default=None,
                     help="single-session split: elapsed >= N tags 'g', "
                          "earlier tags 'm' (choose from the session)")
@@ -189,12 +194,24 @@ def main(argv=None):
             game, d1, _ = parse_recording(f.read())
         with open(args.menu_file, encoding="utf-8") as f:
             menu, d2, _ = parse_recording(f.read())
-        game_names = {n for n, _ in game}
-        entries = [(n, "g") for n, _ in game]
-        entries += [(n, "m") for n, _ in menu if n not in game_names]
-        print(f"gameplay={len(game)} menu-only="
-              f"{len(entries) - len(game)} dropped-invalid={d1 + d2}",
-              file=sys.stderr)
+        # A session reaching gameplay also passed through
+        # boot/menu, so anything already in the menu recording is
+        # menu/early ('m'); only gameplay entries absent from the
+        # menu recording first appeared after the menu ('g').
+        # Recording order is preserved within each phase. The
+        # 'g' block is emitted first: HotFirstCatalog.java only
+        # validates/installs, and the DXVK consumer fills the
+        # High slots by phase bucket (g, then untagged, then m)
+        # regardless of file order, using file order only within
+        # a phase -- so block order is compatible either way,
+        # and g-first keeps the MAX_ENTRIES truncation below
+        # dropping the 'm' tail instead of gameplay entries.
+        menu_names = {n for n, _ in menu}
+        game_only = [(n, "g") for n, _ in game
+                     if n not in menu_names]
+        entries = game_only + [(n, "m") for n, _ in menu]
+        print(f"menu={len(menu)} gameplay-only={len(game_only)} "
+              f"dropped-invalid={d1 + d2}", file=sys.stderr)
     elif args.input:
         with open(args.input, encoding="utf-8") as f:
             rec, dropped, dupes = parse_recording(f.read())

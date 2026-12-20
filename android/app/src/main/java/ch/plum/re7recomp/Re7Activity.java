@@ -321,6 +321,11 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("RE2_ADRENO_TURBO", adrenoTurbo ? "1" : "0");
         nativeSetenv("RE2_SHADER_WARMUP", shaderWarmup ? "1" : "0");
         nativeSetenv("W64_PROF", perfLog ? "1" : "0");
+        // Guest-function sampling profiler (top-30 by .pdata function
+        // per 150f window) rides the same opt-in perf_log toggle:
+        // default off, and debug.re7recomp.env HP_GUEST_SAMPLE=0
+        // still wins (env_from_property overwrites after this).
+        nativeSetenv("HP_GUEST_SAMPLE", perfLog ? "1" : "0");
         // 0.4.4 JIT kill-switches: compat mode restores pre-0.4.4 behavior
         nativeSetenv("W64_JIT_FULL_RELOAD", jitCompat ? "1" : "0");
         nativeSetenv("W64_JIT_STAGING", jitCompat ? "0" : "1");
