@@ -101,13 +101,154 @@ jobs:
           fi
           echo "All 4 signing secrets present for variant $VARIANT (values not printed; keystore decoded just before the build)."
 
-      - name: JIT unit tests (cache migration, parallel compile, publish race)
-        run: cargo test --locked --manifest-path jit/Cargo.toml --lib
-
+      # Free disk BEFORE restoring caches: the third_party restore
+      # is the biggest single extraction of the run and needs the
+      # room. Audit + secrets check above still run first.
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
+
+      # ---- CI caches (speed/robustness only; no APK content
+      # change intended) ----
+      # Every run used to redo EVERYTHING from zero: Docker image,
+      # third_party clones/downloads, FFmpeg, JIT, 14 native backends
+      # and all Gradle/Maven dependencies (a Maven Central HTTP 429
+      # killed run 50577285210 after ~30 min). These caches persist
+      # the expensive parts between runs.
+      #
+      # Safety rules applied here:
+      #  * third_party is reused by EXISTENCE in fetch_deps.sh
+      #    (clone skipped when .git exists, pinned commit not
+      #    re-verified), so it is cached ONLY under an EXACT key
+      #    hashing the scripts that pin it, with NO restore-keys
+      #    fallback, and saved ONLY after a successful build step --
+      #    a partial/old restore can never serve stale code, and a
+      #    half-cloned tree is never saved. FFmpeg libs inside it
+      #    are additionally stamp-validated in their build script.
+      #  * Gradle, Cargo registry, libre2jit.a and ccache use the
+      #    ccache pattern instead: a UNIQUE key per run+attempt
+      #    plus restore-keys prefixes. An exact key + always() save
+      #    would poison itself: a build failing before everything
+      #    downloaded/compiled would save a partial cache under the
+      #    exact key, and the complete one could never persist
+      #    afterwards (the Maven 429 would come back). With unique
+      #    keys every run saves what it has under a fresh key and
+      #    the next restore takes the most recent prefix match, so
+      #    a partial cache is always superseded, never blocking.
+      #    libre2jit.a stays safe under a prefix restore because
+      #    tools/build.sh stamp-validates it (sources + manifests
+      #    + rustc/clang versions) and deletes the stamp before any
+      #    rebuild; a stale restored .a is recompiled, never linked.
+      #  * Gradle/Cargo validate checksums for the artifacts their
+      #    metadata covers, but NOT every byte under GRADLE_USER_HOME
+      #    / the registry dir is checksum-validated (wrapper dist,
+      #    transform caches, index caches). A partial/corrupt
+      #    restore is expected to self-heal by re-downloading what
+      #    is missing or invalid; it is not a proof of integrity.
+      #    Likewise ccache keys on preprocessed source + flags +
+      #    compiler, so in normal operation it does not serve an
+      #    object built from different source/flags -- that is its
+      #    hashing model, not an absolute guarantee.
+      #  * Every restore and save is continue-on-error, and the
+      #    saves run AFTER Verify + Upload: a cache-service error,
+      #    a root-owned-file permission problem or the 10 GB quota
+      #    can lose a cache, never the APK artifact or the run.
+      #  * NEVER cached: work/ as a whole (it holds the decoded
+      #    work/release.keystore during the build), out/, the APK,
+      #    or the 283 MB Drive cache ZIP in assets (a changed file
+      #    under the same Drive ID would be served stale). Saves
+      #    run after the keystore-removal step regardless.
+      #  * Caches are scoped by branch by GitHub: a cache saved on
+      #    the AOT branch is not visible to other branches (only
+      #    the default branch's caches are shared), so main and
+      #    AOT each populate their own; the first run on each is
+      #    still slow. Unique-key saves also churn the 10 GB repo
+      #    quota: old entries are evicted LRU by GitHub.
+      # TODO(owner/reviewer): pin actions/cache to a full commit SHA
+      # like checkout/upload-artifact above. The SHA was NOT guessed
+      # here; resolve the current v4 tag SHA on GitHub and pin it
+      # before this becomes the default.
+      - name: Prepare cache directories
+        run: |
+          # third_party is a tracked symlink to the author's machine;
+          # drop it so cache restore extracts a real directory
+          # (fetch_deps.sh does the same when no cache exists).
+          if [ -L third_party ]; then rm third_party; fi
+          mkdir -p third_party work/gradle work/cargo/registry work/ccache \
+            jit/target/aarch64-linux-android/release
+
+      - name: Restore third_party cache (exact key, no fallback)
+        id: cache-third-party
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: third_party
+          key: third-party-${{ hashFiles('tools/fetch_deps.sh', 'tools/fetch_driver_pkg.py', 'tools/build_ffmpeg_android.sh', 'docker/Dockerfile') }}
+
+      - name: Restore libre2jit cache (unique key, stamp-validated)
+        id: cache-jit
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            jit/target/aarch64-linux-android/release/libre2jit.a
+            jit/target/aarch64-linux-android/release/libre2jit.a.stamp
+          # Unique key per run+attempt + prefix restore (see header):
+          # a partial/failed compile can never block persisting the
+          # complete .a later, and the stamp check in tools/build.sh
+          # makes a stale restored .a impossible to link.
+          key: libre2jit-${{ hashFiles('jit/src/**', 'jit/Cargo.toml', 'jit/Cargo.lock', 'tools/build.sh', 'docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            libre2jit-${{ hashFiles('jit/src/**', 'jit/Cargo.toml', 'jit/Cargo.lock', 'tools/build.sh', 'docker/Dockerfile') }}-
+
+      - name: Restore Gradle cache (wrapper + Maven/Google deps)
+        id: cache-gradle
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: work/gradle
+          # Unique key per run+attempt + prefix restore (see header).
+          # The hash covers android/app/build.gradle.kts, which also
+          # holds the version name/code, so the prefix changes on
+          # every version bump; the bare `gradle-` fallback then
+          # still restores the most recent cache from before the bump.
+          key: gradle-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/app/build.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/app/build.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}-
+            gradle-
+
+      - name: Restore Cargo registry cache
+        id: cache-cargo
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: work/cargo/registry
+          key: cargo-registry-${{ hashFiles('jit/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-registry-${{ hashFiles('jit/Cargo.lock') }}-
+            cargo-registry-
+
+      - name: Restore ccache (native backends, content-addressed)
+        id: cache-ccache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: work/ccache
+          # Unique key per run+attempt (a re-run of the same run_id
+          # must not collide with the first attempt's save) + prefix
+          # restore. The Dockerfile hash in the prefix starts a
+          # fresh line when the toolchain image changes.
+          key: ccache-${{ hashFiles('docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ hashFiles('docker/Dockerfile') }}-
+
+      - name: JIT unit tests (cache migration, parallel compile, publish race)
+        env:
+          # Same CARGO_HOME the Docker build uses (work/cargo), so the
+          # registry cache above serves both and is populated by both.
+          CARGO_HOME: ${{ github.workspace }}/work/cargo
+        run: cargo test --locked --manifest-path jit/Cargo.toml --lib
 
       - name: Fetch integrated Mali cache into APK assets
         run: |
@@ -220,6 +361,7 @@ jobs:
           echo "Fixed $VARIANT keystore decoded and validated (values not printed)."
 
       - name: Build clean-room Lazy JIT APK
+        id: build-apk
         env:
           # Path INSIDE the Docker container (repo mounted at /w);
           # root build.sh forwards these env vars into the container.
@@ -330,6 +472,76 @@ jobs:
             out/project-biohazard-*.apk
             out/SHA256SUMS.txt
           retention-days: 30
+
+      # ---- Save CI caches (after Verify + Upload) ----
+      # Deliberately AFTER the artifact upload and every save is
+      # continue-on-error: a save failing on root-owned files, the
+      # 10 GB quota or a cache-service error loses only that cache,
+      # never the APK. The keystore was already removed right after
+      # the build step, long before any save. third_party saves
+      # only when the build step itself succeeded (a half-cloned
+      # tree under its exact key would poison later runs); the
+      # unique-key caches save whenever the build ran and there is
+      # real content, even if the build later failed -- that is
+      # what keeps a late failure (e.g. the Maven 429) from
+      # throwing away everything downloaded/compiled up to it,
+      # without ever blocking a fuller cache from persisting next
+      # time. Content guards stop a near-empty save (e.g. restore
+      # failed AND build died before Gradle) from shadowing an
+      # older, fuller cache as the most-recent prefix match.
+      - name: Check which caches have content worth saving
+        id: cache-contents
+        if: always()
+        continue-on-error: true
+        run: |
+          has_file() { [ -d "$1" ] && [ -n "$(find "$1" -type f -print -quit 2>/dev/null)" ]; }
+          if has_file work/gradle/wrapper; then echo "gradle=true" >> "$GITHUB_OUTPUT"; else echo "gradle=false" >> "$GITHUB_OUTPUT"; fi
+          if has_file work/cargo/registry/cache; then echo "cargo=true" >> "$GITHUB_OUTPUT"; else echo "cargo=false" >> "$GITHUB_OUTPUT"; fi
+          # ccache objects live in subdirs; a lone ccache.conf at the
+          # top level is not worth saving over an older fuller cache.
+          if [ -d work/ccache ] && [ -n "$(find work/ccache -mindepth 2 -type f -print -quit 2>/dev/null)" ]; then echo "ccache=true" >> "$GITHUB_OUTPUT"; else echo "ccache=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save third_party cache (only after successful build)
+        if: always() && steps.build-apk.outcome == 'success' && steps.cache-third-party.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: third_party
+          key: third-party-${{ hashFiles('tools/fetch_deps.sh', 'tools/fetch_driver_pkg.py', 'tools/build_ffmpeg_android.sh', 'docker/Dockerfile') }}
+
+      - name: Save libre2jit cache
+        if: always() && steps.build-apk.outcome != 'skipped' && hashFiles('jit/target/aarch64-linux-android/release/libre2jit.a') != '' && hashFiles('jit/target/aarch64-linux-android/release/libre2jit.a.stamp') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            jit/target/aarch64-linux-android/release/libre2jit.a
+            jit/target/aarch64-linux-android/release/libre2jit.a.stamp
+          key: libre2jit-${{ hashFiles('jit/src/**', 'jit/Cargo.toml', 'jit/Cargo.lock', 'tools/build.sh', 'docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save Gradle cache
+        if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.gradle == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: work/gradle
+          key: gradle-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/app/build.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save Cargo registry cache
+        if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.cargo == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: work/cargo/registry
+          key: cargo-registry-${{ hashFiles('jit/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save ccache
+        if: always() && steps.build-apk.outcome != 'skipped' && steps.cache-contents.outputs.ccache == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: work/ccache
+          key: ccache-${{ hashFiles('docker/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Publish Clean-Room Lazy JIT Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
