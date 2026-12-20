@@ -25,6 +25,9 @@
 #include "../runtime/src/hp_spike_prof.h"
 #include "../runtime/src/hp_wave10.h" /* wave10 item 7: gradual cold-entry expiry */
 #include "../runtime/src/hp_drs_shadow.h" /* DRS shadow-only telemetry, HP_DRS_SHADOW=1 */
+#include "../runtime/src/hp_present_count.h" /* real-frame counting rule (no TEST/failed) */
+static_assert(HP_PRESENT_TEST_FLAG == DXGI_PRESENT_TEST, "DXGI_PRESENT_TEST value drift");
+static_assert(HP_HR_S_OK == S_OK, "S_OK value drift");
 
 #ifdef HP_DXVK_PLUGIN
 static hp_host_api_t g_host;
@@ -896,6 +899,8 @@ extern "C" int32_t hp_dxgi_create_factory(uint32_t flags, const void* riid, void
 // (paused), and keeps the frame latency waitable object counting when DXVK skips a present
 // (DXGI_STATUS_OCCLUDED, no swap chain): on Windows it is signalled for every Present, and Unity
 // waits on it before each frame.
+/* Real presented frames only (hp_present_count.h): TEST probes and
+ * failed/occluded presents never advance this counter. */
 extern "C" unsigned long hp_present_count(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 /* Present timestamps (us) ring for the HUD median frame time.
  * Measurement only: one relaxed store per real present, read at
@@ -1121,8 +1126,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
          * E_FAIL so the game survives pause/resume on every backend. The
          * frame-latency waitable is still released below (hr != S_OK). */
 #ifndef DXGI_STATUS_OCCLUDED
-#define DXGI_STATUS_OCCLUDED ((HRESULT)0x087A0001L)
+#define DXGI_STATUS_OCCLUDED ((HRESULT)HP_HR_DXGI_STATUS_OCCLUDED)
 #endif
+static_assert((uint32_t)DXGI_STATUS_OCCLUDED == HP_HR_DXGI_STATUS_OCCLUDED,
+              "DXGI_STATUS_OCCLUDED value drift");
         hr = DXGI_STATUS_OCCLUDED;
         static unsigned long occluded_n;
         if (occluded_n++ < 20)
@@ -1149,10 +1156,25 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         pace_frame_if_capped();
     }
     uint64_t pt1 = st ? mono_us() : 0;
-    static unsigned long n, bad;
-    n++;
-    __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
-    if (!(flags & DXGI_PRESENT_TEST)) {
+    /* Frame counter (g_frame / hp_present_count): only a real,
+     * successful present advances it. DXGI_PRESENT_TEST probes and
+     * failed/occluded presents presented no frame; counting them
+     * inflated the HUD FPS (and every rate/gate fed by this
+     * counter: aux-gate spike, dynprio/precompile phase, boot
+     * stage). Ignored calls are tallied and printed on the
+     * periodic [dxgi] line below, so a log proves whether they
+     * ever distorted the number. Rule: hp_present_count.h. */
+    static hp_present_counter_t s_pc;
+    static unsigned long bad;
+    hp_present_kind_t pk = hp_present_counter_note(&s_pc, flags, (int32_t)hr);
+    unsigned long n = s_pc.real;
+    if (pk == HP_PRESENT_REAL)
+        __atomic_store_n(&g_frame, n, __ATOMIC_RELAXED);
+    else if (pk == HP_PRESENT_IGNORED_TEST && s_pc.test == 1)
+        w64_log("[dxgi] first DXGI_PRESENT_TEST probe ignored by frame counter (no frame presented); ignored totals on the periodic fps line");
+    if (pk == HP_PRESENT_REAL) {
+        /* Median frame-time ring: same real-frame rule, or a burst
+         * of occluded presents would shrink the shown frame time. */
         unsigned long ti = g_pres_ts_n.load(std::memory_order_relaxed);
         g_pres_ts[ti % 180] = pt_pres ? pt_pres : mono_us();
         g_pres_ts_n.store(ti + 1, std::memory_order_relaxed);
@@ -1313,7 +1335,10 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             uint32_t dt_us = (uint32_t)(pt1 - prev_t);
             dt_ema_us = dt_ema_us ? (dt_ema_us * 15u + dt_us) / 16u : dt_us;
         }
-        if (prev_t && n % HP_W10_COLD_SWEEP_FRAMES == 0) {
+        /* pk gate: n no longer advances on failed presents, so
+         * without it a run of failures at a sweep boundary would
+         * re-sweep every call instead of once per interval. */
+        if (prev_t && pk == HP_PRESENT_REAL && n % HP_W10_COLD_SWEEP_FRAMES == 0) {
             int cap = effective_fps_cap();
             uint32_t target_us = (cap >= 10 && cap <= 240)
                                      ? (uint32_t)(1000000 / cap) : 16667u;
@@ -1331,11 +1356,23 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             sc2->Release();
         }
     }
-    if (n == 1 || n == 100 || n == 1000) w64_log("[dxgi] %lu presents", n);
+    /* pk gate on both: n stands still on ignored calls, so an
+     * ungated milestone/period check would re-fire (and reset the
+     * fps window) on every probe/failure at the boundary. The two
+     * line formats are parsed by LogSummary.java: keep them exact.
+     * The ignored-totals line avoids " presents" and a trailing
+     * " fps" so it cannot be mistaken for either parsed line. */
+    if (pk == HP_PRESENT_REAL && (n == 1 || n == 100 || n == 1000))
+        w64_log("[dxgi] %lu presents", n);
     static struct timespec t0;
-    if (n % 300 == 1) {
+    if (pk == HP_PRESENT_REAL && n % 300 == 1) {
         struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-        if (n > 1) w64_log("[dxgi] %.1f fps", 300.0 / ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9));
+        if (n > 1) {
+            w64_log("[dxgi] %.1f fps", 300.0 / ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9));
+            if (s_pc.test || s_pc.occluded || s_pc.failed)
+                w64_log("[dxgi] ignored present calls (not counted): test=%lu occluded=%lu failed=%lu",
+                        s_pc.test, s_pc.occluded, s_pc.failed);
+        }
         t0 = t;
     }
     return hr;
