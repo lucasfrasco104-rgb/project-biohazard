@@ -29,6 +29,29 @@ TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
 CC=$TOOLCHAIN/bin/aarch64-linux-android29-clang
 [ -x "$CC" ] || { echo "error: $CC not found" >&2; exit 1; }
 
+# Stamp-validated reuse: skip the FFmpeg cross-compile only when the
+# installed libs were built by THIS script (hash covers every configure
+# flag below) with THIS clang, from the pinned source dir. Any flag or
+# toolchain change changes the stamp and forces a rebuild, so a cached
+# third_party/ffmpeg-android can never serve stale libs. FORCE=1 also
+# forces a rebuild.
+FF_STAMP=$OUT/.hp-stamp
+FF_WANT=$( { sha256sum "$0"; echo "$SRC"; "$CC" --version | head -n 1; } | sha256sum | cut -d' ' -f1 )
+if [ -z "${FORCE:-}" ] && [ -f "$FF_STAMP" ] && [ "$(cat "$FF_STAMP")" = "$FF_WANT" ]; then
+  ok=1
+  for lib in libavformat.a libavcodec.a libswresample.a libswscale.a libavutil.a; do
+    [ -f "$OUT/lib/$lib" ] || ok=0
+  done
+  if [ "$ok" = 1 ]; then
+    echo "ffmpeg-android up to date (stamp match), skipping cross-compile"
+    ls -lh "$OUT/lib"
+    exit 0
+  fi
+fi
+
+# Delete the old stamp BEFORE recompiling: a failed rebuild must
+# not leave a valid stamp sitting on stale/mixed libs.
+rm -f "$FF_STAMP"
 BD=$ROOT/build/ffmpeg-android
 mkdir -p "$BD"
 cd "$BD"
@@ -86,5 +109,7 @@ make install >> make.log 2>&1 || { tail -40 make.log; exit 1; }
 for lib in libavformat.a libavcodec.a libswresample.a libswscale.a libavutil.a; do
   [ -f "$OUT/lib/$lib" ] || { echo "error: $OUT/lib/$lib missing after install" >&2; exit 1; }
 done
+mkdir -p "$OUT"
+printf '%s\n' "$FF_WANT" > "$FF_STAMP"
 echo "ffmpeg-android ready: $OUT (LGPL minimal, ASF/VC-1/WMA decode)"
 ls -lh "$OUT/lib"

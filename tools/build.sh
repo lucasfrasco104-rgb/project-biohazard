@@ -6,6 +6,16 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+# Cache-restored checkouts (third_party/) are owned by the
+# runner user while this build runs as root in Docker: mark
+# every directory safe for git BEFORE phase 1 (fetch_deps.sh
+# does the same), or the first submodule update on a restored
+# checkout dies with "detected dubious ownership". The phase-3
+# repeats below stay as harmless no-ops. Idempotent.
+if ! git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+fi
+
 MODE="lazy"
 GAME=""
 EXTRA_AOT_ARGS=""
@@ -86,11 +96,32 @@ fi
 
 echo "== 2/7 build clean-room Cranelift ARM64 JIT (libre2jit.a)"
 export CARGO_HOME="${CARGO_HOME:-$ROOT/work/cargo}"
+# Gradle user home INSIDE the repo (work/gradle, gitignored) so CI can
+# cache it between runs: wrapper dist + Maven/Google dependencies are
+# downloaded once, not on every build (a Maven Central HTTP 429 killed
+# run 50577285210 after ~30 min of compiling). Local builds keep the
+# same benefit; delete work/gradle to force a clean re-download.
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT/work/gradle}"
 export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
 export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-if [ ! -f jit/target/aarch64-linux-android/release/libre2jit.a ] || [ -n "$FORCE" ]; then
+# libre2jit.a reuse is stamp-validated, not existence-only: the stamp
+# hashes the JIT sources + Cargo manifests + rustc/clang versions, so a
+# restored/cached .a built from different sources or toolchain is never
+# silently linked. (Existence-only reuse could serve a stale JIT after
+# a source edit that did not delete jit/target.)
+JIT_A=jit/target/aarch64-linux-android/release/libre2jit.a
+JIT_STAMP=$JIT_A.stamp
+JIT_WANT=$( { find jit/src -type f | sort | xargs sha256sum; sha256sum jit/Cargo.toml jit/Cargo.lock; rustc --version; "$CC_aarch64_linux_android" --version | head -n 1; } | sha256sum | cut -d' ' -f1 )
+if [ ! -f "$JIT_A" ] || [ ! -f "$JIT_STAMP" ] || [ "$(cat "$JIT_STAMP")" != "$JIT_WANT" ] || [ -n "$FORCE" ]; then
+  # Delete the old stamp BEFORE recompiling: a failed rebuild
+  # must not leave a valid stamp sitting on a stale/mixed .a.
+  rm -f "$JIT_STAMP"
   (cd jit && cargo build --release --target aarch64-linux-android --lib)
+  mkdir -p "$(dirname "$JIT_A")"
+  printf '%s\n' "$JIT_WANT" > "$JIT_STAMP"
+else
+  echo "libre2jit.a up to date (stamp match), skipping cargo build"
 fi
 
 if [ "$MODE" = "aot" ]; then

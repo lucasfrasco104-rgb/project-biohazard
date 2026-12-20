@@ -12,7 +12,27 @@ NINJA=${NINJA:-$SDK/cmake/3.31.6/bin/ninja}
 [ -x "$NINJA" ] || NINJA=$(command -v ninja)
 BD=$ROOT/build/android-lazy
 mkdir -p "$BD"
-$CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
+# Optional ccache (content-addressed object cache for the 14 native
+# backends): used only when the binary exists (CI image installs it;
+# a local image without it builds exactly as before). Cache dir lives
+# in work/ccache (gitignored) so CI can persist it between runs.
+# ccache keys on preprocessed source + flags + compiler, so in
+# normal operation a restored cache does not serve an object
+# built from different source/flags. That is ccache's hashing
+# model, not an absolute proof (it trusts the compiler to be
+# deterministic for identical preprocessed input).
+CCACHE_ARGS=""
+if command -v ccache >/dev/null 2>&1; then
+  export CCACHE_DIR="${CCACHE_DIR:-$ROOT/work/ccache}"
+  export CCACHE_BASEDIR="$ROOT"
+  mkdir -p "$CCACHE_DIR"
+  ccache --max-size=2G >/dev/null 2>&1 || true
+  ccache --zero-stats >/dev/null 2>&1 || true
+  CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+  echo "ccache enabled: $CCACHE_DIR"
+fi
+# shellcheck disable=SC2086
+$CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" $CCACHE_ARGS \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON > "$BD.cmake.log" 2>&1 || { tail -40 "$BD.cmake.log"; exit 1; }
 if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
@@ -75,4 +95,5 @@ fi
 # inside this APK). Drop any stale copy a pre-0.4.4 local build left in
 # jniLibs so it can never be packaged again.
 rm -f "$J/libvulkan_wrapper.so"
+if command -v ccache >/dev/null 2>&1; then ccache --show-stats || true; fi
 ls -lh "$J"

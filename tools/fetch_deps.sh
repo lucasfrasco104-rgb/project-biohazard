@@ -55,6 +55,15 @@
 #     official tarball + fatal sha256 below; cross-compiled by
 #     tools/build_ffmpeg_android.sh. Never a prebuilt binary.
 set -e
+# A cache-restored third_party/ is extracted as the runner user,
+# while the build runs as root in the Docker container: without
+# this, the first `git -C ... submodule update` on a restored
+# checkout dies with "detected dubious ownership" (the
+# safe.directory calls in tools/build.sh phase 3 run too late --
+# fetch_deps.sh is phase 1). Idempotent; harmless locally.
+if ! git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*'; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TP=$ROOT/third_party
 

@@ -62,6 +62,8 @@ if [ "$MODE" = "lazy" ]; then
     -e RE2_KEYSTORE_PASSWORD \
     -e RE2_KEY_ALIAS="${RE2_KEY_ALIAS:-}" \
     -e RE2_KEY_PASSWORD \
+    -e GRADLE_USER_HOME="${GRADLE_USER_HOME:-}" \
+    -e CCACHE_DIR="${CCACHE_DIR:-}" \
     "$IMAGE" sh tools/build.sh --lazy
 fi
 
@@ -86,4 +88,6 @@ exec docker run --rm -v "$ROOT:/w" -v "$MOUNT:/game:ro" -w /w \
   -e RE2_KEYSTORE_PASSWORD \
   -e RE2_KEY_ALIAS="${RE2_KEY_ALIAS:-}" \
   -e RE2_KEY_PASSWORD \
+  -e GRADLE_USER_HOME="${GRADLE_USER_HOME:-}" \
+  -e CCACHE_DIR="${CCACHE_DIR:-}" \
   "$IMAGE" sh tools/build.sh --aot "$ARG" $EXTRA_AOT_ARGS
