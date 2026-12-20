@@ -22,6 +22,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.util.Log;
@@ -156,6 +157,7 @@ public class Launcher extends Activity {
     static final String PREF_RES_IDX_FIX = "res_idx_fix"; // default ON (0.4.5): patch FullScreenDisplayMode to the render-mode index in a preserved config; off = kill-switch
     static final String PREF_CPU_CORES = "cpu_cores";         // auto | 6 | 4 | 8
     static final String PREF_SHADER_THREADS = "shader_threads"; // 3 (6.0.4 default/preset) | 2 | 4
+    static final String PREF_SHADER_WARMUP = "shader_warmup"; // profile-guided: preserve/inventory DXVK recorded shader combos, default on
     static final String PREF_ASPECT = "aspect_mode";          // full | 16_9 | 16_10 | 4_3
     static final String PREF_INTERLACED = "interlaced_mode";  // auto | on | off
     static final String PREF_GPU_PROF = "gpu_prof";
@@ -176,12 +178,13 @@ public class Launcher extends Activity {
     static final String PREF_MUSIC_VOLUME = "music_volume_pct"; // 100|75|50|25|0, dock button lowers it (tap cycles back to 100); default 100 = previous loudness
     static final String PREF_LOG_TAGS_FILTER = "log_tags_filter";        // sanitized saved-log tag filter (item 3, Tools)
     static final String PREF_LOG_TAGS_LAST = "log_tags_last";            // last tags typed when saving a log snapshot
+    static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms"; // in-app updater auto-check throttle (6h)
 
     private TextView status, helpView;
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -234,6 +237,32 @@ public class Launcher extends Activity {
     private Button[] navBtns; // 01 home .. 07 quick menu (settings sidebar)
     private final java.util.Map<Button, View> settingRowContainers =
             new java.util.HashMap<>();
+    // In-app updater (AppUpdater): pill beside the repo pill,
+    // silent throttled auto-check, download/install only on tap.
+    // PLAY is never blocked by a check/download (PLAY cancels a
+    // download, defers a verified install until the return
+    // onResume; only the brief committed/prompt-pending window
+    // waits, so nothing installs under the running game).
+    // While updateBusy, the import/cache/picker entries that
+    // share status/bar/cancelBtn are blocked (inverse guard);
+    // finishUpdateUi re-enables them.
+    private Button updateBtn;
+    private AppUpdater appUpdater;
+    private AppUpdater.UpdateInfo pendingUpdate;
+    private volatile boolean updateBusy;
+    private volatile boolean updateDownloading;
+    // Download+verify+install phase (bar shown), vs check-only.
+    private volatile boolean updateInstallPhase;
+    private boolean pendingInstallAfterPermission;
+    // Update status/dialog that arrived while the launcher was
+    // not resumed (game/background/prompt): shown on the next
+    // foreground onResume instead of being lost under refresh()
+    // or shown over a paused Activity.
+    private CharSequence pendingUpdateStatus;
+    private static final int UPDATE_DIALOG_NONE = 0;
+    private static final int UPDATE_DIALOG_PERMISSION = 1;
+    private static final int UPDATE_DIALOG_SIGNATURE = 2;
+    private int pendingUpdateDialog = UPDATE_DIALOG_NONE;
     private Button launchNowBtn, launchWaitBtn; // hero launch-mode segmented control (near PLAY)
     private TextView heroGpuPill, heroDriverPill, heroCachePill;
     private TextView heroConfigSummary;
@@ -562,6 +591,11 @@ public class Launcher extends Activity {
         cpuBtn.setText(getString(R.string.setting_cpu_cores, "auto".equals(cpus) ? "Auto" : cpus));
         String sh = p.getString(PREF_SHADER_THREADS, "3");
         shaderBtn.setText(getString(R.string.setting_shader_threads, sh));
+        if (shaderWarmupBtn != null) {
+            boolean warm = p.getBoolean(PREF_SHADER_WARMUP, true);
+            shaderWarmupBtn.setText(getString(R.string.setting_shader_warmup,
+                    getString(warm ? R.string.opt_on : R.string.opt_off)));
+        }
         String asp = p.getString(PREF_ASPECT, "full");
         int aspStr = R.string.aspect_full;
         if ("16_9".equals(asp)) aspStr = R.string.aspect_16_9;
@@ -1588,7 +1622,10 @@ public class Launcher extends Activity {
      *  same staging/rollback import as a picked ZIP, so a fresh install
      *  starts with a warm cache and no external file. */
     private boolean maybeAutoImportEmbeddedCache() {
-        if (cacheImporting || importer != null || saveProfileBusy)
+        // updateBusy: shares status/bar/cancelBtn with the
+        // updater; skip silently, next onResume retries.
+        if (cacheImporting || importer != null || saveProfileBusy
+                || updateBusy)
             return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         long assetSize = -1L;
@@ -1631,7 +1668,8 @@ public class Launcher extends Activity {
      *  Scoped storage may hide Download/ from a direct File check on modern
      *  Android; the manual document picker below is the reliable fallback. */
     private boolean maybeAutoImportDownloadCache() {
-        if (cacheImporting || importer != null || saveProfileBusy)
+        if (cacheImporting || importer != null || saveProfileBusy
+                || updateBusy)
             return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         if (dirSize(new File(userDir(this), "dxvk269_cache")) > 0L) return false;
@@ -1648,6 +1686,7 @@ public class Launcher extends Activity {
     }
 
     private void pickCacheZip() {
+        if (blockIfUpdateBusy()) return;
         if (cacheImporting || importer != null || saveProfileBusy) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1682,6 +1721,7 @@ public class Launcher extends Activity {
     }
 
     private void confirmAndImportCache(Uri uri) {
+        if (blockIfUpdateBusy()) return;
         if (saveProfileBusy) {
             status.setText(R.string.save_profile_busy);
             return;
@@ -1717,6 +1757,7 @@ public class Launcher extends Activity {
      *  a manually picked file. Confirmation happens up front so a 283 MB
      *  download is never wasted on a cache the user does not want replaced. */
     private void confirmAndDownloadCache() {
+        if (blockIfUpdateBusy()) return;
         if (cacheImporting || importer != null || saveProfileBusy) return;
         long existing = optimizedCacheBytes();
         String message = existing > 0L
@@ -1734,6 +1775,7 @@ public class Launcher extends Activity {
     }
 
     private void startCacheDownload(boolean overwriteConfirmed) {
+        if (blockIfUpdateBusy()) return;
         if (cacheImporting || importer != null) return;
         if (saveProfileBusy) {
             status.setText(R.string.save_profile_busy);
@@ -2289,6 +2331,11 @@ public class Launcher extends Activity {
 
     private void startCacheImport(CacheSource source, boolean overwriteConfirmed,
                                   String autoSignature, boolean preserveHotDxvk) {
+        // Central inverse guard (confirm dialogs can outlive
+        // the tap that opened them). Auto paths pre-check
+        // updateBusy silently in maybeAutoImport*, so this
+        // status only reaches manual flows.
+        if (blockIfUpdateBusy()) return;
         if (cacheImporting || importer != null) return;
         // Central gate: picker/confirm dialogs can outlive the moment
         // a profile ensure/switch starts; the pre-import backup reads
@@ -4343,7 +4390,10 @@ public class Launcher extends Activity {
         cancelBtn.setText(R.string.btn_cancel);
         cancelBtn.setVisibility(View.GONE);
         cancelBtn.setOnClickListener(v -> {
-            if (cacheImporting) {
+            if (updateDownloading && appUpdater != null) {
+                appUpdater.cancel();
+            }
+            else if (cacheImporting) {
                 cacheImportCancel = true;
                 HttpURLConnection conn = cacheDownloadConnection;
                 if (conn != null) conn.disconnect();
@@ -4487,6 +4537,13 @@ public class Launcher extends Activity {
             String cur = p.getString(PREF_SHADER_THREADS, "3");
             String next = "3".equals(cur) ? "2" : "2".equals(cur) ? "4" : "3";
             p.edit().putString(PREF_SHADER_THREADS, next).apply();
+            updateSettingButtons();
+        });
+        shaderWarmupBtn = new Button(this);
+        shaderWarmupBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_SHADER_WARMUP,
+                    !p.getBoolean(PREF_SHADER_WARMUP, true)).apply();
             updateSettingButtons();
         });
         aspectBtn = new Button(this);
@@ -5198,7 +5255,25 @@ public class Launcher extends Activity {
             } catch (Exception ignored) { }
         });
         repoSettingsRow.addView(repoBtn,
-                new LinearLayout.LayoutParams(0, dp(34), 1.4f));
+                new LinearLayout.LayoutParams(0, dp(34), 1.1f));
+        // In-app updater button in the same slim row as the repo
+        // and settings buttons (same card-glass style/height);
+        // 42 settings, background and music-only are untouched.
+        updateBtn = new Button(this);
+        updateBtn.setAllCaps(false);
+        updateBtn.setSingleLine(true);
+        updateBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        updateBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        updateBtn.setPadding(dp(14), 0, dp(14), 0);
+        updateBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        updateBtn.setTextColor(COL_TEXT);
+        updateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        updateBtn.setText(R.string.btn_check_update);
+        updateBtn.setOnClickListener(v -> onUpdateButtonTap());
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(
+                0, dp(34), 1.1f);
+        updateLp.leftMargin = dp(8);
+        repoSettingsRow.addView(updateBtn, updateLp);
         heroSettingsBtn = new Button(this);
         heroSettingsBtn.setText(twoLineText("≡  "
                         + getString(R.string.hero_advanced_settings),
@@ -5497,6 +5572,11 @@ public class Launcher extends Activity {
             page.setOrientation(LinearLayout.VERTICAL);
             page.setPadding(0, dp(2), 0, dp(8));
             pageScroll.addView(page);
+            // Only the first settings page starts visible; the
+            // others are GONE before entering the FrameLayout
+            // host, so pages can never stack ("tela atras da
+            // outra") even if selectSettingsTab runs late.
+            pageScroll.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
             pageHost.addView(pageScroll, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
@@ -5533,6 +5613,7 @@ public class Launcher extends Activity {
         // Performance
         addSettingRow(pages[1], cpuBtn, R.string.caption_cpu_cores);
         addSettingRow(pages[1], shaderBtn, R.string.caption_shader_threads);
+        addSettingRow(pages[1], shaderWarmupBtn, R.string.caption_shader_warmup);
         addSettingRow(pages[1], thermalBtn, R.string.caption_thermal_adaptive);
         addSettingRow(pages[1], topoAdaptBtn, R.string.caption_topo_adapt);
         addSettingRow(pages[1], turboBtn, R.string.caption_turbo);
@@ -5655,6 +5736,10 @@ public class Launcher extends Activity {
         if (b != null && b.getBoolean(STATE_PANEL_OPEN, false)) {
             selectSettingsTab(b.getInt(STATE_SETTINGS_TAB, 0));
             advancedPanel.setVisibility(View.VISIBLE);
+        } else {
+            // Home is the only screen at startup: the settings
+            // sheet starts GONE (never layered over the hero).
+            advancedPanel.setVisibility(View.GONE);
         }
 
         setContentView(root);
@@ -5677,6 +5762,23 @@ public class Launcher extends Activity {
                 else startGame();
             }
         }
+        maybeAutoCheckForUpdate();
+        runShaderWarmupPass();
+    }
+
+    /** Background inventory/backup/restore of the DXVK recorded
+     *  shader/pipeline combinations (ShaderWarmup). Never blocks
+     *  PLAY; throttled so onResume returns do not churn I/O. */
+    private long lastShaderWarmupPassMs;
+    private void runShaderWarmupPass() {
+        if (!getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(PREF_SHADER_WARMUP, true)) return;
+        long now = System.currentTimeMillis();
+        if (now - lastShaderWarmupPassMs < 60_000) return;
+        lastShaderWarmupPassMs = now;
+        final File user = userDir(this);
+        new Thread(() -> ShaderWarmup.runPass(user),
+                "shader-warmup").start();
     }
 
     /** GameHub-style settings row: full-width card in the hero
@@ -5783,7 +5885,10 @@ public class Launcher extends Activity {
     }
 
     private void selectSettingsTab(int idx) {
-        if (settingsPages == null || navBtns == null) return;
+        // Page visibility must not depend on the sidebar buttons
+        // existing yet: an early return here once left every
+        // page VISIBLE stacked in the FrameLayout host.
+        if (settingsPages == null) return;
         idx = Math.max(0, Math.min(settingsPages.length - 1, idx));
         selectedSettingsTab = idx;
         for (int i = 0; i < settingsPages.length; i++) {
@@ -5794,7 +5899,7 @@ public class Launcher extends Activity {
                 R.string.settings_tab_performance,
                 R.string.nav_driver, R.string.settings_tab_data,
                 R.string.settings_tab_tools, R.string.nav_quick };
-        for (int i = 0; i < navBtns.length && i < panelNavRes.length; i++) {
+        for (int i = 0; navBtns != null && i < navBtns.length && i < panelNavRes.length; i++) {
             // Page idx is area idx+2, so nav row idx+1 is selected;
             // 01 Inicio is never selected inside the panel.
             styleNavButton(navBtns[i], i + 1, panelNavRes[i], i == idx + 1);
@@ -5853,6 +5958,14 @@ public class Launcher extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (appUpdater != null) {
+            // Cancel any download and drop UI callbacks; a
+            // committed install session keeps its receiver on the
+            // application context until its terminal status.
+            appUpdater.cancel();
+            appUpdater.detach();
+            appUpdater = null;
+        }
         if (videoBackground != null) {
             videoBackground.release();
             videoBackground = null;
@@ -5972,6 +6085,12 @@ public class Launcher extends Activity {
 
     @Override protected void onPause() {
         launcherResumed = false;
+        // Foreground gate: no update commit/prompt/dialog while
+        // paused (game, background, settings, system prompt).
+        // A verified install defers until the foreground
+        // onResume releases it; a download keeps running and
+        // defers at the gate if it finishes meanwhile.
+        if (appUpdater != null) appUpdater.holdInstall();
         ui.removeCallbacks(autoBackupTick);
         if (launchingGame) gameLaunchPaused = true;
         if (videoBackground != null) videoBackground.setWanted(false);
@@ -5995,6 +6114,7 @@ public class Launcher extends Activity {
         // between) clears the launch state.
         boolean launchBlip = launchingGame && !gameLaunchPaused;
         boolean returnedFromGame = launchingGame && gameLaunchPaused;
+        if (returnedFromGame) runShaderWarmupPass();
         if (returnedFromGame) {
             launchingGame = false;
             gameLaunchPaused = false;
@@ -6031,6 +6151,44 @@ public class Launcher extends Activity {
         updateSettingButtons();
         if (play != null && importer == null) refresh();
         showDriverFailureWarning();
+        // Foreground again (not the autostart blip): surface
+        // any update status/dialog that arrived while paused
+        // (e.g. download cancelled by PLAY, shown clearly now
+        // that the game returned), then release the install
+        // gate so a deferred verified install commits here --
+        // in the foreground, never under the game. Release
+        // also reopens the gate for the permission-resume
+        // install below.
+        if (!launchBlip && !isFinishing() && !isDestroyed()) {
+            if (pendingUpdateStatus != null) {
+                if (!cacheImporting && importer == null
+                        && status != null)
+                    status.setText(pendingUpdateStatus);
+                pendingUpdateStatus = null;
+            }
+            if (pendingUpdateDialog != UPDATE_DIALOG_NONE) {
+                int dialog = pendingUpdateDialog;
+                pendingUpdateDialog = UPDATE_DIALOG_NONE;
+                if (dialog == UPDATE_DIALOG_PERMISSION)
+                    showUpdatePermissionDialog();
+                else
+                    showUpdateSignatureDialog();
+            }
+            if (appUpdater != null) appUpdater.releaseInstall();
+        }
+        // Returning from the "install unknown apps" settings
+        // screen: resume the pending install (the verified APK is
+        // already cached, so this does not re-download), or say
+        // plainly that the permission was not granted.
+        if (pendingInstallAfterPermission && !launchBlip) {
+            pendingInstallAfterPermission = false;
+            if (pendingUpdate != null && appUpdater != null
+                    && appUpdater.canInstallPackages()) {
+                startUpdateDownloadAndInstall();
+            } else if (status != null) {
+                status.setText(R.string.status_update_permission_denied);
+            }
+        }
     }
 
     private void refresh() {
@@ -6074,7 +6232,9 @@ public class Launcher extends Activity {
         List<File> packSearch = new ArrayList<>(allObbDirs(this));
         packSearch.add(GameImporter.HUB_FALLBACK);
         File pack = ok ? null : GameImporter.findPack(packSearch);
-        if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
+        // updateBusy owns status/bar/cancelBtn; the pack is
+        // picked up by a later refresh once the update ends.
+        if (pack != null && importer == null && !updateBusy) { unpack(pack, pack::delete); return; }
         // Degraded (state null, no journal) still plays: the live
         // saves were never touched by the failed adoption/migration.
         play.setEnabled(ok && !saveProfileBusy && !manualBackupRunning
@@ -6090,17 +6250,363 @@ public class Launcher extends Activity {
         }
     }
 
+    // ------------------------------------------------ in-app updater
+
+    private AppUpdater updater() {
+        if (appUpdater == null) appUpdater = new AppUpdater(this);
+        return appUpdater;
+    }
+
+    /** Inverse UI guard: while an update check/download/install
+     *  owns status/bar/cancelBtn, the import, cache and picker
+     *  entries sharing that row must not start over it. Returns
+     *  true (with a clear status) when the caller must abort.
+     *  Buttons are also disabled for the duration (see
+     *  applyUpdateBusyUi/finishUpdateUi/setBusy); this guard
+     *  covers auto paths, confirm dialogs and picker results
+     *  that can outlive the tap that opened them. */
+    private boolean blockIfUpdateBusy() {
+        if (!updateBusy) return false;
+        if (status != null)
+            status.setText(R.string.status_update_busy_other);
+        return true;
+    }
+
+    /** Disables/re-enables the import/cache/picker buttons to
+     *  match updateBusy (and any cache/import already running,
+     *  whose own completion re-enables via setBusy). PLAY is
+     *  deliberately untouched. */
+    private void applyUpdateBusyUi() {
+        boolean enabled = !updateBusy && !cacheImporting
+                && importer == null;
+        if (importBtn != null) importBtn.setEnabled(enabled);
+        if (packBtn != null) packBtn.setEnabled(enabled);
+        if (importDrvBtn != null) importDrvBtn.setEnabled(enabled);
+        if (importCacheBtn != null)
+            importCacheBtn.setEnabled(enabled && !saveProfileBusy);
+        if (downloadCacheBtn != null)
+            downloadCacheBtn.setEnabled(enabled && !saveProfileBusy);
+    }
+
+    /** Update status that must survive refresh() on return:
+     *  shown immediately when resumed in the foreground,
+     *  otherwise stashed for the next foreground onResume
+     *  (download cancelled by PLAY, install result behind the
+     *  system prompt, update found while in game). */
+    private void setUpdateStatus(CharSequence text) {
+        if (launcherResumed && !launchingGame) {
+            pendingUpdateStatus = null;
+            if (status != null) status.setText(text);
+        } else {
+            pendingUpdateStatus = text;
+        }
+    }
+
+    /** Dialogs only on a resumed, non-finishing Activity that
+     *  is not launching the game; otherwise stash for the
+     *  next foreground onResume. */
+    private boolean canShowUpdateDialog() {
+        return launcherResumed && !launchingGame
+                && !isFinishing() && !isDestroyed();
+    }
+
+    private void showUpdatePermissionDialog() {
+        if (!canShowUpdateDialog()) {
+            pendingUpdateDialog = UPDATE_DIALOG_PERMISSION;
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.status_update_permission_title)
+                .setMessage(R.string.status_update_permission_message)
+                .setPositiveButton(R.string.status_update_permission_button,
+                        (d, w) -> {
+                            pendingInstallAfterPermission = true;
+                            try {
+                                startActivity(new Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:" + getPackageName())));
+                            } catch (Exception e) {
+                                pendingInstallAfterPermission = false;
+                                if (status != null) status.setText(
+                                        R.string.status_update_permission_denied);
+                            }
+                        })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showUpdateSignatureDialog() {
+        if (!canShowUpdateDialog()) {
+            pendingUpdateDialog = UPDATE_DIALOG_SIGNATURE;
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.btn_check_update)
+                .setMessage(R.string.err_update_signature_mismatch)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
+    /** Silent auto-check on open, throttled to once per 6h.
+     *  Never downloads, never blocks PLAY, errors stay silent. */
+    private void maybeAutoCheckForUpdate() {
+        if (updateBusy || launchingGame || pendingAutostart
+                || cacheImporting || importer != null) return;
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        long last = p.getLong(PREF_UPDATE_LAST_CHECK_MS, 0L);
+        if (System.currentTimeMillis() - last < 6L * 60L * 60L * 1000L) return;
+        checkForUpdate(false);
+    }
+
+    private void onUpdateButtonTap() {
+        if (updateBusy) return;
+        // The status/bar/cancel row is shared with cache import;
+        // do not run two heavy downloads over the same UI.
+        if (cacheImporting || importer != null) {
+            if (status != null)
+                status.setText(R.string.status_update_busy_other);
+            return;
+        }
+        if (pendingUpdate != null) {
+            // Known update: this tap is the explicit go-ahead to
+            // download and install over the top (data kept).
+            startUpdateDownloadAndInstall();
+        } else {
+            checkForUpdate(true);
+        }
+    }
+
+    private void checkForUpdate(boolean manual) {
+        if (updateBusy) return;
+        updateBusy = true;
+        if (updateBtn != null) updateBtn.setEnabled(false);
+        applyUpdateBusyUi();
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putLong(PREF_UPDATE_LAST_CHECK_MS, System.currentTimeMillis())
+                .apply();
+        if (manual && status != null) status.setText(R.string.status_update_checking);
+        updater().checkForUpdate(new AppUpdater.CheckCallback() {
+            @Override public void onResult(AppUpdater.CheckResult result) {
+                finishUpdateUi();
+                if (result.updateAvailable) {
+                    pendingUpdate = result.latest;
+                    if (updateBtn != null) updateBtn.setText(getString(
+                            R.string.btn_update_available,
+                            result.latest.versionName));
+                    setUpdateStatus(getString(
+                            R.string.status_update_available,
+                            result.latest.versionName));
+                } else {
+                    pendingUpdate = null;
+                    if (updateBtn != null)
+                        updateBtn.setText(R.string.btn_check_update);
+                    if (manual) setUpdateStatus(getString(
+                            R.string.status_update_up_to_date,
+                            BuildConfig.VERSION_NAME));
+                }
+            }
+
+            @Override public void onError(AppUpdater.UpdateException error) {
+                finishUpdateUi();
+                Log.w("RE7Recomp", "[updater] check failed: "
+                        + error.kind + " " + error.getMessage());
+                if (manual) setUpdateStatus(updateErrorText(error));
+            }
+        });
+    }
+
+    private void startUpdateDownloadAndInstall() {
+        if (updateBusy || pendingUpdate == null) return;
+        // Permission-resume path reaches here directly, without
+        // onUpdateButtonTap's guard: never overlap an import.
+        if (cacheImporting || importer != null) {
+            if (status != null)
+                status.setText(R.string.status_update_busy_other);
+            return;
+        }
+        updateBusy = true;
+        updateDownloading = true;
+        updateInstallPhase = true;
+        if (updateBtn != null) updateBtn.setEnabled(false);
+        applyUpdateBusyUi();
+        if (bar != null) {
+            bar.setIndeterminate(false);
+            bar.setProgress(0);
+            bar.setVisibility(View.VISIBLE);
+        }
+        if (cancelBtn != null) cancelBtn.setVisibility(View.VISIBLE);
+        updater().downloadAndInstall(pendingUpdate,
+                new AppUpdater.InstallCallback() {
+            @Override public void onDownloadProgress(long done, long total) {
+                int pct = total > 0 ? (int) (done * 100 / total) : 0;
+                if (bar != null && total > 0)
+                    bar.setProgress((int) (done * 1000 / total));
+                if (status != null) status.setText(getString(
+                        R.string.status_update_downloading,
+                        pct, done / 1e6));
+            }
+
+            @Override public void onVerifying() {
+                updateDownloading = false;
+                if (cancelBtn != null && !cacheImporting && importer == null)
+                    cancelBtn.setVisibility(View.GONE);
+                if (bar != null) bar.setIndeterminate(true);
+                setUpdateStatus(getString(
+                        R.string.status_update_verifying));
+            }
+
+            @Override public void onInstallDeferred() {
+                // Verified, but PLAY/background won: commit is
+                // deferred until the foreground onResume
+                // releases it. updateBusy stays true (import
+                // entries stay blocked, update button disabled)
+                // and the status is stashed for the return.
+                updateDownloading = false;
+                if (cancelBtn != null && !cacheImporting && importer == null)
+                    cancelBtn.setVisibility(View.GONE);
+                if (bar != null) {
+                    bar.setIndeterminate(false);
+                    if (!cacheImporting && importer == null)
+                        bar.setVisibility(View.GONE);
+                }
+                setUpdateStatus(getString(
+                        R.string.status_update_deferred));
+            }
+
+            @Override public void onInstalling() {
+                if (bar != null) {
+                    bar.setIndeterminate(true);
+                    bar.setVisibility(View.VISIBLE);
+                }
+                setUpdateStatus(getString(
+                        R.string.status_update_installing));
+            }
+
+            @Override public void onPermissionNeeded() {
+                finishUpdateUi();
+                // Dialog only on a resumed Activity; if PLAY or
+                // backgrounding raced the callback, it is
+                // stashed and shown on the foreground return.
+                showUpdatePermissionDialog();
+            }
+
+            @Override public void onPendingUserAction() {
+                if (bar != null) {
+                    bar.setIndeterminate(false);
+                    bar.setVisibility(View.GONE);
+                }
+                setUpdateStatus(getString(
+                        R.string.status_update_install_confirm));
+            }
+
+            @Override public void onSuccess() {
+                pendingUpdate = null;
+                if (updateBtn != null)
+                    updateBtn.setText(R.string.btn_check_update);
+                finishUpdateUi();
+                setUpdateStatus(getString(
+                        R.string.status_update_installed));
+            }
+
+            @Override public void onError(AppUpdater.UpdateException error) {
+                Log.w("RE7Recomp", "[updater] install failed: "
+                        + error.kind + " " + error.getMessage());
+                // A wrong/signature-mismatched/not-newer APK will
+                // never become installable by retrying the same
+                // download; reset to a fresh check.
+                if (error.kind == AppUpdater.ErrorKind.SIGNATURE_MISMATCH
+                        || error.kind == AppUpdater.ErrorKind.PACKAGE_MISMATCH
+                        || error.kind == AppUpdater.ErrorKind.VERSION_NOT_NEWER
+                        || error.kind == AppUpdater.ErrorKind.INVALID_APK) {
+                    pendingUpdate = null;
+                    if (updateBtn != null)
+                        updateBtn.setText(R.string.btn_check_update);
+                }
+                finishUpdateUi();
+                // Stashed when paused (e.g. PLAY cancelled the
+                // download): shown clearly on the return.
+                setUpdateStatus(error.kind == AppUpdater.ErrorKind.CANCELLED
+                        ? getString(R.string.status_update_cancelled)
+                        : updateErrorText(error));
+                // The status pill is single-line/ellipsized; the
+                // signature-mismatch explanation (one-time key
+                // change, backup + manual reinstall) must be
+                // readable in full, so it also gets a dialog --
+                // only on a resumed Activity, else on return.
+                if (error.kind == AppUpdater.ErrorKind.SIGNATURE_MISMATCH) {
+                    showUpdateSignatureDialog();
+                }
+            }
+        });
+    }
+
+    /** Ends update UI: re-enables the update button and the
+     *  import/cache/picker entries blocked by the inverse
+     *  guard, without touching PLAY state. */
+    private void finishUpdateUi() {
+        updateBusy = false;
+        updateDownloading = false;
+        updateInstallPhase = false;
+        if (updateBtn != null) updateBtn.setEnabled(true);
+        applyUpdateBusyUi();
+        if (bar != null) {
+            bar.setIndeterminate(false);
+            if (!cacheImporting && importer == null)
+                bar.setVisibility(View.GONE);
+        }
+        if (cancelBtn != null && !cacheImporting && importer == null)
+            cancelBtn.setVisibility(View.GONE);
+    }
+
+    private String updateErrorText(AppUpdater.UpdateException e) {
+        switch (e.kind) {
+            case NETWORK: return getString(R.string.err_update_network);
+            case RATE_LIMIT: return getString(R.string.err_update_rate_limit);
+            case NOT_FOUND: return getString(R.string.err_update_not_found);
+            case HTTP: return getString(R.string.err_update_http, e.httpCode);
+            case NO_APK: return getString(R.string.err_update_no_apk);
+            case NO_VERSION: return getString(R.string.err_update_no_version);
+            case BAD_RESPONSE: return getString(R.string.err_update_bad_response);
+            case DOWNLOAD: return getString(R.string.err_update_download);
+            case DIGEST_MISMATCH:
+            case SIZE_MISMATCH: return getString(R.string.err_update_digest);
+            case INVALID_APK: return getString(R.string.err_update_invalid_apk);
+            case PACKAGE_MISMATCH:
+                return getString(R.string.err_update_package_mismatch);
+            case SIGNATURE_MISMATCH:
+                return getString(R.string.err_update_signature_mismatch);
+            case VERSION_NOT_NEWER:
+                return getString(R.string.err_update_not_newer);
+            case PERMISSION:
+                return getString(R.string.status_update_permission_denied);
+            case INSTALL:
+                return getString(R.string.err_update_install_failed,
+                        String.valueOf(e.getMessage()));
+            case CANCELLED: return getString(R.string.status_update_cancelled);
+            default:
+                return getString(R.string.err_update_generic,
+                        String.valueOf(e.getMessage()));
+        }
+    }
+
     private void setBusy(boolean busy) {
         play.setEnabled(!busy && !cacheImporting && !saveProfileBusy
                 && saveProfileReady && !saveProfileBlocking
                 && !manualBackupRunning && !cutsceneConverting
                 && GameImporter.installed(gameDir(this)));
-        importBtn.setEnabled(!busy);
-        packBtn.setEnabled(!busy);
-        if (heroFilesBtn != null) heroFilesBtn.setEnabled(!busy);
-        if (heroPackBtn != null) heroPackBtn.setEnabled(!busy);
+        // Inverse guard: an update in flight keeps the
+        // import/cache/picker entries disabled even when an
+        // unrelated completion calls setBusy(false) (e.g.
+        // save-profile ensure on the return onResume).
+        importBtn.setEnabled(!busy && !updateBusy);
+        packBtn.setEnabled(!busy && !updateBusy);
+        if (heroFilesBtn != null) heroFilesBtn.setEnabled(!busy && !updateBusy);
+        if (heroPackBtn != null) heroPackBtn.setEnabled(!busy && !updateBusy);
+        if (importDrvBtn != null)
+            importDrvBtn.setEnabled(!busy && !updateBusy);
         if (importCacheBtn != null)
-            importCacheBtn.setEnabled(!busy && !saveProfileBusy);
+            importCacheBtn.setEnabled(!busy && !updateBusy
+                    && !saveProfileBusy);
         if (backupSavesBtn != null)
             backupSavesBtn.setEnabled(!busy && !saveProfileBusy
                     && !manualBackupRunning);
@@ -6108,9 +6614,11 @@ public class Launcher extends Activity {
         if (launchNowBtn != null) launchNowBtn.setEnabled(!busy);
         if (launchWaitBtn != null) launchWaitBtn.setEnabled(!busy);
         if (downloadCacheBtn != null)
-            downloadCacheBtn.setEnabled(!busy && !saveProfileBusy);
+            downloadCacheBtn.setEnabled(!busy && !updateBusy
+                    && !saveProfileBusy);
         if (convertCutscenesBtn != null)
-            convertCutscenesBtn.setEnabled(!busy && !cutsceneConverting);
+            convertCutscenesBtn.setEnabled(!busy && !cutsceneConverting
+                    && !updateBusy);
         // Cancel stays visible/reachable while converting, even
         // when setBusy runs on a recreated Activity; it only
         // disables once a cancel is already requested.
@@ -6122,12 +6630,17 @@ public class Launcher extends Activity {
         } else {
             updateJitCacheButton();
         }
-        cancelBtn.setVisibility(busy ? View.VISIBLE : View.GONE);
-        bar.setVisibility(busy ? View.VISIBLE : View.GONE);
+        // Shared row: setBusy(false) from an unrelated
+        // completion must not hide the update's bar/cancel.
+        cancelBtn.setVisibility(busy || updateDownloading
+                ? View.VISIBLE : View.GONE);
+        bar.setVisibility(busy || updateInstallPhase
+                ? View.VISIBLE : View.GONE);
         updateSaveProfileUi();
     }
 
     private void unpack(File pack, Runnable afterwards) {
+        if (blockIfUpdateBusy()) return;
         setBusy(true);
         File dest = bestImportDir(this);
         importer = new GameImporter(this, dest, (file, done, total, bps) -> ui.post(() -> {
@@ -6205,71 +6718,110 @@ public class Launcher extends Activity {
                     saveProfileError != null ? saveProfileError : "?"));
             return;
         }
-        // PLAY wins over a background auto backup: cancel it
-        // cooperatively (per entry/block, before rename) so the
-        // game gets no backup I/O competition. It publishes and
-        // prunes nothing and records no prefs. A pre-import backup
-        // has no token and is unaffected (PLAY is also blocked
-        // above while an import runs).
-        AutoBackup.Cancellation backupCancel = autoBackupCancellation;
-        if (backupCancel != null) backupCancel.cancel();
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        Intent i = new Intent(this, Re7Activity.class);
-        i.putExtra("game_dir", gameDir(this).getAbsolutePath());
-        i.putExtra("user_dir", userDir(this).getAbsolutePath());
-        i.putExtra("save_dir", saveDir(this).getAbsolutePath());
-        i.putExtra("res_mode", p.getString(PREF_RES, defaultRes()));
-        i.putExtra("gfx_preset", p.getString(PREF_PRESET, defaultPreset()));
-        i.putExtra("fps_cap", FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())));
-        i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
-        i.putExtra("fps_hud", p.getBoolean(PREF_FPS_HUD, false));
-        i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
-        i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, false));
-        i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
-        i.putExtra("jit_precompile", p.getBoolean(PREF_JIT_PRECOMPILE, true));
-        i.putExtra("jit_precompile_all", p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false));
-        i.putExtra("jit_precompile_wait", p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false));
-        i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
-        i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
-        i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "3"));
-        i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));
-        i.putExtra("interlaced_mode", p.getString(PREF_INTERLACED, "auto"));
-        i.putExtra("gpu_prof", p.getBoolean(PREF_GPU_PROF, false));
-        i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
-        i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
-        i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
-        String overrideDxvk = normalizeIntent(getIntent()).getStringExtra("dxvk_ver");
-        i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "3.2.1"));
-        i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
-        i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB));
-        i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
-        i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));
-        VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
-        if (cd != null) {
-            i.putExtra("vk_driver", "custom");
-            i.putExtra("vk_dir", cd.dirPath);
-            i.putExtra("vk_lib", cd.libName);
-            i.putExtra("vk_name", cd.name);
-        } else {
-            i.putExtra("vk_driver", p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+        // Update vs PLAY: never install (or prompt) with the
+        // :game process running. A download in flight is
+        // cancelled (PLAY wins; the cancelled status is
+        // stashed and shown clearly on the return onResume,
+        // and a fully downloaded cached APK is reused on the
+        // next tap). A downloaded/verified update awaiting
+        // install is deferred: the gate holds the commit
+        // until the foreground return onResume releases it.
+        // Only a session already committed (system prompt up
+        // or imminent) makes PLAY wait -- starting the game
+        // then would put the prompt/install over it.
+        if (appUpdater != null) {
+            // Hold/cancel FIRST (serialized with the commit on
+            // the updater's gate lock), then check committed:
+            // the reverse order would let a commit slip
+            // between the check and the hold.
+            if (updateDownloading) appUpdater.cancelForGameStart();
+            else appUpdater.holdInstall();
+            if (appUpdater.isInstallCommitted()) {
+                // Prompt up/imminent and the launcher stays in
+                // the foreground (no onPause/onResume pair is
+                // coming): reopen the gate, PLAY waits here.
+                appUpdater.releaseInstall();
+                status.setText(R.string.status_update_install_confirm);
+                return;
+            }
         }
-        // Backdrop video and ambient audio stop before the game
-        // takes the screen; the return onResume restarts them.
-        launchingGame = true;
-        gameLaunchPaused = false;
-        if (videoBackground != null) videoBackground.setWanted(false);
-        updateHeroAnimation();
-        if (ambientAudio != null) ambientAudio.stop();
+        // The gate is held from here on: any exception
+        // before the game is actually launched must reopen
+        // it (catch below), or a deferred install would be
+        // held forever with the launcher in the foreground.
         try {
+            // PLAY wins over a background auto backup: cancel it
+            // cooperatively (per entry/block, before rename) so the
+            // game gets no backup I/O competition. It publishes and
+            // prunes nothing and records no prefs. A pre-import backup
+            // has no token and is unaffected (PLAY is also blocked
+            // above while an import runs).
+            AutoBackup.Cancellation backupCancel = autoBackupCancellation;
+            if (backupCancel != null) backupCancel.cancel();
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            Intent i = new Intent(this, Re7Activity.class);
+            i.putExtra("game_dir", gameDir(this).getAbsolutePath());
+            i.putExtra("user_dir", userDir(this).getAbsolutePath());
+            i.putExtra("save_dir", saveDir(this).getAbsolutePath());
+            i.putExtra("res_mode", p.getString(PREF_RES, defaultRes()));
+            i.putExtra("gfx_preset", p.getString(PREF_PRESET, defaultPreset()));
+            i.putExtra("fps_cap", FpsCap.normalize(p.getInt(PREF_FPS, defaultFps())));
+            i.putExtra("touch_mode", p.getString(PREF_TOUCH, "auto"));
+            i.putExtra("fps_hud", p.getBoolean(PREF_FPS_HUD, false));
+            i.putExtra("adreno_turbo", p.getBoolean(PREF_ADRENO_TURBO, false));
+            i.putExtra("perf_log", p.getBoolean(PREF_PERF_LOG, false));
+            i.putExtra("jit_compat", p.getBoolean(PREF_JIT_COMPAT, false));
+            i.putExtra("jit_precompile", p.getBoolean(PREF_JIT_PRECOMPILE, true));
+            i.putExtra("jit_precompile_all", p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false));
+            i.putExtra("jit_precompile_wait", p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false));
+            i.putExtra("res_idx_fix", p.getBoolean(PREF_RES_IDX_FIX, true));
+            i.putExtra("cpu_cores", p.getString(PREF_CPU_CORES, "auto"));
+            i.putExtra("shader_threads", p.getString(PREF_SHADER_THREADS, "3"));
+            i.putExtra("shader_warmup", p.getBoolean(PREF_SHADER_WARMUP, true));
+            i.putExtra("aspect_mode", p.getString(PREF_ASPECT, "full"));
+            i.putExtra("interlaced_mode", p.getString(PREF_INTERLACED, "auto"));
+            i.putExtra("gpu_prof", p.getBoolean(PREF_GPU_PROF, false));
+            i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
+            i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
+            i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
+            String overrideDxvk = normalizeIntent(getIntent()).getStringExtra("dxvk_ver");
+            i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "3.2.1"));
+            i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
+            i.putExtra("vram_mb", p.getString(PREF_VRAM_MB, MaliPreset.VRAM_MB));
+            i.putExtra("rumble_mode", p.getInt(PREF_RUMBLE, 3));
+            i.putExtra("mouse_sens", p.getFloat(PREF_MOUSE_SENS, 1.0f));
+            VulkanDriverManager.CustomDriver cd = VulkanDriverManager.findSelected(this, p);
+            if (cd != null) {
+                i.putExtra("vk_driver", "custom");
+                i.putExtra("vk_dir", cd.dirPath);
+                i.putExtra("vk_lib", cd.libName);
+                i.putExtra("vk_name", cd.name);
+            } else {
+                i.putExtra("vk_driver", p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto"));
+            }
+            // Backdrop video and ambient audio stop before the game
+            // takes the screen; the return onResume restarts them.
+            launchingGame = true;
+            gameLaunchPaused = false;
+            if (videoBackground != null) videoBackground.setWanted(false);
+            updateHeroAnimation();
+            if (ambientAudio != null) ambientAudio.stop();
             startActivity(i);
         } catch (RuntimeException e) {
             launchingGame = false;
+            // Game never launched (exception after the
+            // install gate was held above, startActivity
+            // included) and no onPause/onResume pair is
+            // coming: reopen the install gate here so a
+            // deferred update is not held forever.
+            if (appUpdater != null) appUpdater.releaseInstall();
             updateHeroAnimation();
             throw e;
         }
     }
 
     private void pickPack() {
+        if (blockIfUpdateBusy()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -6278,6 +6830,7 @@ public class Launcher extends Activity {
     }
 
     private void pickDriver() {
+        if (blockIfUpdateBusy()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -6285,6 +6838,7 @@ public class Launcher extends Activity {
     }
 
     private void pickFolder() {
+        if (blockIfUpdateBusy()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         startActivityForResult(i, PICK_FOLDER);
     }
@@ -6343,6 +6897,7 @@ public class Launcher extends Activity {
             return;
         }
         if (req == PICK_DRIVER && res == RESULT_OK && data != null && data.getData() != null) {
+            if (blockIfUpdateBusy()) return;
             Uri uri = data.getData();
             new Thread(() -> {
                 try {
@@ -6360,6 +6915,7 @@ public class Launcher extends Activity {
             return;
         }
         if (req == PICK_PACK && res == RESULT_OK && data != null && data.getData() != null) {
+            if (blockIfUpdateBusy()) return;
             Uri doc = data.getData();
             try {
                 packFd = getContentResolver().openFileDescriptor(doc, "r");
@@ -6373,6 +6929,7 @@ public class Launcher extends Activity {
             return;
         }
         if (req != PICK_FOLDER || res != RESULT_OK || data == null || data.getData() == null) return;
+        if (blockIfUpdateBusy()) return;
         Uri tree = data.getData();
         setBusy(true);
         File dest = bestImportDir(this);

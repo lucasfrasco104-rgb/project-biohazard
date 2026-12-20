@@ -7,6 +7,12 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Only for the explicit "Download Optimized Cache" button (Google Drive). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- In-app updater (AppUpdater): install the downloaded public
+         release APK over the top via PackageInstaller. The user
+         still grants "install unknown apps" for this app once in
+         system settings; nothing installs without that + the
+         system confirmation prompt. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- allowNativeHeapPointerTagging=false: guest x86-64 code treats pointers as plain 64-bit integers. -->
     <application
         android:label="@string/app_name"

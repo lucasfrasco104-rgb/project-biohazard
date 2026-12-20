@@ -1697,6 +1697,41 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  : is_dxvk_262 ? "dxvk262_cache" : "dxvk1103_cache");
         mkdirs(cdir);
         setenv("DXVK_STATE_CACHE_PATH", cdir, 1);
+        /* Profile-guided shader warmup (owner request
+         * 2026-12-19): the combinations recorded while playing
+         * live in this per-backend cache dir; DXVK's own
+         * state-cache workers precompile them in the background
+         * on this boot. No config/GPL/sampler change here --
+         * only an inventory log line proving what was recorded
+         * (the launcher keeps an atomic backup + inventory in
+         * ShaderWarmup.java). RE2_SHADER_WARMUP=0 silences the
+         * log and the launcher bookkeeping; DXVK caching itself
+         * is untouched either way. */
+        {
+            const char *warm = getenv("RE2_SHADER_WARMUP");
+            if (!warm || strcmp(warm, "0") != 0) {
+                DIR *d = opendir(cdir);
+                long long total = 0;
+                int nfiles = 0;
+                if (d) {
+                    struct dirent *e;
+                    while ((e = readdir(d)) != NULL) {
+                        char fp[1400];
+                        struct stat st;
+                        if (e->d_name[0] == '.') continue;
+                        snprintf(fp, sizeof fp, "%s/%s", cdir, e->d_name);
+                        if (stat(fp, &st) == 0 && S_ISREG(st.st_mode)
+                                && !strstr(e->d_name, ".warmup-bak")
+                                && !strstr(e->d_name, ".tmp")) {
+                            total += (long long)st.st_size;
+                            nfiles++;
+                        }
+                    }
+                    closedir(d);
+                }
+                w64_log("[shader-warmup] backend cache dir=%s files=%d bytes=%lld recorded combinations preserved; DXVK precompiles them in background this boot (no FPS promised)", cdir, nfiles, total);
+            }
+        }
         /* Upstream 3.2.1/3.1.1/3.2.0/3.1.0 shader cache env
          * (dxvk_shader_cache.cpp); same separate per-backend dir,
          * never mixed with dxvk269_cache or each other. */

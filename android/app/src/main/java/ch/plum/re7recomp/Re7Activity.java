@@ -292,6 +292,7 @@ public class Re7Activity extends SDLActivity {
         boolean resIdxFix = (in != null && in.hasExtra("res_idx_fix")) ? in.getBooleanExtra("res_idx_fix", true) : prefs.getBoolean(Launcher.PREF_RES_IDX_FIX, true);
         String cpuCores = (in != null && in.hasExtra("cpu_cores")) ? in.getStringExtra("cpu_cores") : prefs.getString(Launcher.PREF_CPU_CORES, "auto");
         String shaderThreads = (in != null && in.hasExtra("shader_threads")) ? in.getStringExtra("shader_threads") : prefs.getString(Launcher.PREF_SHADER_THREADS, "3");
+        boolean shaderWarmup = (in != null && in.hasExtra("shader_warmup")) ? in.getBooleanExtra("shader_warmup", true) : prefs.getBoolean(Launcher.PREF_SHADER_WARMUP, true);
         String aspectMode = (in != null && in.hasExtra("aspect_mode")) ? in.getStringExtra("aspect_mode") : prefs.getString(Launcher.PREF_ASPECT, "full");
         String interlacedMode = (in != null && in.hasExtra("interlaced_mode")) ? in.getStringExtra("interlaced_mode") : prefs.getString(Launcher.PREF_INTERLACED, "auto");
         boolean gpuProf = (in != null && in.hasExtra("gpu_prof")) ? in.getBooleanExtra("gpu_prof", false) : prefs.getBoolean(Launcher.PREF_GPU_PROF, false);
@@ -318,6 +319,7 @@ public class Re7Activity extends SDLActivity {
         nativeSetenv("DXVK_HUD", "");
         nativeSetenv("HP_FPS_HUD_ANDROID", fpsHud ? "1" : "0");
         nativeSetenv("RE2_ADRENO_TURBO", adrenoTurbo ? "1" : "0");
+        nativeSetenv("RE2_SHADER_WARMUP", shaderWarmup ? "1" : "0");
         nativeSetenv("W64_PROF", perfLog ? "1" : "0");
         // 0.4.4 JIT kill-switches: compat mode restores pre-0.4.4 behavior
         nativeSetenv("W64_JIT_FULL_RELOAD", jitCompat ? "1" : "0");

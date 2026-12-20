@@ -5,6 +5,18 @@
 #   Self-Build ARM64 AOT APK (with automatic Lazy-JIT fallback, from your own PC DX11 non-RT copy):
 #     ./build.sh --aot "/path/to/RE-Engine-2019-PC-Folder" [--caps 0|7] [--tso 3]
 #     ./build.sh "/path/to/RE-Engine-2019-PC-Folder"
+#
+# Signing (fixed release key): RE2_KEYSTORE is forwarded as-is
+# into the Docker container, where ONLY the repo is mounted
+# (at /w). A local keystore must therefore live INSIDE the
+# repo (e.g. work/release.keystore -- gitignored, never
+# commit it) and be passed by its container path:
+#   RE2_KEYSTORE=/w/work/release.keystore \
+#   RE2_KEYSTORE_PASSWORD=... RE2_KEY_ALIAS=... \
+#   RE2_KEY_PASSWORD=... ./build.sh --lazy
+# A host path outside the repo does not exist inside /w and
+# the build fails at the keystore check. Throwaway test APK:
+# RE2_ALLOW_EPHEMERAL_KEYSTORE=1 (see AUTO_UPDATE_REPORT.md).
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
 cd "$ROOT"
@@ -43,10 +55,13 @@ if [ "$MODE" = "lazy" ]; then
     -e JOBS="${JOBS:-}" \
     -e GITHUB_SHA="${GITHUB_SHA:-}" \
     -e FORCE="${FORCE:-}" \
+    -e CI="${CI:-}" \
+    -e GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
+    -e RE2_ALLOW_EPHEMERAL_KEYSTORE="${RE2_ALLOW_EPHEMERAL_KEYSTORE:-}" \
     -e RE2_KEYSTORE="${RE2_KEYSTORE:-}" \
-    -e RE2_KEYSTORE_PASSWORD="${RE2_KEYSTORE_PASSWORD:-}" \
+    -e RE2_KEYSTORE_PASSWORD \
     -e RE2_KEY_ALIAS="${RE2_KEY_ALIAS:-}" \
-    -e RE2_KEY_PASSWORD="${RE2_KEY_PASSWORD:-}" \
+    -e RE2_KEY_PASSWORD \
     "$IMAGE" sh tools/build.sh --lazy
 fi
 
@@ -64,8 +79,11 @@ exec docker run --rm -v "$ROOT:/w" -v "$MOUNT:/game:ro" -w /w \
   -e JOBS="${JOBS:-}" \
   -e GITHUB_SHA="${GITHUB_SHA:-}" \
   -e FORCE="${FORCE:-}" \
+  -e CI="${CI:-}" \
+  -e GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
+  -e RE2_ALLOW_EPHEMERAL_KEYSTORE="${RE2_ALLOW_EPHEMERAL_KEYSTORE:-}" \
   -e RE2_KEYSTORE="${RE2_KEYSTORE:-}" \
-  -e RE2_KEYSTORE_PASSWORD="${RE2_KEYSTORE_PASSWORD:-}" \
+  -e RE2_KEYSTORE_PASSWORD \
   -e RE2_KEY_ALIAS="${RE2_KEY_ALIAS:-}" \
-  -e RE2_KEY_PASSWORD="${RE2_KEY_PASSWORD:-}" \
+  -e RE2_KEY_PASSWORD \
   "$IMAGE" sh tools/build.sh --aot "$ARG" $EXTRA_AOT_ARGS

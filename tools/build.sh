@@ -26,6 +26,39 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Signing-key policy (fixed release key; see AUTO_UPDATE_REPORT.md):
+# an APK signed with a throwaway key can never update over the
+# previous install, so a missing keystore is fatal here, BEFORE
+# the long compile -- never silently generate an ephemeral key.
+# CI must provide RE2_KEYSTORE (+ password/alias env) from secrets.
+# A local build may opt into the old ephemeral key explicitly with
+# RE2_ALLOW_EPHEMERAL_KEYSTORE=1 (test APKs only; they will not
+# install over a fixed-key install).
+# Via the root ./build.sh (Docker), RE2_KEYSTORE is a path
+# INSIDE the container, where only the repo is mounted at /w:
+# keep the local keystore inside the repo (gitignored, e.g.
+# work/release.keystore) and pass RE2_KEYSTORE=/w/work/release.keystore.
+# A host path outside the repo is invisible inside /w.
+if [ -z "${RE2_KEYSTORE:-}" ]; then
+  if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "ERROR: CI build without RE2_KEYSTORE; refusing to sign with an ephemeral key." >&2
+    echo "Set the RE7_KEYSTORE_BASE64 / RE7_KEYSTORE_PASSWORD / RE7_KEY_ALIAS / RE7_KEY_PASSWORD secrets (see AUTO_UPDATE_REPORT.md)." >&2
+    exit 1
+  fi
+  if [ "${RE2_ALLOW_EPHEMERAL_KEYSTORE:-}" != "1" ]; then
+    echo "ERROR: RE2_KEYSTORE is not set; refusing to sign with an ephemeral key." >&2
+    echo "Point RE2_KEYSTORE (+ RE2_KEYSTORE_PASSWORD / RE2_KEY_ALIAS / RE2_KEY_PASSWORD) at the fixed release keystore," >&2
+    echo "or set RE2_ALLOW_EPHEMERAL_KEYSTORE=1 for a throwaway local test APK (it will not install over a fixed-key install)." >&2
+    exit 1
+  fi
+  echo "WARNING: RE2_ALLOW_EPHEMERAL_KEYSTORE=1 -- signing with a throwaway local key; this APK will not install over a fixed-key install."
+else
+  [ -f "$RE2_KEYSTORE" ] || { echo "ERROR: RE2_KEYSTORE file not found: $RE2_KEYSTORE (via ./build.sh Docker the repo is /w: keep the keystore inside the repo and pass e.g. RE2_KEYSTORE=/w/work/release.keystore)" >&2; exit 1; }
+  [ -n "${RE2_KEYSTORE_PASSWORD:-}" ] || { echo "ERROR: RE2_KEYSTORE_PASSWORD is empty" >&2; exit 1; }
+  [ -n "${RE2_KEY_ALIAS:-}" ] || { echo "ERROR: RE2_KEY_ALIAS is empty" >&2; exit 1; }
+  [ -n "${RE2_KEY_PASSWORD:-}" ] || { echo "ERROR: RE2_KEY_PASSWORD is empty" >&2; exit 1; }
+fi
+
 SDK=${ANDROID_SDK:-/sdk}
 NDK=${ANDROID_NDK:-$SDK/ndk/27.3.13750724}
 [ -d "$NDK" ] || NDK=$(ls -d "$SDK"/ndk/27.* 2>/dev/null | head -n1)
@@ -191,8 +224,12 @@ if [ ! -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ] || [ ! -f do
 fi
 
 echo "== 7/7 build, 16-KiB zipalign & v2+v3 sign APK (no v4 .idsig)"
-if [ -z "$RE2_KEYSTORE" ]; then
-  KS="$ROOT/work/release.keystore"
+# Only reachable with RE2_ALLOW_EPHEMERAL_KEYSTORE=1 (gate at top);
+# CI and normal local builds always sign with the fixed key.
+# Distinct path on purpose: the throwaway key must never reuse
+# or overwrite a fixed work/release.keystore sitting in the repo.
+if [ -z "${RE2_KEYSTORE:-}" ]; then
+  KS="$ROOT/work/ephemeral.keystore"
   mkdir -p "$ROOT/work"
   if [ ! -f "$KS" ]; then
     keytool -genkeypair -v -keystore "$KS" -storepass android -keypass android \
@@ -211,20 +248,29 @@ HASH=$(printf '%s' "${GITHUB_SHA:-}" | cut -c1-7)
 mkdir -p out
 RAW="android/app/build/outputs/apk/release/app-release.apk"
 ALIGNED="$ROOT/work/re2-aligned.apk"
-if [ "$MODE" = "aot" ]; then
+# AOT/test variant package (applicationIdSuffix ".aot", built --lazy
+# from exp/aot-compilar-tudo) must ALSO get the -aot- asset name:
+# AppUpdater only offers project-biohazard-aot-v... to the .aot app
+# and never to the main app, so naming it project-biohazard-v...
+# would make it invisible to both updaters.
+if [ "$MODE" = "aot" ] || grep -q 'applicationIdSuffix = ".aot"' android/app/build.gradle.kts; then
   OUT="out/project-biohazard-aot-v$VER-b$CODE-$HASH.apk"
 else
   OUT="out/project-biohazard-v$VER-b$CODE-$HASH.apk"
 fi
 echo "APK_BASENAME=$(basename "$OUT" .apk)" >> "${GITHUB_ENV:-/dev/null}"
 "$BT/zipalign" -f -P 16 4 "$RAW" "$ALIGNED"
-"$BT/apksigner" sign --ks "$RE2_KEYSTORE" --ks-pass "pass:$RE2_KEYSTORE_PASSWORD" \
-  --ks-key-alias "$RE2_KEY_ALIAS" --key-pass "pass:$RE2_KEY_PASSWORD" \
+"$BT/apksigner" sign --ks "$RE2_KEYSTORE" --ks-pass "env:RE2_KEYSTORE_PASSWORD" \
+  --ks-key-alias "$RE2_KEY_ALIAS" --key-pass "env:RE2_KEY_PASSWORD" \
   --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
   --out "$OUT" "$ALIGNED"
 rm -f "$OUT.idsig" "$ALIGNED"
 "$BT/zipalign" -c -P 16 4 "$OUT"
 "$BT/apksigner" verify --verbose "$OUT" | grep -E "Verifies|Verified using"
+# Public certificate fingerprint for the log, so the owner can
+# confirm every release carries the same fixed signing key.
+echo "Signing certificate fingerprint:"
+"$BT/apksigner" verify --print-certs "$OUT" | grep -E "certificate SHA-256 digest"
 (cd out && sha256sum "$(basename "$OUT")" > SHA256SUMS.txt)
 ls -lh "$OUT"
 cat out/SHA256SUMS.txt

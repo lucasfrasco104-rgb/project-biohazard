@@ -22,11 +22,12 @@ android {
         minSdk = 29
         targetSdk = 35
         // Own version line for the separate package: 10000 + base code
-        // (90 = main 1.0.18) so it can never be confused with a main-line
-        // code (88/89/90 are taken there; 91+ will be). Next AOT build
-        // increments from 10090, never reuses it.
-        versionCode = 10090
-        versionName = "1.0.18-aot.1"
+        // (91 = main 1.0.19 fixed-key/shader-warmup base) so it can
+        // never be confused with a main-line code (88/89/90/91 taken
+        // there) nor with the previous AOT build (10090, never
+        // reused). Next AOT build increments from 10091.
+        versionCode = 10091
+        versionName = "1.0.19-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
