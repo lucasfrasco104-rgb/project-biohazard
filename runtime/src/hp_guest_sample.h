@@ -63,10 +63,21 @@
  *
  * Dump: every 150 presents (same cadence as [spike-prof]; 30 s
  * fallback when presents stall), one [guest-sample] summary line
- * plus top-30 function lines. Percentages are of active samples
- * (signals sent to non-idle guest threads). DXVK's own render
- * thread is not a guest thread and is NOT sampled; DXVK time shows
- * only where a guest thread is inside a COM call (host_dxvk).
+ * (v1 format, unchanged) plus top-30 function lines. Percentages
+ * are of active samples (signals sent to non-idle guest threads).
+ * DXVK's own render thread is not a guest thread and is NOT
+ * sampled; DXVK time shows only where a guest thread is inside a
+ * COM call (host_dxvk).
+ *
+ * Sampler v2 adds, per window: a "[guest-sample] v2" line splitting
+ * the host_libc lump by resolved symbol (wait / libc_work /
+ * libc_lock / libc_other / libc_unresolved, plus main-thread
+ * split) and average busy cores from /proc CPU accounting
+ * (guest tids, whole process, main thread), and up to 12
+ * "[guest-sample] hosttopNN" lines naming the top host symbols.
+ * The handler only counts raw host PCs in fixed atomic tables;
+ * dladdr + classification run in the sampler thread at dump.
+ * See SAMPLER_V2_REPORT.md.
  *
  * This header holds the pure, host-testable logic; the sampler
  * thread/handler live in hp_guest_sample.c, thread registry hooks
@@ -83,6 +94,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h> /* strtoull (stat parsing) */
 #include <string.h>
 
 #ifdef __cplusplus
@@ -295,9 +307,321 @@ static inline int hp_gs_window_verdict(uint64_t sent, uint64_t samples,
                                     : HP_GS_VERDICT_WARN;
 }
 
+/* ---- sampler v2: symbol-level split of the host_libc lump ----
+ * v1 classified a host PC only by executable-mapping path, so
+ * "host_libc=65.6%" mixed threads parked in futex/cond_wait with
+ * threads doing memcpy/malloc work. v2 keeps the handler exactly
+ * as async-signal-safe as v1 (it only counts raw host PCs in a
+ * fixed atomic table for HP_GS_LIBC / HP_GS_MAIN / HP_GS_OTHER
+ * samples); symbol resolution (dladdr) and the classification
+ * below run later, in the sampler thread at dump time. Nothing
+ * here allocates, locks or does IO, so it is host-testable.
+ *
+ * Categories are a separate enum (v1 bucket values above are log
+ * contract and never renumber). WAIT is only assigned from known
+ * blocking-wrapper symbol names; a PC inside such a wrapper is
+ * almost always the blocking syscall itself (the wrapper body is
+ * a few instructions), which is the same reasoning that makes
+ * wall-clock sampling of futex meaningful. Unknown libc symbols
+ * stay LIBC_OTHER -- never guessed into wait/work. */
+enum {
+    HP_GS2_GUEST = 0,
+    HP_GS2_DXVK = 1,
+    HP_GS2_DRIVER = 2,
+    HP_GS2_RUNTIME = 3,    /* libmain.so HLE (v1 HP_GS_MAIN) */
+    HP_GS2_WAIT = 4,       /* futex/cond_wait/poll/sleep/blocking IO */
+    HP_GS2_LIBC_WORK = 5,  /* memcpy/malloc/... real CPU work */
+    HP_GS2_LIBC_LOCK = 6,  /* mutex/rwlock/spin acquisition */
+    HP_GS2_LIBC_OTHER = 7, /* libc, symbol unknown or unclassified */
+    HP_GS2_OTHER = 8,
+    HP_GS2_NO_INDEX = 9,
+    HP_GS2_NCAT = 10
+};
+
+static inline int hp_gs_v2_from_kind(int kind)
+{
+    switch (kind) {
+    case HP_GS_GUEST: return HP_GS2_GUEST;
+    case HP_GS_DXVK: return HP_GS2_DXVK;
+    case HP_GS_DRIVER: return HP_GS2_DRIVER;
+    case HP_GS_MAIN: return HP_GS2_RUNTIME;
+    case HP_GS_LIBC: return HP_GS2_LIBC_OTHER;
+    case HP_GS_NO_INDEX: return HP_GS2_NO_INDEX;
+    default: return HP_GS2_OTHER;
+    }
+}
+
+/* Executable-mapping path -> v1 kind. Moved here from
+ * hp_guest_sample.c (same rules) so it is host-testable and the
+ * dump-time dladdr module path uses identical classification. */
+static inline uint32_t hp_gs_classify_path(const char *path)
+{
+    if (!path)
+        return HP_GS_OTHER;
+    if (strstr(path, "libhp_dxvk"))
+        return HP_GS_DXVK;
+    if (strstr(path, "libvulkan") || strstr(path, "panvk") ||
+        strstr(path, "turnip") || strstr(path, "mesa") ||
+        strstr(path, "vulkan."))
+        return HP_GS_DRIVER;
+    if (strstr(path, "libc.so") || strstr(path, "libc++") ||
+        strstr(path, "libm.so") || strstr(path, "linker"))
+        return HP_GS_LIBC;
+    if (strstr(path, "libmain.so"))
+        return HP_GS_MAIN;
+    return HP_GS_OTHER;
+}
+
+static inline int hp_gs_sym_prefix(const char *sym, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return strncmp(sym, prefix, n) == 0;
+}
+
+/* Classify one resolved host symbol. Only HP_GS_LIBC samples are
+ * refined by name; every other module keeps its range category
+ * (a memcpy-shaped name inside DXVK is DXVK time, not libc work,
+ * and driver-internal waits stay DRIVER -- only known libc
+ * blocking wrappers earn WAIT). sym may be NULL (dladdr found no
+ * symbol): LIBC_OTHER, visibly unresolved, never guessed. */
+static inline int hp_gs_classify_symbol(int module_kind, const char *sym)
+{
+    if (module_kind != HP_GS_LIBC)
+        return hp_gs_v2_from_kind(module_kind);
+    if (!sym || !*sym)
+        return HP_GS2_LIBC_OTHER;
+    /* bionic internals carry leading underscores
+     * (__pthread_cond_wait, __futex_wait_ex, __memcpy_aarch64). */
+    const char *s = sym;
+    while (*s == '_')
+        s++;
+    /* WAIT first: pthread_cond_wait and clock_nanosleep must win
+     * over the lock/work patterns below (clock_* contains
+     * "lock" as a substring -- substring lock matching would be
+     * a bug, so lock uses prefixes/exact names only). */
+    if (strstr(s, "futex")) /* futex wait wrappers; wake is work */
+        return strstr(s, "wake") ? HP_GS2_LIBC_OTHER : HP_GS2_WAIT;
+    if (hp_gs_sym_prefix(s, "pthread_cond_") && strstr(s, "wait"))
+        return HP_GS2_WAIT;
+    if (strstr(s, "condition_variable") && strstr(s, "wait"))
+        return HP_GS2_WAIT; /* libc++ std::condition_variable */
+    static const char *const wait_names[] = {
+        "ppoll", "poll", "epoll_wait", "epoll_pwait", "epoll_pwait2",
+        "select", "pselect", "nanosleep", "clock_nanosleep",
+        "sigsuspend", "pause", "sleep", "usleep",
+        "sem_wait", "sem_timedwait", "sem_clockwait",
+        /* Blocking IO wrappers: the wrapper is a bare syscall
+         * stub, so a wall-clock sample inside it is the thread
+         * parked in the kernel, not copying data. */
+        "read", "write", "readv", "writev", "pread64", "pwrite64",
+        "recv", "recvfrom", "recvmsg", "send", "sendto", "sendmsg",
+    };
+    for (size_t i = 0; i < sizeof wait_names / sizeof wait_names[0]; i++)
+        if (!strcmp(s, wait_names[i]))
+            return HP_GS2_WAIT;
+    if (!strcmp(s, "read_chk") || !strcmp(s, "write_chk"))
+        return HP_GS2_WAIT; /* __read_chk after underscore strip */
+    /* Trylock never blocks: a sample inside it is a quick
+     * attempt (usually the uncontended fast path), not lock
+     * waiting, so it must not fall into LIBC_LOCK below via the
+     * "lock" substring (pthread_mutex_trylock,
+     * pthread_rwlock_tryrdlock/trywrlock, libc++ try_lock). */
+    if (strstr(s, "trylock") || strstr(s, "tryrdlock") ||
+        strstr(s, "trywrlock") || strstr(s, "try_lock"))
+        return HP_GS2_LIBC_OTHER;
+    /* LOCK: acquisition/contended paths, own category so lock
+     * waiting is not silently folded into either wait or work. */
+    if ((hp_gs_sym_prefix(s, "pthread_mutex_") ||
+         hp_gs_sym_prefix(s, "pthread_rwlock_") ||
+         hp_gs_sym_prefix(s, "pthread_spin_")) &&
+        strstr(s, "lock") && !strstr(s, "unlock"))
+        return HP_GS2_LIBC_LOCK;
+    if (!strcmp(s, "cxa_guard_acquire")) /* __cxa_guard_acquire */
+        return HP_GS2_LIBC_LOCK;
+    if (((strstr(s, "mutex") && strstr(s, "lock")) ||
+         strstr(s, "unique_lock") || strstr(s, "lock_guard")) &&
+        !strstr(s, "unlock"))
+        return HP_GS2_LIBC_LOCK; /* libc++ mangled names */
+    /* WORK: memory/string/allocator CPU work. Prefix match
+     * covers IFUNC/NEON variants (memcpy_aarch64_simd etc). */
+    static const char *const work_prefixes[] = {
+        "memcpy", "memmove", "memset", "memchr", "memcmp",
+        "malloc", "calloc", "realloc", "free", "aligned_alloc",
+        "posix_memalign", "memalign", "strdup",
+        "strlen", "strcpy", "strncpy", "strcat", "strncat",
+        "strcmp", "strncmp", "strchr", "strrchr", "strstr",
+    };
+    for (size_t i = 0; i < sizeof work_prefixes / sizeof work_prefixes[0]; i++)
+        if (hp_gs_sym_prefix(s, work_prefixes[i]))
+            return HP_GS2_LIBC_WORK;
+    if (hp_gs_sym_prefix(sym, "_Znw") || hp_gs_sym_prefix(sym, "_Zna") ||
+        hp_gs_sym_prefix(sym, "_Zdl") || hp_gs_sym_prefix(sym, "_Zda"))
+        return HP_GS2_LIBC_WORK; /* operator new/delete (libc++) */
+    return HP_GS2_LIBC_OTHER;
+}
+
+/* Parse utime/stime (fields 14/15, clock ticks) from a
+ * /proc/<pid>/stat or /proc/self/task/<tid>/stat line. comm may
+ * contain spaces and parentheses, so parsing starts after the
+ * LAST ')': the next token is field 3 (state), making utime
+ * token 11 and stime token 12 after comm. Returns 1 on success.
+ * Used by the sampler thread only (never the handler) to split
+ * real CPU time from wall-clock waiting per window. */
+static inline int hp_gs_parse_stat_cpu(const char *buf,
+                                       uint64_t *utime_out,
+                                       uint64_t *stime_out)
+{
+    if (!buf)
+        return 0;
+    const char *p = strrchr(buf, ')');
+    if (!p)
+        return 0;
+    p++;
+    uint64_t vals[2] = { 0, 0 };
+    for (int tok = 0; tok <= 12; tok++) {
+        while (*p == ' ')
+            p++;
+        if (!*p)
+            return 0;
+        if (tok == 11 || tok == 12) {
+            char *end = NULL;
+            unsigned long long v = strtoull(p, &end, 10);
+            if (end == p)
+                return 0;
+            vals[tok - 11] = (uint64_t)v;
+            p = end;
+        } else {
+            while (*p && *p != ' ')
+                p++;
+        }
+    }
+    if (utime_out)
+        *utime_out = vals[0];
+    if (stime_out)
+        *stime_out = vals[1];
+    return 1;
+}
+
+/* ---- sampler v2: per-series CPU-time validity ----
+ * One snapshot per window boundary. Each series (whole process,
+ * guest main thread, guest tids) carries its OWN validity: a
+ * series whose stat read failed in either snapshot, whose main
+ * tid is absent from the registered set, or whose ticks went
+ * backwards (tid reuse) yields -1.0 for that series only --
+ * never a fake 0.00, and never a delta against an unread 0
+ * (which would count the thread's whole lifetime ticks as one
+ * window). The other series stay usable.
+ *
+ * Guest churn design (chosen, conservative): the guest delta is
+ * summed only over tids present AND successfully read in BOTH
+ * snapshots (the intersection). A tid that enters, leaves, or
+ * fails to read on either side contributes to neither side, so
+ * its lifetime ticks can never leak into the delta. The price
+ * is that under churn cpu_guest_cores is the busy cores of that
+ * common subset -- a lower bound on all guest threads, not the
+ * exact total; cpu_proc_cores stays exact for the process. If
+ * no tid is common to both snapshots the guest series is
+ * unusable (-1.0), except when both snapshots saw zero guest
+ * tids, where 0.0 is genuinely true. Duplicate tids in a
+ * snapshot (registry corruption) also invalidate the series. */
+#define HP_GS_CPU_MAX_TIDS 256
+typedef struct {
+    long tid;
+    uint64_t ticks; /* utime+stime, meaningful only when valid */
+    int valid;      /* this tid's stat read ok in this snapshot */
+} hp_gs_cpu_tid_t;
+typedef struct {
+    uint64_t proc_ticks;
+    int proc_valid;  /* /proc/self/stat read ok */
+    long main_tid;   /* 0 = unknown */
+    uint64_t main_ticks;
+    int main_valid;  /* main tid in the set AND its stat read ok */
+    hp_gs_cpu_tid_t tids[HP_GS_CPU_MAX_TIDS];
+    int n_tids;      /* registered guest tids seen (<= MAX) */
+    int missing;     /* of those, stat reads that failed */
+} hp_gs_cpu_snapshot_t;
+
+/* Average busy cores for one tick series; -1.0 when either end
+ * is invalid, ticks went backwards, or dt/tck are unusable. */
+static inline double hp_gs_cpu_cores(uint64_t prev_ticks,
+                                     uint64_t now_ticks,
+                                     int prev_valid, int now_valid,
+                                     uint64_t dt_ns, long tck)
+{
+    if (!prev_valid || !now_valid || !dt_ns || tck <= 0 ||
+        now_ticks < prev_ticks)
+        return -1.0;
+    return (double)(now_ticks - prev_ticks) / (double)tck /
+           ((double)dt_ns / 1e9);
+}
+
+static inline double hp_gs_cpu_proc_cores(
+    const hp_gs_cpu_snapshot_t *prev, const hp_gs_cpu_snapshot_t *now,
+    uint64_t dt_ns, long tck)
+{
+    if (!prev || !now)
+        return -1.0;
+    return hp_gs_cpu_cores(prev->proc_ticks, now->proc_ticks,
+                           prev->proc_valid, now->proc_valid,
+                           dt_ns, tck);
+}
+
+static inline double hp_gs_cpu_main_cores(
+    const hp_gs_cpu_snapshot_t *prev, const hp_gs_cpu_snapshot_t *now,
+    uint64_t dt_ns, long tck)
+{
+    if (!prev || !now || !prev->main_tid ||
+        prev->main_tid != now->main_tid)
+        return -1.0;
+    return hp_gs_cpu_cores(prev->main_ticks, now->main_ticks,
+                           prev->main_valid, now->main_valid,
+                           dt_ns, tck);
+}
+
+static inline double hp_gs_cpu_guest_cores(
+    const hp_gs_cpu_snapshot_t *prev, const hp_gs_cpu_snapshot_t *now,
+    uint64_t dt_ns, long tck)
+{
+    if (!prev || !now || !dt_ns || tck <= 0 ||
+        prev->n_tids < 0 || prev->n_tids > HP_GS_CPU_MAX_TIDS ||
+        now->n_tids < 0 || now->n_tids > HP_GS_CPU_MAX_TIDS)
+        return -1.0;
+    for (int side = 0; side < 2; side++) {
+        const hp_gs_cpu_snapshot_t *s = side ? now : prev;
+        for (int i = 0; i < s->n_tids; i++)
+            for (int j = i + 1; j < s->n_tids; j++)
+                if (s->tids[i].tid == s->tids[j].tid)
+                    return -1.0; /* duplicate tid: do not guess */
+    }
+    uint64_t delta = 0;
+    int common = 0;
+    for (int i = 0; i < now->n_tids; i++) {
+        if (!now->tids[i].valid)
+            continue;
+        for (int j = 0; j < prev->n_tids; j++) {
+            if (!prev->tids[j].valid ||
+                prev->tids[j].tid != now->tids[i].tid)
+                continue;
+            if (now->tids[i].ticks < prev->tids[j].ticks)
+                return -1.0; /* tid reuse / backwards: unusable */
+            delta += now->tids[i].ticks - prev->tids[j].ticks;
+            common++;
+            break;
+        }
+    }
+    if (!common)
+        return prev->n_tids == 0 && now->n_tids == 0 ? 0.0 : -1.0;
+    return (double)delta / (double)tck / ((double)dt_ns / 1e9);
+}
+
 /* core.c hooks (thread registry lives there). */
 int w64_guest_sample_signal_all(int sig, int *skipped_idle_out);
 long w64_guest_sample_main_tid(void);
+/* Copy host tids of currently registered guest threads (the same
+ * set signal_all signals). Sampler thread only; returns count
+ * copied (<= cap). Lets the sampler read per-thread CPU time
+ * from /proc/self/task/<tid>/stat once per window. */
+int w64_guest_sample_tids(long *out, int cap);
 
 /* hp_guest_sample.c entry: call once from w64_run_entry before the
  * guest entry runs. No-op unless HP_GUEST_SAMPLE=1 exactly. */

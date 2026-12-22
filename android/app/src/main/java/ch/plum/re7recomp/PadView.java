@@ -69,6 +69,9 @@ public class PadView extends View {
     private final RectF editDoneBtn = new RectF();
     private int fpsCap = 30;
     private boolean precompileAll;
+    /* Read-only cheat scanner row (Captures tab), only when the
+     * Cheats & Mods scanner toggle was on at launch. */
+    private boolean cheatScan;
     private long cacheSavedMs = 0;
 
     private final SharedPreferences prefs;
@@ -188,6 +191,7 @@ public class PadView extends View {
         showFpsOverlay = prefs.getBoolean(PREF_FPS_OVERLAY, prefs.getBoolean(Launcher.PREF_FPS_HUD, false));
         fpsCap = FpsCap.normalize(prefs.getInt(Launcher.PREF_FPS, 30));
         precompileAll = prefs.getBoolean(Launcher.PREF_JIT_PRECOMPILE_ALL, false);
+        cheatScan = prefs.getBoolean(Launcher.PREF_CHEAT_SCAN, false);
         loadLayout();
 
         stroke.setStyle(Paint.Style.STROKE);
@@ -477,7 +481,7 @@ public class PadView extends View {
             QM_EDIT = 8, QM_RESET = 9, QM_OPACITY = 10, QM_SCALE = 11,
             QM_SENS = 12, QM_RUMBLE = 13, QM_BACKUP = 14, QM_PAUSE = 15,
             QM_SAVECACHE = 16, QM_PDATA = 17, QM_EXIT = 18, QM_RESUME = 19,
-            QM_CLOSE = 20, QM_GEAR = 21;
+            QM_CLOSE = 20, QM_GEAR = 21, QM_SCAN = 22;
 
     private static final class QItem {
         final int id;
@@ -603,6 +607,8 @@ public class PadView extends View {
                 y += gap * 2;
                 y = addQRow(QM_CAPTURE, x0, x1, y, h * 0.11f) + gap * 2;
                 y = addQRow(QM_EXPORT, x0, x1, y, h * 0.08f) + gap * 2;
+                if (cheatScan)
+                    y = addQRow(QM_SCAN, x0, x1, y, h * 0.08f) + gap * 2;
                 /* thumbnails grid below (drawn, not focusable) */
                 break;
             }
@@ -1202,7 +1208,8 @@ public class PadView extends View {
                 true, true, R.string.qcap_capture);
         qRowButton(cv, QM_EXPORT, qs(R.string.quick_export_log), false, true,
                 R.string.qcap_export);
-        QItem exp = qItem(QM_EXPORT);
+        if (cheatScan) drawScanRow(cv);
+        QItem exp = qItem(cheatScan ? QM_SCAN : QM_EXPORT);
         float gy = (exp != null ? exp.r.bottom : y) + gap * 3;
         qSection(cv, x0, gy + h * 0.030f, secSize, R.string.qm_captures_recent);
         gy += h * 0.045f + gap;
@@ -1226,6 +1233,40 @@ public class PadView extends View {
             cv.drawRoundRect(dst, 8, 8, stroke);
         }
         stroke.setStrokeWidth(3f);
+    }
+
+    /* Scanner mark row: label/caption follow the native state
+     * (hp_scan.c), polled on each drawer redraw. States mirror
+     * HP_SCAN_*: 0 off, 1 ready, 2 busy, 3 done, 4 error. */
+    private void drawScanRow(Canvas cv) {
+        long st = 0;
+        try { st = Re7Activity.nativeScanStatus(); }
+        catch (Throwable ignored) { }
+        int state = (int) (st & 0xFF);
+        int marks = (int) ((st >> 8) & 0xFF);
+        long cand = (st >> 16) & 0xFFFFFFFFL;
+        String label;
+        int caption;
+        if (state == 2) {
+            label = qs(R.string.qm_scan_busy, marks + 1);
+            caption = R.string.qcap_scan_busy;
+        } else if (state == 3) {
+            label = qs(R.string.qm_scan_done, cand);
+            caption = R.string.qcap_scan_done;
+        } else if (state == 4 || state == 0) {
+            label = qs(R.string.qm_scan_error);
+            caption = R.string.qcap_scan_error;
+        } else {
+            int next = marks + 1;
+            label = marks == 0 ? qs(R.string.qm_scan_mark, next)
+                    : qs(R.string.qm_scan_mark_cand, next, cand);
+            caption = next == 1 ? R.string.qcap_scan_1
+                    : next == 2 ? R.string.qcap_scan_2
+                    : next == 3 ? R.string.qcap_scan_3
+                    : (next % 2 == 0) ? R.string.qcap_scan_2
+                    : R.string.qcap_scan_3;
+        }
+        qRowButton(cv, QM_SCAN, label, true, state == 1 || state == 4, caption);
     }
 
     private void drawControlsTab(Canvas cv, float x0, float x1, float y,
@@ -1354,6 +1395,24 @@ public class PadView extends View {
                 if (getContext() instanceof Re7Activity)
                     ((Re7Activity) getContext()).exportLogFromGame();
                 break;
+            case QM_SCAN: {
+                int state = 0;
+                try { state = Re7Activity.nativeScanMark(); }
+                catch (Throwable ignored) { }
+                if (state == 2)
+                    android.widget.Toast.makeText(getContext(),
+                            qs(R.string.qm_scan_started),
+                            android.widget.Toast.LENGTH_LONG).show();
+                else if (state == 3)
+                    android.widget.Toast.makeText(getContext(),
+                            qs(R.string.qcap_scan_done),
+                            android.widget.Toast.LENGTH_LONG).show();
+                else /* off/error: never swallow the tap silently */
+                    android.widget.Toast.makeText(getContext(),
+                            qs(R.string.qm_scan_error),
+                            android.widget.Toast.LENGTH_LONG).show();
+                break;
+            }
             case QM_TOUCH:
                 shown = !shown;
                 if (!shown) release();

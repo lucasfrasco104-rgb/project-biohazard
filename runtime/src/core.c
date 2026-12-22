@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_guest_sample.h"
+#include "hp_cheats.h"
+#include "hp_scan.h"
 #include "hp_wave7.h"
 #include "hp_sched.h"
 #include <errno.h>
@@ -1490,6 +1492,25 @@ int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
     return sent;
 }
 
+/* Guest sampler v2: copy host tids of registered guest threads so
+ * the sampler thread can read per-thread CPU time from
+ * /proc/self/task/<tid>/stat once per window (separating real CPU
+ * from wall-clock waiting). Same registry/set as signal_all;
+ * called only from the sampler thread, never the handler. */
+int w64_guest_sample_tids(long *out, int cap)
+{
+    int n = 0;
+    if (!out || cap <= 0) return 0;
+    pthread_mutex_lock(&g_slot_mu);
+    for (int i = 0; i < g_nthreads && i < 256 && n < cap; i++) {
+        treg_t *t = &g_threads[i];
+        if (!t->c || !t->host_tid) continue;
+        out[n++] = t->host_tid;
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    return n;
+}
+
 static long read_sysfs_long(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -1704,6 +1725,8 @@ int w64_run_entry(void)
     CPU *c = calloc(1, sizeof(CPU));
     w64_thread_attach(c);
     hp_guest_sample_start(); /* no-op unless HP_GUEST_SAMPLE=1 */
+    hp_cheats_init(); /* reads HP_CHEAT_* once; writes=off, no verified profile */
+    hp_scan_init(); /* read-only scanner; no-op unless HP_CHEAT_SCAN=1 */
     if (w64_module_attach(&g_mods[0])) w64_fatal(c, "module initialisation failed");
     w64_log("[run] entry %#llx", (unsigned long long)w64_entry);
     uint64_t r = w64_call(c, w64_entry, 0);

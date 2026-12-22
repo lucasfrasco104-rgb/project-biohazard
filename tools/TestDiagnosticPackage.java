@@ -57,6 +57,8 @@ public final class TestDiagnosticPackage {
                 + "[thermal] status=3(SEVERE) effective_cap=30 adaptive=on\n"
                 + "[+02:30.000] end\n");
         write(new File(user, "mali_crash_log.txt"), "mali crash here\n");
+        String hotFirstBody = "vs_deadbeef 12\nps_cafef00d 34\n";
+        write(new File(user, "dxvk321_cache/hp_hotfirst.txt"), hotFirstBody);
         write(new File(user, "saved_logs/re7-log-20261216-120000.tags"),
                 "casa\nmali-g57\n");
         write(new File(user, "saved_logs/re7-log-20261216-130000.tags"),
@@ -73,11 +75,15 @@ public final class TestDiagnosticPackage {
                 out, user, "CONFIG-SNAPSHOT-BODY", tags, "v0.5.15-exp (code 56)", now);
         ok(r.file.isFile() && r.file.getName().startsWith("re7-diagnostico-")
                 && r.file.getName().endsWith(".zip"), "zip named in diagnostics dir");
-        ok(r.hasRuntime && r.hasCrash && r.hasTags, "result flags full");
+        ok(r.hasRuntime && r.hasCrash && r.hasTags && r.hasHotFirst,
+                "result flags full");
         Map<String, String> z = unzip(r.file);
         ok(z.keySet().equals(java.util.Set.of("MANIFEST.txt", "config_snapshot.txt",
-                "resumo.txt", "etiquetas.txt", "runtime.log", "mali_crash_log.txt")),
+                "resumo.txt", "etiquetas.txt", "runtime.log", "mali_crash_log.txt",
+                "hp_hotfirst.txt")),
                 "exact entry set, fixed names: " + z.keySet());
+        ok(z.get("hp_hotfirst.txt").equals(hotFirstBody),
+                "hotfirst body intact, order preserved");
         ok(z.get("config_snapshot.txt").equals("CONFIG-SNAPSHOT-BODY"), "config body");
         ok(z.get("runtime.log").contains("1234 presents"), "runtime body raw");
         ok(z.get("mali_crash_log.txt").contains("mali crash"), "crash body");
@@ -90,6 +96,7 @@ public final class TestDiagnosticPackage {
         String manifest = z.get("MANIFEST.txt");
         ok(manifest.contains("v0.5.15-exp (code 56)"), "manifest app label");
         ok(manifest.contains("- runtime.log ("), "manifest lists runtime");
+        ok(manifest.contains("- hp_hotfirst.txt ("), "manifest lists hotfirst");
         ok(manifest.contains("- nada"), "manifest nothing missing");
         ok(manifest.contains("Saves, cache JIT"), "manifest notes no saves/cache");
 
@@ -112,14 +119,18 @@ public final class TestDiagnosticPackage {
                 "null inputs -> empty tags");
         DiagnosticPackage.Result re = DiagnosticPackage.create(
                 new File(root, "diag-empty"), emptyUser, "CFG", "", "vX", now);
-        ok(!re.hasRuntime && !re.hasCrash && !re.hasTags, "empty flags");
+        ok(!re.hasRuntime && !re.hasCrash && !re.hasTags && !re.hasHotFirst,
+                "empty flags");
         Map<String, String> ze = unzip(re.file);
         ok(ze.keySet().equals(java.util.Set.of("MANIFEST.txt",
                 "config_snapshot.txt", "resumo.txt")), "empty entry set");
         ok(ze.get("MANIFEST.txt").contains("runtime.log:")
                 && ze.get("MANIFEST.txt").contains("mali_crash_log.txt:")
-                && ze.get("MANIFEST.txt").contains("sem etiquetas"),
+                && ze.get("MANIFEST.txt").contains("sem etiquetas")
+                && ze.get("MANIFEST.txt").contains(
+                        "- hp_hotfirst.txt: hp_hotfirst.txt não encontrado"),
                 "manifest explains every missing piece");
+        ok(!ze.containsKey("hp_hotfirst.txt"), "absent hotfirst not in zip");
         ok(ze.get("resumo.txt").contains("Sem runtime.log"), "resumo explains no log");
 
         // --- stderr.log fallback keeps its own name ---
@@ -164,6 +175,10 @@ public final class TestDiagnosticPackage {
                     secret.toPath());
             Files.createSymbolicLink(new File(u5, "mali_crash_log.txt").toPath(),
                     secret.toPath());
+            File cache5 = new File(u5, "dxvk321_cache");
+            cache5.mkdirs();
+            Files.createSymbolicLink(new File(cache5, "hp_hotfirst.txt").toPath(),
+                    secret.toPath());
             File saved = new File(u5, "saved_logs");
             saved.mkdirs();
             Files.createSymbolicLink(new File(saved, "x.tags").toPath(),
@@ -178,8 +193,9 @@ public final class TestDiagnosticPackage {
                     new File(root, "diag5"), u5, "CFG", "", "vX", now);
             Map<String, String> z5 = unzip(r5.file);
             ok(!z5.containsKey("runtime.log")
-                    && !z5.containsKey("mali_crash_log.txt"),
-                    "symlink log/crash excluded");
+                    && !z5.containsKey("mali_crash_log.txt")
+                    && !z5.containsKey("hp_hotfirst.txt") && !r5.hasHotFirst,
+                    "symlink log/crash/hotfirst excluded");
             ok(z5.get("MANIFEST.txt").contains("link simbólico"),
                     "manifest notes symlink refusal");
             for (String body : z5.values())
@@ -204,7 +220,45 @@ public final class TestDiagnosticPackage {
                     realSaved.toPath());
             ok(DiagnosticPackage.collectTagsText(u6, "", "").isEmpty(),
                     "symlink saved_logs folder not read");
+            // Symlinked dxvk321_cache folder is not read at all.
+            File u9 = new File(root, "u9");
+            u9.mkdirs();
+            File realCache = new File(root, "real-cache");
+            write(new File(realCache, "hp_hotfirst.txt"), "SECRET-OUTSIDE\n");
+            Files.createSymbolicLink(new File(u9, "dxvk321_cache").toPath(),
+                    realCache.toPath());
+            DiagnosticPackage.Result r9 = DiagnosticPackage.create(
+                    new File(root, "diag9"), u9, "CFG", "", "vX", now);
+            Map<String, String> z9 = unzip(r9.file);
+            ok(!z9.containsKey("hp_hotfirst.txt") && !r9.hasHotFirst,
+                    "symlink dxvk321_cache folder not read");
+            ok(z9.get("MANIFEST.txt").contains(
+                    "dxvk321_cache é um link simbólico"),
+                    "manifest notes cache folder symlink refusal");
+            for (String body : z9.values())
+                ok(!body.contains("SECRET-OUTSIDE"),
+                        "cache folder outside content never shipped");
         }
+
+        // --- Oversized hp_hotfirst: HEAD capped (order = ranking) ---
+        File u8 = new File(root, "u8");
+        StringBuilder bigHot = new StringBuilder("vs_headmarker 1\n");
+        while (bigHot.length() < DiagnosticPackage.MAX_HOTFIRST_BYTES + 100000)
+            bigHot.append("ps_paddingpadding 2\n");
+        bigHot.append("ps_tailmarker 3\n");
+        write(new File(u8, "dxvk321_cache/hp_hotfirst.txt"), bigHot.toString());
+        DiagnosticPackage.Result r8 = DiagnosticPackage.create(
+                new File(root, "diag8"), u8, "CFG", "", "vX", now);
+        Map<String, String> z8 = unzip(r8.file);
+        ok(r8.hasHotFirst, "truncated hotfirst still included");
+        ok(z8.get("hp_hotfirst.txt").length()
+                == DiagnosticPackage.MAX_HOTFIRST_BYTES,
+                "hotfirst capped at 1 MiB");
+        ok(z8.get("hp_hotfirst.txt").contains("vs_headmarker")
+                && !z8.get("hp_hotfirst.txt").contains("ps_tailmarker"),
+                "hotfirst keeps head, drops tail");
+        ok(z8.get("MANIFEST.txt").contains("fim truncado"),
+                "manifest notes hotfirst truncation");
 
         // --- Oversized config text is capped with a note ---
         StringBuilder hugeCfg = new StringBuilder();

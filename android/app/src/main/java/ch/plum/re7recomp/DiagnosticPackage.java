@@ -39,6 +39,13 @@ import java.util.zip.ZipOutputStream;
  *   etiquetas.txt       log tags, ONLY when there are any (item 3:
  *                       saved_logs/*.tags sidecars and/or the
  *                       log_tags_last / log_tags_filter prefs)
+ *   hp_hotfirst.txt     DXVK 3.2.1 recorded shader list from
+ *                       user/dxvk321_cache/ (head-capped), when
+ *                       present -- the input a master catalog is
+ *                       curated from, so the owner never has to
+ *                       hunt it down by hand. The installed master
+ *                       catalog (hp_hotfirst_master.txt) is NOT
+ *                       included: it is already known on this side.
  *
  * Read-only on the sources: no save, cache, game file or setting is
  * touched, and nothing is deleted to make room. Entry names are fixed
@@ -51,6 +58,11 @@ import java.util.zip.ZipOutputStream;
 final class DiagnosticPackage {
     static final long MAX_RUNTIME_BYTES = 8L * 1024L * 1024L;
     static final long MAX_CRASH_BYTES = 1024L * 1024L;
+    /** DXVK caps the recording at 16384 entries of "<name> <sec>"
+     *  of short stage+hash names, so 1 MiB holds a full real
+     *  recording whole; the cap only guards against a corrupt or
+     *  planted oversized file. */
+    static final long MAX_HOTFIRST_BYTES = 1024L * 1024L;
     static final int MAX_TEXT_BYTES = 256 * 1024;
     /** Resumo parses at most this much of the runtime tail (the same
      *  bound the session-summary dialog uses). */
@@ -63,6 +75,7 @@ final class DiagnosticPackage {
     static final String ENTRY_RESUMO = "resumo.txt";
     static final String ENTRY_RUNTIME = "runtime.log";
     static final String ENTRY_ETIQUETAS = "etiquetas.txt";
+    static final String ENTRY_HOTFIRST = "hp_hotfirst.txt";
 
     private DiagnosticPackage() { }
 
@@ -73,6 +86,7 @@ final class DiagnosticPackage {
         boolean hasRuntime;
         boolean hasCrash;
         boolean hasTags;
+        boolean hasHotFirst;
     }
 
     private static final class Payload {
@@ -118,6 +132,7 @@ final class DiagnosticPackage {
                 crashName = "stderr.log";
             }
         }
+        Tail hotFirst = readHotFirst(userDir);
 
         List<Payload> payloads = new ArrayList<>();
         payloads.add(new Payload(ENTRY_CONFIG,
@@ -129,9 +144,11 @@ final class DiagnosticPackage {
             payloads.add(new Payload(ENTRY_RUNTIME, runtime.data));
         if (crash.originalBytes >= 0)
             payloads.add(new Payload(crashName, crash.data));
+        if (hotFirst.originalBytes >= 0)
+            payloads.add(new Payload(ENTRY_HOTFIRST, hotFirst.data));
 
         String manifest = manifestText(appLabel, nowMs, payloads,
-                runtime, crash, crashName, hasTags);
+                runtime, crash, crashName, hasTags, hotFirst);
         List<Payload> all = new ArrayList<>();
         all.add(new Payload(ENTRY_MANIFEST,
                 manifest.getBytes(StandardCharsets.UTF_8)));
@@ -175,6 +192,7 @@ final class DiagnosticPackage {
             r.hasRuntime = runtime.originalBytes >= 0;
             r.hasCrash = crash.originalBytes >= 0;
             r.hasTags = hasTags;
+            r.hasHotFirst = hotFirst.originalBytes >= 0;
             return r;
         } finally {
             if (!done) {
@@ -183,11 +201,34 @@ final class DiagnosticPackage {
         }
     }
 
-    /** Bounded raw tail of a regular, non-symlink file. Absent, empty,
-     *  directory and symlink sources all read as "not included" with a
-     *  manifest note -- never followed, never fatal. An empty file is
-     *  still included (0 bytes) so "it existed but was empty" is visible. */
+    /** The recorded shader list, read from the HEAD: file order is
+     *  the compile-miss ranking (first entries get the High slots),
+     *  so truncating the tail keeps the part that matters, unlike
+     *  the logs where the end is what matters. A symlinked
+     *  dxvk321_cache folder is refused whole, same rule as the
+     *  saved_logs folder in collectTagsText. */
+    private static Tail readHotFirst(File userDir) {
+        if (userDir == null) return readBounded(null, MAX_HOTFIRST_BYTES, false);
+        File dir = new File(userDir, "dxvk321_cache");
+        if (Files.isSymbolicLink(dir.toPath())) {
+            Tail t = new Tail();
+            t.note = "dxvk321_cache é um link simbólico (não seguido)";
+            return t;
+        }
+        return readBounded(new File(dir, ENTRY_HOTFIRST),
+                MAX_HOTFIRST_BYTES, false);
+    }
+
     private static Tail readTail(File f, long maxBytes) {
+        return readBounded(f, maxBytes, true);
+    }
+
+    /** Bounded raw head/tail of a regular, non-symlink file. Absent,
+     *  empty, directory and symlink sources all read as "not
+     *  included" with a manifest note -- never followed, never
+     *  fatal. An empty file is still included (0 bytes) so "it
+     *  existed but was empty" is visible. */
+    private static Tail readBounded(File f, long maxBytes, boolean keepTail) {
         Tail t = new Tail();
         if (f == null) { t.note = "sem pasta de dados"; return t; }
         if (Files.isSymbolicLink(f.toPath())) {
@@ -201,7 +242,7 @@ final class DiagnosticPackage {
         byte[] buf = new byte[cap];
         if (cap > 0) {
             try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
-                if (len > cap) raf.seek(len - cap);
+                if (keepTail && len > cap) raf.seek(len - cap);
                 raf.readFully(buf);
             } catch (IOException e) {
                 t.originalBytes = -1;
@@ -372,7 +413,7 @@ final class DiagnosticPackage {
     private static String manifestText(String appLabel, long nowMs,
                                        List<Payload> payloads, Tail runtime,
                                        Tail crash, String crashName,
-                                       boolean hasTags) {
+                                       boolean hasTags, Tail hotFirst) {
         SimpleDateFormat iso = new SimpleDateFormat(
                 "yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US);
         iso.setTimeZone(TimeZone.getDefault());
@@ -392,6 +433,9 @@ final class DiagnosticPackage {
             if (p.name.equals(crashName) && crash.truncated())
                 sb.append(", cauda de ").append(crash.originalBytes)
                   .append(" bytes — começo truncado");
+            if (p.name.equals(ENTRY_HOTFIRST) && hotFirst.truncated())
+                sb.append(", começo de ").append(hotFirst.originalBytes)
+                  .append(" bytes — fim truncado");
             sb.append(")\n");
         }
         sb.append("\nFaltando:\n");
@@ -410,11 +454,18 @@ final class DiagnosticPackage {
               .append("(nenhum log salvo etiquetado)\n");
             missing = true;
         }
+        if (hotFirst.originalBytes < 0) {
+            sb.append("- hp_hotfirst.txt: ").append(hotFirst.note).append('\n');
+            missing = true;
+        }
         if (!missing) sb.append("- nada\n");
         sb.append("\nNotas:\n");
         sb.append("- Só leitura: nenhum save, cache, arquivo do jogo ou ")
           .append("configuração foi alterado para gerar este pacote.\n");
         sb.append("- Saves, cache JIT e arquivos do jogo NÃO vão neste zip.\n");
+        sb.append("- hp_hotfirst.txt, quando presente, é só a lista de ")
+          .append("shaders gravada em dxvk321_cache/; os binários de ")
+          .append("cache não vão.\n");
         sb.append("- config_snapshot.txt traz o cabeçalho de diagnóstico ")
           .append("e as preferências do launcher no momento da geração.\n");
         return sb.toString();

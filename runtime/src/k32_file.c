@@ -11,6 +11,7 @@
 #include "w64.h"
 #include "hp_spike_prof.h"
 #include "hp_wave4.h"
+#include "hp_dir_merge.h"
 #include "io_cache.h"
 #define HP_W13_CACHE_IMPL 1   /* wave13 item 3: cache state lives in this TU */
 #include "hp_wave13.h"
@@ -169,6 +170,10 @@ static uint32_t errno_to_win(int e)
 /* ------------------------------------------------------------------ file objects */
 typedef struct {
     int fd; int is_dir; int std; char path[1024]; DIR *dirp;
+    /* Cheats & Mods: merged game+overlay snapshot for
+     * NtQueryDirectoryFile when path is in the game tree
+     * (hp_dir_merge.h); NULL = old streaming dirp behaviour. */
+    hp_dir_entry_t *nt_snap; int nt_n, nt_i;
     /* io_cache: pak_path = *.pak (any mode), is_pak = read-only .pak
      * eligible for the block LRU, writable = opened with write access. */
     uint64_t dev, ino, file_size;
@@ -223,6 +228,7 @@ static fobj_t *fobj_new(void)
 static void fobj_recycle(fobj_t *o)
 {
     if (!o) return;
+    free(o->nt_snap); o->nt_snap = NULL; o->nt_n = o->nt_i = 0;
     pthread_mutex_destroy(&o->seq_mu); /* re-init on pool reuse */
     if (hp_wave4_cleanup_on()) {
         pthread_mutex_lock(&g_fobj_pool_mu);
@@ -959,9 +965,91 @@ static void CopyFileExW_(CPU *c)
     RET(1);
 }
 
+
+/* Cheats & Mods: merged enumeration of a game-tree directory.
+ * Imported mod .pak files live only in <userdir>/game_overlay;
+ * opening one by name already prefers the overlay, but listing
+ * C:\Game must also SEE it or the guest patch scan misses it.
+ * When dir has a game<->overlay counterpart, both sides are read
+ * fresh (never the wave13 cache: HP_DIRCACHE stays OFF) and merged
+ * with overlay-wins dedupe. No counterpart = NULL, and callers keep
+ * their exact old path. Returns malloc'd entries (caller frees),
+ * or NULL when there is no counterpart / neither side opens /
+ * allocation fails; *count_out and *any_side_out describe it. */
+static hp_dir_entry_t *read_dir_entries(const char *dir, int from_overlay,
+                                        int *count_out, int *opened_out)
+{
+    *count_out = 0;
+    *opened_out = 0;
+    DIR *d = opendir(dir);
+    if (!d) return NULL;
+    *opened_out = 1;
+    int cap = 64, n = 0;
+    hp_dir_entry_t *ents = malloc(sizeof *ents * (size_t)cap);
+    if (!ents) { closedir(d); *count_out = -1; return NULL; } /* OOM */
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strlen(de->d_name) >= sizeof ents[0].name) continue;
+        if (n >= cap) {
+            cap *= 2;
+            hp_dir_entry_t *grown = realloc(ents, sizeof *ents * (size_t)cap);
+            if (!grown) { free(ents); closedir(d); *count_out = -1; return NULL; }
+            ents = grown;
+        }
+        memset(&ents[n], 0, sizeof ents[n]);
+        snprintf(ents[n].name, sizeof ents[n].name, "%s", de->d_name);
+        char full[2048];
+        snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+        ents[n].has_stat = stat(full, &ents[n].st) == 0;
+        ents[n].from_overlay = from_overlay;
+        n++;
+    }
+    closedir(d);
+    *count_out = n;
+    return ents;
+}
+
+static hp_dir_entry_t *merged_dir_snapshot(const char *dir, int *count_out,
+                                           int *any_side_out)
+{
+    *count_out = 0;
+    *any_side_out = 0;
+    char counterpart[1400];
+    int dir_is_overlay = 0;
+    if (!hp_overlay_counterpart(dir, w64_gamedir, w64_userdir,
+                                counterpart, sizeof counterpart,
+                                &dir_is_overlay))
+        return NULL;
+    const char *base_dir = dir_is_overlay ? counterpart : dir;
+    const char *overlay_dir = dir_is_overlay ? dir : counterpart;
+    int n_base = 0, n_overlay = 0, opened_base = 0, opened_overlay = 0;
+    hp_dir_entry_t *base = read_dir_entries(base_dir, 0, &n_base, &opened_base);
+    hp_dir_entry_t *overlay = read_dir_entries(overlay_dir, 1, &n_overlay,
+                                               &opened_overlay);
+    *any_side_out = opened_base || opened_overlay;
+    if (!*any_side_out) { free(base); free(overlay); return NULL; }
+    /* One side missing (no overlay yet / game subdir only in the
+     * overlay) still merges: the present side is the listing. An
+     * allocation failure (count -1) on a side that DID open must
+     * not silently drop its entries: fall back to the old path. */
+    if (n_base < 0 || n_overlay < 0) {
+        free(base); free(overlay); *any_side_out = 0; return NULL;
+    }
+    int cap = n_base + n_overlay;
+    hp_dir_entry_t *out = malloc(sizeof *out * (size_t)(cap ? cap : 1));
+    if (!out) { free(base); free(overlay); *any_side_out = 0; return NULL; }
+    int n = hp_dir_merge(base, n_base, overlay, n_overlay, out, cap);
+    free(base);
+    free(overlay);
+    if (n < 0) { free(out); *any_side_out = 0; return NULL; }
+    *count_out = n;
+    return out;
+}
+
 /* ------------------------------------------------------------------ find */
 typedef struct { DIR *d; char dir[1024]; char pat[256];
-                 hp_w13_dirent_t *snap; int snap_n, snap_i; } findobj_t;  /* wave13 item 3 */
+                 hp_w13_dirent_t *snap; int snap_n, snap_i;  /* wave13 item 3 */
+                 hp_dir_entry_t *merged; int merged_n, merged_i; } findobj_t;
 static findobj_t *g_find_pool[FIND_POOL_CAP]; static int g_find_pool_n;
 static findobj_t *findobj_new(void)
 {
@@ -981,6 +1069,7 @@ static void findobj_recycle(findobj_t *f)
 {
     if (!f) return;
     free(f->snap); f->snap = NULL; f->snap_n = f->snap_i = 0; /* wave13 */
+    free(f->merged); f->merged = NULL; f->merged_n = f->merged_i = 0;
     if (hp_wave4_cleanup_on()) {
         pthread_mutex_lock(&g_fobj_pool_mu);
         if (g_find_pool_n < FIND_POOL_CAP) {
@@ -1047,6 +1136,17 @@ static int wild(const char *p, const char *s)
 }
 static int find_fill(findobj_t *f, uint8_t *b)
 {
+    if (f->merged) {            /* game+overlay merged listing */
+        while (f->merged_i < f->merged_n) {
+            hp_dir_entry_t *e = &f->merged[f->merged_i++];
+            if (!wild(f->pat, e->name) || !e->has_stat) continue;
+            memset(b, 0, 592);
+            fill_attr_from_stat(&e->st, e->name, b);
+            utf8_to_w16(e->name, (uint16_t *)(b + 44), 260);
+            return 1;
+        }
+        return 0;
+    }
     if (f->snap) {              /* wave13: cached listing snapshot, no readdir/stat */
         while (f->snap_i < f->snap_n) {
             hp_w13_dirent_t *e = &f->snap[f->snap_i++];
@@ -1085,6 +1185,19 @@ static uint64_t find_first(const char *win, uint8_t *data)
     const char *ow = win + strlen(win);
     while (ow > win && ow[-1] != '\\' && ow[-1] != '/') ow--;
     snprintf(f->pat, sizeof f->pat, "%s", ow);
+    /* Game-tree dirs list game+overlay merged so overlay-only mod
+     * .pak files are visible to the guest patch scan. Only when a
+     * side actually opened; otherwise the old paths below decide
+     * the error exactly as before. */
+    {
+        int any_side = 0;
+        f->merged = merged_dir_snapshot(f->dir, &f->merged_n, &any_side);
+        if (f->merged && any_side) {
+            if (!find_fill(f, data)) { findobj_recycle(f); w64_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE; }
+            return w64_handle_new(H_FIND, f);
+        }
+        free(f->merged); f->merged = NULL; f->merged_n = f->merged_i = 0;
+    }
     f->snap = hp_w13_list_snapshot(f->dir, &f->snap_n);   /* NULL -> streaming fallback */
     if (f->snap) {
         if (!find_fill(f, data)) { findobj_recycle(f); w64_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE; }
@@ -1148,39 +1261,90 @@ static void NtQueryDirectoryFile_(CPU *c)
         char *m = hp_scratch_w16((const uint16_t *)(uintptr_t)rd64(umask + 8), rd16(umask) / 2, &tok);
         snprintf(mask, sizeof mask, "%s", m ? m : ""); hp_scratch_release(&tok);
     }
-    int first = !o->dirp;
-    if (!o->dirp || restart) { if (o->dirp) closedir(o->dirp); o->dirp = opendir(o->path); }
-    if (!o->dirp) RET(0xC0000034u);                                 /* STATUS_OBJECT_NAME_NOT_FOUND */
-    uint32_t off = 0, prev = (uint32_t)-1, n = 0;
-    for (;;) {
-        long pos = telldir(o->dirp);
-        struct dirent *de = readdir(o->dirp);
-        if (!de) break;
-        if (mask[0] && strcmp(mask, "*") && !wild_match(mask, de->d_name)) continue;
-        uint16_t wname[520];
-        utf8_to_w16(de->d_name, wname, 520);
-        uint32_t nl = (uint32_t)w16len(wname) * 2;
-        uint32_t need = (name_off + nl + 7) & ~7u;
-        if (off + name_off + nl > len) { seekdir(o->dirp, pos); break; }
-        char full[2048];
-        snprintf(full, sizeof full, "%s/%s", o->path, de->d_name);
-        struct stat st;
-        if (hp_w13_stat(full, &st)) memset(&st, 0, sizeof st);
-        uint64_t e = buf + off;
-        memset((void *)(uintptr_t)e, 0, name_off);
-        if (cls == 12) { wr32(e + 8, nl); }
-        else {
-            uint64_t ct = ft_from_ts(st.st_ctim), at = ft_from_ts(st.st_atim), mt = ft_from_ts(st.st_mtim);
-            wr64(e + 8, mt); wr64(e + 16, at); wr64(e + 24, mt); wr64(e + 32, ct);
-            uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
-            wr64(e + 40, size); wr64(e + 48, (size + 4095) & ~4095ull);
-            wr32(e + 56, attrs_of(&st, de->d_name)); wr32(e + 60, nl);
-            if (cls == 37 || cls == 38) wr64(e + (cls == 38 ? 72 : 96), (uint64_t)st.st_ino);
+    /* Cheats & Mods: a game-tree directory enumerates game+overlay
+     * merged (same snapshot as FindFirstFile), so overlay-only mod
+     * .pak files are visible here too. o->path may be either side
+     * (name translation prefers an existing overlay dir); the
+     * counterpart logic sorts out which is base and which overlay.
+     * No counterpart (outside C:\Game) keeps the streaming path. */
+    int first = !o->dirp && !o->nt_snap;
+    if (restart) {
+        free(o->nt_snap); o->nt_snap = NULL; o->nt_n = o->nt_i = 0;
+        if (o->dirp) { closedir(o->dirp); o->dirp = NULL; }
+    }
+    if (!o->nt_snap && !o->dirp) {
+        int any_side = 0;
+        o->nt_snap = merged_dir_snapshot(o->path, &o->nt_n, &any_side);
+        o->nt_i = 0;
+        if (o->nt_snap && !any_side) {
+            free(o->nt_snap); o->nt_snap = NULL; o->nt_n = 0;
         }
-        memcpy((void *)(uintptr_t)(e + name_off), wname, nl);
-        if (prev != (uint32_t)-1) wr32(buf + prev, off - prev);
-        prev = off; off += need; n++;
-        if (single) break;
+    }
+    uint32_t off = 0, prev = (uint32_t)-1, n = 0;
+    if (o->nt_snap) {
+        while (o->nt_i < o->nt_n) {
+            hp_dir_entry_t *de = &o->nt_snap[o->nt_i];
+            if (mask[0] && strcmp(mask, "*") && !wild_match(mask, de->name)) {
+                o->nt_i++;
+                continue;
+            }
+            uint16_t wname[520];
+            utf8_to_w16(de->name, wname, 520);
+            uint32_t nl = (uint32_t)w16len(wname) * 2;
+            uint32_t need = (name_off + nl + 7) & ~7u;
+            if (off + name_off + nl > len) break; /* not consumed */
+            struct stat st;
+            if (de->has_stat) st = de->st; else memset(&st, 0, sizeof st);
+            uint64_t e = buf + off;
+            memset((void *)(uintptr_t)e, 0, name_off);
+            if (cls == 12) { wr32(e + 8, nl); }
+            else {
+                uint64_t ct = ft_from_ts(st.st_ctim), at = ft_from_ts(st.st_atim), mt = ft_from_ts(st.st_mtim);
+                wr64(e + 8, mt); wr64(e + 16, at); wr64(e + 24, mt); wr64(e + 32, ct);
+                uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+                wr64(e + 40, size); wr64(e + 48, (size + 4095) & ~4095ull);
+                wr32(e + 56, attrs_of(&st, de->name)); wr32(e + 60, nl);
+                if (cls == 37 || cls == 38) wr64(e + (cls == 38 ? 72 : 96), (uint64_t)st.st_ino);
+            }
+            memcpy((void *)(uintptr_t)(e + name_off), wname, nl);
+            if (prev != (uint32_t)-1) wr32(buf + prev, off - prev);
+            prev = off; off += need; n++;
+            o->nt_i++;
+            if (single) break;
+        }
+    } else {
+        if (!o->dirp) o->dirp = opendir(o->path);
+        if (!o->dirp) RET(0xC0000034u);                             /* STATUS_OBJECT_NAME_NOT_FOUND */
+        for (;;) {
+            long pos = telldir(o->dirp);
+            struct dirent *de = readdir(o->dirp);
+            if (!de) break;
+            if (mask[0] && strcmp(mask, "*") && !wild_match(mask, de->d_name)) continue;
+            uint16_t wname[520];
+            utf8_to_w16(de->d_name, wname, 520);
+            uint32_t nl = (uint32_t)w16len(wname) * 2;
+            uint32_t need = (name_off + nl + 7) & ~7u;
+            if (off + name_off + nl > len) { seekdir(o->dirp, pos); break; }
+            char full[2048];
+            snprintf(full, sizeof full, "%s/%s", o->path, de->d_name);
+            struct stat st;
+            if (hp_w13_stat(full, &st)) memset(&st, 0, sizeof st);
+            uint64_t e = buf + off;
+            memset((void *)(uintptr_t)e, 0, name_off);
+            if (cls == 12) { wr32(e + 8, nl); }
+            else {
+                uint64_t ct = ft_from_ts(st.st_ctim), at = ft_from_ts(st.st_atim), mt = ft_from_ts(st.st_mtim);
+                wr64(e + 8, mt); wr64(e + 16, at); wr64(e + 24, mt); wr64(e + 32, ct);
+                uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+                wr64(e + 40, size); wr64(e + 48, (size + 4095) & ~4095ull);
+                wr32(e + 56, attrs_of(&st, de->d_name)); wr32(e + 60, nl);
+                if (cls == 37 || cls == 38) wr64(e + (cls == 38 ? 72 : 96), (uint64_t)st.st_ino);
+            }
+            memcpy((void *)(uintptr_t)(e + name_off), wname, nl);
+            if (prev != (uint32_t)-1) wr32(buf + prev, off - prev);
+            prev = off; off += need; n++;
+            if (single) break;
+        }
     }
     uint32_t status = 0;
     if (!n) status = (first && !mask[0]) ? 0xC000000Fu /* NO_SUCH_FILE */ : 0x80000006u /* NO_MORE_FILES */;

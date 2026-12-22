@@ -226,6 +226,10 @@ public class Re7Activity extends SDLActivity {
     static native void nativeThermalHeadroom(int headroomMilli);
     static native void nativeMemoryEvent(int trimLevel, long availMb, long thresholdMb, boolean lowMemory);
     static native int nativeGetBootStage();
+    /* Read-only cheat-profile scanner (hp_scan.c). Mark returns the
+     * HP_SCAN_* state; status packs state|marks<<8|candidates<<16. */
+    static native int nativeScanMark();
+    static native long nativeScanStatus();
 
     @Override protected void onCreate(Bundle b) {
         /* Normalize before super/SDL: SDLActivity.onCreate reads
@@ -303,6 +307,16 @@ public class Re7Activity extends SDLActivity {
         String vramMb = (in != null && in.hasExtra("vram_mb")) ? in.getStringExtra("vram_mb") : prefs.getString(Launcher.PREF_VRAM_MB, MaliPreset.VRAM_MB);
         int rumbleMode = (in != null && in.hasExtra("rumble_mode")) ? in.getIntExtra("rumble_mode", 3) : prefs.getInt(Launcher.PREF_RUMBLE, 3);
         float mouseSens = (in != null && in.hasExtra("mouse_sens")) ? in.getFloatExtra("mouse_sens", 1.0f) : prefs.getFloat(Launcher.PREF_MOUSE_SENS, 1.0f);
+        // Cheats & Mods: default OFF; extra wins, pref is the
+        // fallback (direct/autostart launches). Exported as
+        // HP_CHEAT_* below; the runtime records the request and
+        // writes nothing without a verified memory profile.
+        boolean cheatHealth = (in != null && in.hasExtra("cheat_health")) ? in.getBooleanExtra("cheat_health", false) : prefs.getBoolean(Launcher.PREF_CHEAT_HEALTH, false);
+        boolean cheatAmmo = (in != null && in.hasExtra("cheat_ammo")) ? in.getBooleanExtra("cheat_ammo", false) : prefs.getBoolean(Launcher.PREF_CHEAT_AMMO, false);
+        boolean cheatNoReload = (in != null && in.hasExtra("cheat_no_reload")) ? in.getBooleanExtra("cheat_no_reload", false) : prefs.getBoolean(Launcher.PREF_CHEAT_NO_RELOAD, false);
+        boolean cheatItems = (in != null && in.hasExtra("cheat_items")) ? in.getBooleanExtra("cheat_items", false) : prefs.getBoolean(Launcher.PREF_CHEAT_ITEMS, false);
+        boolean cheatHighDamage = (in != null && in.hasExtra("cheat_high_damage")) ? in.getBooleanExtra("cheat_high_damage", false) : prefs.getBoolean(Launcher.PREF_CHEAT_HIGH_DAMAGE, false);
+        boolean cheatScan = (in != null && in.hasExtra("cheat_scan")) ? in.getBooleanExtra("cheat_scan", false) : prefs.getBoolean(Launcher.PREF_CHEAT_SCAN, false);
 
         boolean waitEffective = configurePrecompileWait(waitRequested,
                 jitPrecompileWait && jitCompat);
@@ -350,6 +364,12 @@ public class Re7Activity extends SDLActivity {
         // boot; toggling in the launcher applies next game start.
         // debug.re7recomp.env HP_TOPO_ADAPT=1/0 still wins natively.
         nativeSetenv("HP_TOPO_ADAPT", topoAdapt ? "1" : "0");
+        nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
+        nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
+        nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");
+        nativeSetenv("HP_CHEAT_ITEMS", cheatItems ? "1" : "0");
+        nativeSetenv("HP_CHEAT_HIGH_DAMAGE", cheatHighDamage ? "1" : "0");
+        nativeSetenv("HP_CHEAT_SCAN", cheatScan ? "1" : "0");
         nativeSetenv("RE2_DXVK_BACKEND", dxvkVer != null ? dxvkVer : "3.2.1");
         nativeSetenv("RE2_DXVK_ASYNC", dxvkAsync != null ? dxvkAsync : "gpl_async");
         if (vramMb != null && !vramMb.isEmpty() && !"auto".equals(vramMb)) nativeSetenv("W64_VRAM_MB", vramMb);

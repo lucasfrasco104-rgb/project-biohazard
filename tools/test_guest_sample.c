@@ -27,6 +27,11 @@ int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
     return 0;
 }
 long w64_guest_sample_main_tid(void) { return 0; }
+int w64_guest_sample_tids(long *out, int cap)
+{
+    (void)out; (void)cap;
+    return 0;
+}
 
 static void test_pdata(void)
 {
@@ -191,6 +196,202 @@ static void test_unblock(void)
     printf("unblock ok\n");
 }
 
+static void test_classify(void)
+{
+    /* Path -> v1 kind (same rules the maps ranges always used). */
+    assert(hp_gs_classify_path("/data/app/lib/arm64/libhp_dxvk_321.so") == HP_GS_DXVK);
+    assert(hp_gs_classify_path("/apex/com.android.runtime/lib64/bionic/libc.so") == HP_GS_LIBC);
+    assert(hp_gs_classify_path("/data/app/lib/arm64/libc++_shared.so") == HP_GS_LIBC);
+    assert(hp_gs_classify_path("/data/app/lib/arm64/libmain.so") == HP_GS_MAIN);
+    assert(hp_gs_classify_path("/vendor/lib64/hw/vulkan.mali.so") == HP_GS_DRIVER);
+    assert(hp_gs_classify_path("/data/app/lib/arm64/libSDL3.so") == HP_GS_OTHER);
+    assert(hp_gs_classify_path(NULL) == HP_GS_OTHER);
+    assert(hp_gs_classify_path("") == HP_GS_OTHER);
+
+    /* WAIT: blocking wrappers, incl. bionic internal names. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_cond_wait") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_cond_timedwait") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__pthread_cond_timedwait") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__futex_wait_ex") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "ppoll") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "epoll_wait") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "nanosleep") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "clock_nanosleep") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "sigsuspend") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "read") == HP_GS2_WAIT);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__write_chk") == HP_GS2_WAIT);
+    /* Futex wake is a quick syscall, not waiting. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__futex_wake_ex") == HP_GS2_LIBC_OTHER);
+
+    /* LOCK: own category, never folded into wait/work. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_mutex_lock") == HP_GS2_LIBC_LOCK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_mutex_timedlock") == HP_GS2_LIBC_LOCK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_rwlock_rdlock") == HP_GS2_LIBC_LOCK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_spin_lock") == HP_GS2_LIBC_LOCK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__cxa_guard_acquire") == HP_GS2_LIBC_LOCK);
+    /* clock_* contains "lock" as substring: must NOT be lock. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "clock_gettime") == HP_GS2_LIBC_OTHER);
+    /* Unlock is not acquisition. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_mutex_unlock") == HP_GS2_LIBC_OTHER);
+    /* Trylock never blocks: quick attempt, not lock waiting. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_mutex_trylock") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_spin_trylock") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_rwlock_tryrdlock") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "pthread_rwlock_trywrlock") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__pthread_mutex_trylock") == HP_GS2_LIBC_OTHER);
+
+    /* WORK: memory/string/allocator, incl. NEON/IFUNC variants. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "memcpy") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "__memcpy_aarch64_simd") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "memmove") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "memset") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "malloc") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "free") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "realloc") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "calloc") == HP_GS2_LIBC_WORK);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "_Znwm") == HP_GS2_LIBC_WORK);
+
+    /* Unknown / unresolved: visibly other, never guessed. */
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, NULL) == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "syscall") == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_LIBC, "getpid") == HP_GS2_LIBC_OTHER);
+
+    /* Non-libc modules keep their range category even when the
+     * symbol name looks like libc work/wait. */
+    assert(hp_gs_classify_symbol(HP_GS_DXVK, "memcpy") == HP_GS2_DXVK);
+    assert(hp_gs_classify_symbol(HP_GS_DRIVER, "pthread_cond_wait") == HP_GS2_DRIVER);
+    assert(hp_gs_classify_symbol(HP_GS_MAIN, "memcpy") == HP_GS2_RUNTIME);
+    assert(hp_gs_classify_symbol(HP_GS_OTHER, NULL) == HP_GS2_OTHER);
+    assert(hp_gs_classify_symbol(HP_GS_NO_INDEX, NULL) == HP_GS2_NO_INDEX);
+    assert(hp_gs_classify_symbol(HP_GS_GUEST, NULL) == HP_GS2_GUEST);
+    printf("classify ok\n");
+}
+
+static void test_parse_stat(void)
+{
+    uint64_t u = 0, st = 0;
+    /* fields: pid (comm) state ppid pgrp session tty tpgid flags
+     * minflt cminflt majflt cmajflt utime stime ... */
+    assert(hp_gs_parse_stat_cpu(
+        "1234 (re7) S 1 2 3 0 -1 4194304 100 0 0 0 500 60 0 0 20 0 8",
+        &u, &st) && u == 500 && st == 60);
+    /* comm with spaces and parentheses: parse after LAST ')'. */
+    assert(hp_gs_parse_stat_cpu(
+        "99 (DXVK (render) thread) R 1 2 3 0 -1 0 0 0 0 0 12345 678 0",
+        &u, &st) && u == 12345 && st == 678);
+    assert(hp_gs_parse_stat_cpu("7 (x) S 1 2 3 0 -1 0 0 0 0 0 0 0",
+                                &u, &st) && u == 0 && st == 0);
+    assert(!hp_gs_parse_stat_cpu(NULL, &u, &st));
+    assert(!hp_gs_parse_stat_cpu("no parens here", &u, &st));
+    assert(!hp_gs_parse_stat_cpu("1 (x) S 1 2", &u, &st)); /* truncated */
+    assert(!hp_gs_parse_stat_cpu("", &u, &st));
+    printf("parse_stat ok\n");
+}
+
+static int approx(double a, double b)
+{
+    double d = a - b;
+    return d < 1e-9 && d > -1e-9;
+}
+
+/* Per-series CPU validity (review finding): a series invalid at
+ * either boundary is -1.0, never fake 0.0 and never a delta
+ * against an unread 0 (lifetime ticks). dt=1s, tck=100, so
+ * 50 ticks = 0.50 cores. */
+static void test_cpu_cores(void)
+{
+    const uint64_t dt = 1000000000ull;
+    const long tck = 100;
+    hp_gs_cpu_snapshot_t prev, now;
+
+    /* Process series: valid both ends, then each failure mode. */
+    memset(&prev, 0, sizeof prev);
+    memset(&now, 0, sizeof now);
+    prev.proc_ticks = 1000; prev.proc_valid = 1;
+    now.proc_ticks = 1150; now.proc_valid = 1;
+    assert(approx(hp_gs_cpu_proc_cores(&prev, &now, dt, tck), 1.5));
+    prev.proc_valid = 0;
+    assert(hp_gs_cpu_proc_cores(&prev, &now, dt, tck) == -1.0);
+    prev.proc_valid = 1; now.proc_valid = 0;
+    assert(hp_gs_cpu_proc_cores(&prev, &now, dt, tck) == -1.0);
+    now.proc_valid = 1; now.proc_ticks = 900; /* backwards */
+    assert(hp_gs_cpu_proc_cores(&prev, &now, dt, tck) == -1.0);
+    now.proc_ticks = 1150;
+    assert(hp_gs_cpu_proc_cores(&prev, &now, 0, tck) == -1.0);
+    assert(hp_gs_cpu_proc_cores(&prev, &now, dt, 0) == -1.0);
+    assert(hp_gs_cpu_proc_cores(NULL, &now, dt, tck) == -1.0);
+    assert(hp_gs_cpu_proc_cores(&prev, NULL, dt, tck) == -1.0);
+
+    /* Main series: absent/unread at either end is -1.0, even
+     * when the other end carries huge lifetime ticks. */
+    memset(&prev, 0, sizeof prev);
+    memset(&now, 0, sizeof now);
+    prev.main_tid = now.main_tid = 42;
+    prev.main_ticks = 500; prev.main_valid = 1;
+    now.main_ticks = 550; now.main_valid = 1;
+    assert(approx(hp_gs_cpu_main_cores(&prev, &now, dt, tck), 0.5));
+    prev.main_valid = 0; prev.main_ticks = 0; /* unread prev */
+    now.main_ticks = 100000;                  /* lifetime ticks */
+    assert(hp_gs_cpu_main_cores(&prev, &now, dt, tck) == -1.0);
+    now.main_valid = 0; now.main_ticks = 0;   /* unread both */
+    assert(hp_gs_cpu_main_cores(&prev, &now, dt, tck) == -1.0);
+    prev.main_valid = 1; prev.main_ticks = 500;
+    now.main_valid = 1; now.main_ticks = 550;
+    now.main_tid = 43; /* different thread: not the same series */
+    assert(hp_gs_cpu_main_cores(&prev, &now, dt, tck) == -1.0);
+    prev.main_tid = now.main_tid = 0; /* unknown main */
+    assert(hp_gs_cpu_main_cores(&prev, &now, dt, tck) == -1.0);
+    assert(hp_gs_cpu_main_cores(NULL, &now, dt, tck) == -1.0);
+
+    /* Guest series: intersection only. Tid 10 leaves, tid 40
+     * enters with huge lifetime ticks; only 20 (+50) and 30
+     * (+0) count. */
+    memset(&prev, 0, sizeof prev);
+    memset(&now, 0, sizeof now);
+    prev.n_tids = 3;
+    prev.tids[0] = (hp_gs_cpu_tid_t){ 10, 100, 1 };
+    prev.tids[1] = (hp_gs_cpu_tid_t){ 20, 200, 1 };
+    prev.tids[2] = (hp_gs_cpu_tid_t){ 30, 300, 1 };
+    now.n_tids = 3;
+    now.tids[0] = (hp_gs_cpu_tid_t){ 20, 250, 1 };
+    now.tids[1] = (hp_gs_cpu_tid_t){ 30, 300, 1 };
+    now.tids[2] = (hp_gs_cpu_tid_t){ 40, 100000, 1 };
+    assert(approx(hp_gs_cpu_guest_cores(&prev, &now, dt, tck), 0.5));
+
+    /* Read failed on one side: that tid is excluded from both
+     * sides (no lifetime delta), the common tid still counts. */
+    prev.tids[1].valid = 0; prev.tids[1].ticks = 0;
+    now.tids[0].ticks = 100000;
+    now.tids[1].ticks = 325; /* tid 30: +25 */
+    assert(approx(hp_gs_cpu_guest_cores(&prev, &now, dt, tck), 0.25));
+
+    /* No common tid: unusable, except genuinely zero guests. */
+    memset(&prev, 0, sizeof prev);
+    memset(&now, 0, sizeof now);
+    assert(approx(hp_gs_cpu_guest_cores(&prev, &now, dt, tck), 0.0));
+    now.n_tids = 1;
+    now.tids[0] = (hp_gs_cpu_tid_t){ 10, 5000, 1 }; /* all entered */
+    assert(hp_gs_cpu_guest_cores(&prev, &now, dt, tck) == -1.0);
+    prev = now; /* ...then all left */
+    memset(&now, 0, sizeof now);
+    assert(hp_gs_cpu_guest_cores(&prev, &now, dt, tck) == -1.0);
+    now.n_tids = 1;
+    now.tids[0] = (hp_gs_cpu_tid_t){ 20, 5000, 1 }; /* disjoint */
+    assert(hp_gs_cpu_guest_cores(&prev, &now, dt, tck) == -1.0);
+
+    /* Common tid going backwards (tid reuse) invalidates. */
+    now.tids[0] = (hp_gs_cpu_tid_t){ 10, 4000, 1 };
+    assert(hp_gs_cpu_guest_cores(&prev, &now, dt, tck) == -1.0);
+    /* Duplicate tid in a snapshot invalidates. */
+    now.n_tids = 2;
+    now.tids[0] = (hp_gs_cpu_tid_t){ 10, 5050, 1 };
+    now.tids[1] = (hp_gs_cpu_tid_t){ 10, 5050, 1 };
+    assert(hp_gs_cpu_guest_cores(&prev, &now, dt, tck) == -1.0);
+    assert(hp_gs_cpu_guest_cores(NULL, &now, dt, tck) == -1.0);
+    printf("cpu_cores ok\n");
+}
+
 int main(void)
 {
     test_pdata();
@@ -199,6 +400,9 @@ int main(void)
     test_count();
     test_verdict();
     test_unblock();
+    test_classify();
+    test_parse_stat();
+    test_cpu_cores();
     printf("test_guest_sample PASS\n");
     return 0;
 }

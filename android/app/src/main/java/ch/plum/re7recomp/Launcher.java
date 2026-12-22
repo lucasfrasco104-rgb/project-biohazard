@@ -121,7 +121,7 @@ public class Launcher extends Activity {
         }
     }
 
-    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6;
+    private static final int PICK_FOLDER = 1, PICK_PACK = 2, PICK_DRIVER = 3, EXPORT_LOG = 4, PICK_CACHE = 5, EXPORT_SAVES = 6, PICK_MOD = 7;
     private static final String CACHE_ZIP_NAME = "re7_mali_cache.zip";
     // Owner-uploaded ready-made Mali cache (283 MB ZIP) on Google Drive.
     private static final String CACHE_DRIVE_FILE_ID = "1jRY9UjiZwzTXjuXEOo3lFSQ8_vh1zvay";
@@ -183,6 +183,18 @@ public class Launcher extends Activity {
     static final String PREF_LOG_TAGS_FILTER = "log_tags_filter";        // sanitized saved-log tag filter (item 3, Tools)
     static final String PREF_LOG_TAGS_LAST = "log_tags_last";            // last tags typed when saving a log snapshot
     static final String PREF_UPDATE_LAST_CHECK_MS = "update_last_check_ms"; // in-app updater auto-check throttle (6h)
+    // Cheats & Mods: every cheat defaults OFF; a stored choice is
+    // respected and applies on the next game start (extras ->
+    // HP_CHEAT_* env). Effect is NOT proven yet (no verified memory
+    // profile; runtime logs writes=off) -- the tab says so plainly.
+    static final String PREF_CHEAT_HEALTH = "cheat_health";
+    static final String PREF_CHEAT_AMMO = "cheat_ammo";
+    static final String PREF_CHEAT_NO_RELOAD = "cheat_no_reload";
+    static final String PREF_CHEAT_ITEMS = "cheat_items";
+    static final String PREF_CHEAT_HIGH_DAMAGE = "cheat_high_damage";
+    // Read-only memory scanner for cheat-profile discovery
+    // (hp_scan.c): default OFF, marks from the Quick Menu.
+    static final String PREF_CHEAT_SCAN = "cheat_scan";
 
     private TextView status, helpView;
     private ProgressBar bar;
@@ -192,6 +204,17 @@ public class Launcher extends Activity {
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
+    // Cheats & Mods page (settings page 5, between Tools and Quick).
+    private Button cheatHealthBtn, cheatAmmoBtn, cheatNoReloadBtn;
+    private Button cheatItemsBtn, cheatHighDamageBtn, cheatScanBtn, cheatsOffAllBtn;
+    private Button importModBtn, removeModsBtn;
+    private TextView modsListText;
+    // Static like cutsceneConverting below: the import worker
+    // outlives this Activity, and recreation must not reset the
+    // guard and let a second import/remove run concurrently.
+    // ModManager.install/removeImported are synchronized as the
+    // second line of defence; onResume re-renders the list.
+    private static volatile boolean modImporting;
     // Cutscene conversion state is STATIC on purpose: the worker
     // thread outlives this Activity, which Android recreates on
     // rotation/theme/font/language change (no configChanges on
@@ -238,7 +261,7 @@ public class Launcher extends Activity {
     private Button saveProfileRenameBtn, saveProfileDeleteBtn;
     private Button heroProfileBtn, heroCacheBtn, heroMusicBtn, heroSettingsBtn, heroExportBtn;
     private Button heroFilesBtn, heroPackBtn; // 1 - files (folder / ZIP), slim AAA home
-    private Button[] navBtns; // 01 home .. 07 quick menu (settings sidebar)
+    private Button[] navBtns; // 01 home .. 08 quick menu (settings sidebar)
     private final java.util.Map<Button, View> settingRowContainers =
             new java.util.HashMap<>();
     // In-app updater (AppUpdater): pill beside the repo pill,
@@ -712,6 +735,12 @@ public class Launcher extends Activity {
             languageBtn.setText(getString(R.string.setting_language,
                     AppLocale.labelFor(AppLocale.current(this))));
         }
+        if (cheatHealthBtn != null) cheatHealthBtn.setText(getString(R.string.setting_cheat_health, getString(p.getBoolean(PREF_CHEAT_HEALTH, false) ? R.string.opt_on : R.string.opt_off)));
+        if (cheatAmmoBtn != null) cheatAmmoBtn.setText(getString(R.string.setting_cheat_ammo, getString(p.getBoolean(PREF_CHEAT_AMMO, false) ? R.string.opt_on : R.string.opt_off)));
+        if (cheatNoReloadBtn != null) cheatNoReloadBtn.setText(getString(R.string.setting_cheat_no_reload, getString(p.getBoolean(PREF_CHEAT_NO_RELOAD, false) ? R.string.opt_on : R.string.opt_off)));
+        if (cheatItemsBtn != null) cheatItemsBtn.setText(getString(R.string.setting_cheat_items, getString(p.getBoolean(PREF_CHEAT_ITEMS, false) ? R.string.opt_on : R.string.opt_off)));
+        if (cheatHighDamageBtn != null) cheatHighDamageBtn.setText(getString(R.string.setting_cheat_high_damage, getString(p.getBoolean(PREF_CHEAT_HIGH_DAMAGE, false) ? R.string.opt_on : R.string.opt_off)));
+        if (cheatScanBtn != null) cheatScanBtn.setText(getString(R.string.setting_cheat_scan, getString(p.getBoolean(PREF_CHEAT_SCAN, false) ? R.string.opt_on : R.string.opt_off)));
         restyleSettingRows();
         updateLaunchModeButtons(p);
         updateHero(p);
@@ -904,7 +933,7 @@ public class Launcher extends Activity {
         btn.setOutlineSpotShadowColor(Color.argb(140, 245, 197, 24));
     }
 
-    /** Slim AAA nav row (01..07): number in yellow, label, thin
+    /** Slim AAA nav row (01..08): number in yellow, label, thin
      *  selected slab in dark yellow with a yellow left edge drawn
      *  by the caller container. Styling only. */
     private void styleNavButton(Button btn, int number, int labelRes,
@@ -1359,9 +1388,12 @@ public class Launcher extends Activity {
     }
 
     private String cacheSizeLabel(long bytes) {
-        return bytes <= 0L
-                ? getString(R.string.status_jit_cache_empty)
-                : String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        if (bytes <= 0L) return getString(R.string.status_jit_cache_empty);
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) {
+            return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     /** The Launcher instance currently alive, for conversion
@@ -5099,7 +5131,7 @@ public class Launcher extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Slim numbered sidebar 01..07 (same nav as settings).
+        // Slim numbered sidebar 01..08 (same nav as settings).
         LinearLayout heroNav = new LinearLayout(this);
         heroNav.setOrientation(LinearLayout.VERTICAL);
         heroNav.setBackgroundColor(COL_SIDEBAR);
@@ -5130,7 +5162,8 @@ public class Launcher extends Activity {
                 R.string.nav_home, R.string.settings_tab_graphics,
                 R.string.settings_tab_performance,
                 R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools, R.string.nav_quick };
+                R.string.settings_tab_tools,
+                R.string.settings_tab_cheats_mods, R.string.nav_quick };
         for (int i = 0; i < navLabelRes.length; i++) {
             final int navIdx = i;
             Button nav = new Button(this);
@@ -5141,8 +5174,8 @@ public class Launcher extends Activity {
                 setAdvancedPanelVisible(true);
             });
             LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-            navLp.topMargin = dp(2);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
+            navLp.topMargin = dp(1);
             heroNav.addView(nav, navLp);
         }
         View navSpacer = new View(this);
@@ -5590,8 +5623,8 @@ public class Launcher extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sidebar.addView(profileCard);
 
-        // Areas 02..07 are pages 0..5; 01 Inicio is the home screen
-        // (nav row closes this panel). 07 Menu rapido explains every
+        // Areas 02..08 are pages 0..6; 01 Inicio is the home screen
+        // (nav row closes this panel). 08 Menu rapido explains every
         // in-game quick-menu item; the real controls live in game.
         settingsTabLabelRes = new int[] {
                 R.string.settings_tab_graphics,
@@ -5599,6 +5632,7 @@ public class Launcher extends Activity {
                 R.string.settings_tab_driver,
                 R.string.settings_tab_data,
                 R.string.settings_tab_tools,
+                R.string.settings_tab_cheats_mods,
                 R.string.nav_quick };
         settingsTabSubRes = new int[] {
                 R.string.settings_tab_graphics_sub,
@@ -5606,6 +5640,7 @@ public class Launcher extends Activity {
                 R.string.settings_tab_driver_sub,
                 R.string.settings_tab_data_sub,
                 R.string.settings_tab_tools_sub,
+                R.string.settings_tab_cheats_mods_sub,
                 R.string.nav_quick_sub };
         settingsHeaderSubRes = new int[] {
                 R.string.settings_header_graphics_sub,
@@ -5613,12 +5648,14 @@ public class Launcher extends Activity {
                 R.string.settings_header_driver_sub,
                 R.string.settings_header_data_sub,
                 R.string.settings_header_tools_sub,
+                R.string.settings_header_cheats_mods_sub,
                 R.string.settings_header_quick_sub };
         int[] panelNavRes = new int[] {
                 R.string.nav_home, R.string.settings_tab_graphics,
                 R.string.settings_tab_performance,
                 R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools, R.string.nav_quick };
+                R.string.settings_tab_tools,
+                R.string.settings_tab_cheats_mods, R.string.nav_quick };
         navBtns = new Button[panelNavRes.length];
         settingsTabBtns = navBtns;
         for (int i = 0; i < panelNavRes.length; i++) {
@@ -5634,8 +5671,8 @@ public class Launcher extends Activity {
             });
             navBtns[i] = tab;
             LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-            tabLp.topMargin = dp(2);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
+            tabLp.topMargin = dp(1);
             sidebar.addView(tab, tabLp);
         }
 
@@ -5855,28 +5892,97 @@ public class Launcher extends Activity {
         addSettingRow(pages[4], backupSavesBtn, R.string.caption_backup_saves);
         buildSaveProfilesSection(pages[4]);
         addSettingRow(pages[4], diagZipBtn, R.string.caption_diagnostic);
-        // 07 Menu rapido: every in-game item, explained. Passive
+        // Cheats & Mods (page 5): experimental toggles, default
+        // OFF, honest warning first -- the effect is not proven
+        // yet (no verified memory profile; runtime writes=off).
+        TextView cheatsWarning = new TextView(this);
+        cheatsWarning.setText(R.string.cheats_warning);
+        cheatsWarning.setTextColor(COL_MUTED);
+        cheatsWarning.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cheatsWarning.setPadding(dp(14), dp(10), dp(14), dp(10));
+        cheatsWarning.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        LinearLayout.LayoutParams cheatsWarnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cheatsWarnLp.topMargin = dp(6);
+        cheatsWarnLp.bottomMargin = dp(6);
+        pages[5].addView(cheatsWarning, cheatsWarnLp);
+        cheatHealthBtn = makeCheatToggle(PREF_CHEAT_HEALTH);
+        cheatAmmoBtn = makeCheatToggle(PREF_CHEAT_AMMO);
+        cheatNoReloadBtn = makeCheatToggle(PREF_CHEAT_NO_RELOAD);
+        cheatItemsBtn = makeCheatToggle(PREF_CHEAT_ITEMS);
+        cheatHighDamageBtn = makeCheatToggle(PREF_CHEAT_HIGH_DAMAGE);
+        cheatScanBtn = makeCheatToggle(PREF_CHEAT_SCAN);
+        addSettingRow(pages[5], cheatHealthBtn, R.string.caption_cheat_health);
+        addSettingRow(pages[5], cheatAmmoBtn, R.string.caption_cheat_ammo);
+        addSettingRow(pages[5], cheatNoReloadBtn, R.string.caption_cheat_no_reload);
+        addSettingRow(pages[5], cheatItemsBtn, R.string.caption_cheat_items);
+        addSettingRow(pages[5], cheatHighDamageBtn, R.string.caption_cheat_high_damage);
+        addSettingRow(pages[5], cheatScanBtn, R.string.caption_cheat_scan);
+        cheatsOffAllBtn = new Button(this);
+        cheatsOffAllBtn.setText(R.string.btn_cheats_off_all);
+        cheatsOffAllBtn.setOnClickListener(v -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(PREF_CHEAT_HEALTH, false)
+                    .putBoolean(PREF_CHEAT_AMMO, false)
+                    .putBoolean(PREF_CHEAT_NO_RELOAD, false)
+                    .putBoolean(PREF_CHEAT_ITEMS, false)
+                    .putBoolean(PREF_CHEAT_HIGH_DAMAGE, false)
+                    .putBoolean(PREF_CHEAT_SCAN, false)
+                    .apply();
+            updateSettingButtons();
+            status.setText(R.string.status_cheats_off_all);
+            Toast.makeText(this, R.string.status_cheats_off_all,
+                    Toast.LENGTH_SHORT).show();
+        });
+        addSettingRow(pages[5], cheatsOffAllBtn, R.string.caption_cheats_off_all);
+        // .pak mods: import into the overlay as the next patch,
+        // list what is installed, remove only what was imported here.
+        addInfoRow(pages[5], R.string.mods_title, R.string.caption_mods);
+        importModBtn = new Button(this);
+        importModBtn.setText(R.string.btn_import_mod);
+        importModBtn.setOnClickListener(v -> pickMod());
+        addSettingRow(pages[5], importModBtn, R.string.caption_import_mod);
+        TextView modsListTitle = new TextView(this);
+        modsListTitle.setText(R.string.mods_list_title);
+        modsListTitle.setTextColor(COL_AMBER);
+        modsListTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        modsListTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        modsListTitle.setLetterSpacing(0.08f);
+        modsListTitle.setPadding(dp(12), dp(10), dp(12), dp(2));
+        pages[5].addView(modsListTitle);
+        modsListText = new TextView(this);
+        modsListText.setTextColor(COL_TEXT);
+        modsListText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        modsListText.setPadding(dp(12), dp(2), dp(12), dp(6));
+        pages[5].addView(modsListText);
+        removeModsBtn = new Button(this);
+        removeModsBtn.setText(R.string.btn_remove_mods);
+        removeModsBtn.setOnClickListener(v -> removeImportedMods());
+        addSettingRow(pages[5], removeModsBtn, R.string.caption_remove_mods);
+        refreshModsList();
+        // 08 Menu rapido: every in-game item, explained. Passive
         // rows only -- the real controls are in PadView in game.
-        addInfoRow(pages[5], R.string.quick_touch, R.string.qcap_touch);
-        addInfoRow(pages[5], R.string.quick_hud, R.string.qcap_hud);
-        addInfoRow(pages[5], R.string.quick_pdata, R.string.qcap_pdata);
-        addInfoRow(pages[5], R.string.quick_fps_cap, R.string.qcap_fps);
-        addInfoRow(pages[5], R.string.quick_save_cache, R.string.qcap_savecache);
-        addInfoRow(pages[5], R.string.quick_export_log, R.string.qcap_export);
-        addInfoRow(pages[5], R.string.qm_capture_png, R.string.qcap_capture);
-        addInfoRow(pages[5], R.string.quick_edit_layout, R.string.qcap_edit);
-        addInfoRow(pages[5], R.string.quick_reset_layout, R.string.qcap_reset);
-        addInfoRow(pages[5], R.string.quick_opacity_label, R.string.qcap_opacity);
-        addInfoRow(pages[5], R.string.quick_scale_label, R.string.qcap_scale);
-        addInfoRow(pages[5], R.string.quick_sens_label, R.string.qcap_sens);
-        addInfoRow(pages[5], R.string.quick_rumble_label, R.string.qcap_rumble);
-        addInfoRow(pages[5], R.string.qm_cas, R.string.qcap_cas);
-        addInfoRow(pages[5], R.string.qm_telemetry, R.string.qcap_telemetry);
-        addInfoRow(pages[5], R.string.qm_memshed, R.string.qcap_memshed);
-        addInfoRow(pages[5], R.string.qm_backup_save, R.string.qcap_backup);
-        addInfoRow(pages[5], R.string.qm_tab_power, R.string.qcap_power);
-        addInfoRow(pages[5], R.string.quick_exit_to_launcher, R.string.qcap_exit);
-        addInfoRow(pages[5], R.string.quick_resume, R.string.qcap_resume);
+        addInfoRow(pages[6], R.string.quick_touch, R.string.qcap_touch);
+        addInfoRow(pages[6], R.string.quick_hud, R.string.qcap_hud);
+        addInfoRow(pages[6], R.string.quick_pdata, R.string.qcap_pdata);
+        addInfoRow(pages[6], R.string.quick_fps_cap, R.string.qcap_fps);
+        addInfoRow(pages[6], R.string.quick_save_cache, R.string.qcap_savecache);
+        addInfoRow(pages[6], R.string.quick_export_log, R.string.qcap_export);
+        addInfoRow(pages[6], R.string.qm_capture_png, R.string.qcap_capture);
+        addInfoRow(pages[6], R.string.quick_edit_layout, R.string.qcap_edit);
+        addInfoRow(pages[6], R.string.quick_reset_layout, R.string.qcap_reset);
+        addInfoRow(pages[6], R.string.quick_opacity_label, R.string.qcap_opacity);
+        addInfoRow(pages[6], R.string.quick_scale_label, R.string.qcap_scale);
+        addInfoRow(pages[6], R.string.quick_sens_label, R.string.qcap_sens);
+        addInfoRow(pages[6], R.string.quick_rumble_label, R.string.qcap_rumble);
+        addInfoRow(pages[6], R.string.qm_cas, R.string.qcap_cas);
+        addInfoRow(pages[6], R.string.qm_telemetry, R.string.qcap_telemetry);
+        addInfoRow(pages[6], R.string.qm_memshed, R.string.qcap_memshed);
+        addInfoRow(pages[6], R.string.qm_backup_save, R.string.qcap_backup);
+        addInfoRow(pages[6], R.string.qm_tab_power, R.string.qcap_power);
+        addInfoRow(pages[6], R.string.quick_exit_to_launcher, R.string.qcap_exit);
+        addInfoRow(pages[6], R.string.quick_resume, R.string.qcap_resume);
         col.removeView(helpView);
         helpView.setTextColor(COL_MUTED);
         LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
@@ -6065,7 +6171,7 @@ public class Launcher extends Activity {
         page.addView(rowBox, lp);
     }
 
-    /** Passive explained row (07 Menu rapido in the launcher): the
+    /** Passive explained row (08 Menu rapido in the launcher): the
      *  real control is in game; this only says what it does. */
     private void addInfoRow(LinearLayout page, int labelRes, int captionRes) {
         LinearLayout rowBox = new LinearLayout(this);
@@ -6101,6 +6207,142 @@ public class Launcher extends Activity {
         page.addView(rowBox, lp);
     }
 
+    /** One cheat toggle: default OFF, persisted, applies on the
+     *  next game start via extras -> HP_CHEAT_* env. */
+    private Button makeCheatToggle(String pref) {
+        Button btn = new Button(this);
+        btn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(pref, !p.getBoolean(pref, false)).apply();
+            updateSettingButtons();
+        });
+        return btn;
+    }
+
+    private File modsOverlayDir() {
+        return new File(userDir(this), "game_overlay");
+    }
+
+    private File modsRegistryFile() {
+        return new File(userDir(this), ModManager.REGISTRY_NAME);
+    }
+
+    /** Re-render the imported-mods list from the registry. */
+    private void refreshModsList() {
+        if (modsListText == null) return;
+        List<ModManager.ModRecord> records =
+                ModManager.listImported(modsRegistryFile());
+        if (records.isEmpty()) {
+            modsListText.setText(R.string.mods_none);
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (ModManager.ModRecord r : records) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(getString(R.string.mod_list_entry, r.originalName,
+                    r.patchFile, cacheSizeLabel(r.size)));
+        }
+        modsListText.setText(sb.toString());
+    }
+
+    private void pickMod() {
+        if (blockIfUpdateBusy()) return;
+        if (modImporting || cacheImporting || importer != null) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES,
+                new String[] { "application/octet-stream" });
+        try {
+            startActivityForResult(i, PICK_MOD);
+        } catch (Exception e) {
+            String msg = getString(R.string.status_mod_import_failed,
+                    String.valueOf(e.getMessage()));
+            status.setText(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Copy the picked .pak into the overlay as the next patch
+     *  (ModManager.install: temp + rename, never overwrites).
+     *  Runs on a worker thread; status + toast report the result
+     *  because the status line sits behind the settings panel. */
+    private void importMod(Uri uri) {
+        if (blockIfUpdateBusy()) return;
+        if (modImporting) return;
+        String name = queryDocumentName(uri);
+        if (!ModManager.isPakName(name)) {
+            status.setText(R.string.status_mod_not_pak);
+            Toast.makeText(this, R.string.status_mod_not_pak,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (queryDocumentSize(uri) == 0L) {
+            status.setText(R.string.status_mod_empty);
+            Toast.makeText(this, R.string.status_mod_empty,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        modImporting = true;
+        if (importModBtn != null) importModBtn.setEnabled(false);
+        status.setText(getString(R.string.status_mod_importing, name));
+        final File game = gameDir(this);
+        final File overlay = modsOverlayDir();
+        final File registry = modsRegistryFile();
+        new Thread(() -> {
+            String msg;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("openInputStream returned null");
+                ModManager.ModRecord r = ModManager.install(in, game, overlay,
+                        registry, name, System.currentTimeMillis());
+                msg = getString(R.string.status_mod_imported,
+                        r.originalName, r.patchFile);
+            } catch (Exception e) {
+                msg = getString(R.string.status_mod_import_failed,
+                        String.valueOf(e.getMessage()));
+            }
+            final String done = msg;
+            ui.post(() -> {
+                modImporting = false;
+                if (importModBtn != null) importModBtn.setEnabled(true);
+                if (isFinishing() || isDestroyed()) return;
+                status.setText(done);
+                Toast.makeText(this, done, Toast.LENGTH_LONG).show();
+                refreshModsList();
+            });
+        }, "mod-import").start();
+    }
+
+    /** Delete only the mods this tab imported (registry-named
+     *  overlay patches); official/manual patches are untouched. */
+    private void removeImportedMods() {
+        if (modImporting) return;
+        ModManager.RemoveResult r;
+        try {
+            r = ModManager.removeImported(
+                    modsOverlayDir(), modsRegistryFile());
+        } catch (IOException e) {
+            // Registry exists but could not be read: nothing was
+            // deleted and the registry is preserved; say so.
+            String msg = getString(R.string.status_mods_registry_unreadable);
+            status.setText(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            refreshModsList();
+            return;
+        }
+        String msg;
+        if (r.failed > 0) {
+            msg = getString(R.string.status_mods_remove_failed, r.failed);
+        } else if (r.removed + r.missing == 0) {
+            msg = getString(R.string.status_mods_none_to_remove);
+        } else {
+            msg = getString(R.string.status_mods_removed, r.removed);
+        }
+        status.setText(msg);
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        refreshModsList();
+    }
+
     private void selectSettingsTab(int idx) {
         // Page visibility must not depend on the sidebar buttons
         // existing yet: an early return here once left every
@@ -6115,7 +6357,8 @@ public class Launcher extends Activity {
                 R.string.nav_home, R.string.settings_tab_graphics,
                 R.string.settings_tab_performance,
                 R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools, R.string.nav_quick };
+                R.string.settings_tab_tools,
+                R.string.settings_tab_cheats_mods, R.string.nav_quick };
         for (int i = 0; navBtns != null && i < navBtns.length && i < panelNavRes.length; i++) {
             // Page idx is area idx+2, so nav row idx+1 is selected;
             // 01 Inicio is never selected inside the panel.
@@ -6366,6 +6609,9 @@ public class Launcher extends Activity {
         }
         updateJitCacheButton();
         updateSettingButtons();
+        // A mod import may have finished while this instance was
+        // paused/destroyed (modImporting is static); re-render.
+        refreshModsList();
         if (play != null && importer == null) refresh();
         showDriverFailureWarning();
         // Foreground again (not the autostart blip): surface
@@ -7001,6 +7247,27 @@ public class Launcher extends Activity {
             i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
             i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
+            // Cheats & Mods: default OFF, next-start only. The
+            // runtime logs [cheats] requested=... writes=off until
+            // a verified memory profile exists.
+            boolean cheatHealth = p.getBoolean(PREF_CHEAT_HEALTH, false);
+            boolean cheatAmmo = p.getBoolean(PREF_CHEAT_AMMO, false);
+            boolean cheatNoReload = p.getBoolean(PREF_CHEAT_NO_RELOAD, false);
+            boolean cheatItems = p.getBoolean(PREF_CHEAT_ITEMS, false);
+            boolean cheatHighDamage = p.getBoolean(PREF_CHEAT_HIGH_DAMAGE, false);
+            boolean cheatScan = p.getBoolean(PREF_CHEAT_SCAN, false);
+            i.putExtra("cheat_health", cheatHealth);
+            i.putExtra("cheat_ammo", cheatAmmo);
+            i.putExtra("cheat_no_reload", cheatNoReload);
+            i.putExtra("cheat_items", cheatItems);
+            i.putExtra("cheat_high_damage", cheatHighDamage);
+            i.putExtra("cheat_scan", cheatScan);
+            Log.i("RE7Recomp", "[settings] cheats health=" + (cheatHealth ? 1 : 0)
+                    + " ammo=" + (cheatAmmo ? 1 : 0)
+                    + " no_reload=" + (cheatNoReload ? 1 : 0)
+                    + " items=" + (cheatItems ? 1 : 0)
+                    + " high_damage=" + (cheatHighDamage ? 1 : 0)
+                    + " scan=" + (cheatScan ? 1 : 0));
             String overrideDxvk = normalizeIntent(getIntent()).getStringExtra("dxvk_ver");
             i.putExtra("dxvk_ver", overrideDxvk != null ? overrideDxvk : p.getString(PREF_DXVK_VER, "3.2.1"));
             i.putExtra("dxvk_async", p.getString(PREF_DXVK_ASYNC, "gpl_async"));
@@ -7129,6 +7396,12 @@ public class Launcher extends Activity {
                 updateSaveProfileUi();
                 if (play != null && importer == null) refresh();
                 ensureSaveProfilesAsync();
+            }
+            return;
+        }
+        if (req == PICK_MOD) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                importMod(data.getData());
             }
             return;
         }

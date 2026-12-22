@@ -11,6 +11,7 @@
 #include "prefetch.h"
 #include "aux_gate.h"
 #include "hp_fps_meter.h"
+#include "hp_scan.h"
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -1071,6 +1072,27 @@ JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeMemoryEvent(JNIE
                 wave3_shed_step(step, pct, avail_mb2, real);
         }
     }
+}
+
+/* Read-only cheat-profile scanner (hp_scan.c): Quick Menu mark tap.
+ * Returns the scanner state (HP_SCAN_*); the scan itself runs on
+ * its own low-priority thread and only reads guest memory. */
+JNIEXPORT jint JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeScanMark(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jint)hp_scan_mark();
+}
+
+/* Packed scanner status for the Quick Menu label, polled while the
+ * drawer is open: state | marks_done<<8 | candidates<<16 (capped). */
+JNIEXPORT jlong JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeScanStatus(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    uint64_t cand = hp_scan_candidates();
+    if (cand > 0xFFFFFFFFull) cand = 0xFFFFFFFFull;
+    return (jlong)((uint64_t)(hp_scan_state() & 0xFF) |
+                   ((uint64_t)(hp_scan_marks_done() & 0xFF) << 8) |
+                   (cand << 16));
 }
 
 JNIEXPORT void JNICALL Java_ch_plum_re7recomp_Re7Activity_nativeSyncCaches(JNIEnv *env, jclass cls)

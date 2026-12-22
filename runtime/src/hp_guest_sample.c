@@ -9,6 +9,7 @@
 #include "w64.h"
 #include "hp_guest_sample.h"
 
+#include <dlfcn.h> /* dladdr: sampler thread at dump time only */
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -26,6 +27,8 @@
 #define GS_RANGES_CAP 512u
 #define GS_MAX_OFF 0x100000ull  /* parity with lookup_host_pc cap */
 #define GS_WINDOW_FRAMES 150u   /* [spike-prof] cadence */
+#define GS_LIBC_PC_SLOTS 4096u  /* raw libc PCs, symbol-split at dump */
+#define GS_HOST_PC_SLOTS 4096u  /* raw runtime/other PCs, top-symbols */
 #define GS_WINDOW_MAX_NS 30000000000ull
 
 extern unsigned long hp_present_count(void);
@@ -34,6 +37,15 @@ extern size_t w64_jit_snapshot_code_map(uint64_t *pairs, size_t cap_pairs)
 
 typedef struct {
     hp_gs_slot_t slots[GS_SLOTS];
+    /* v2: raw host PCs for symbol classification at dump time.
+     * libc gets its own table so high-cardinality DXVK/driver
+     * PCs can never evict the futex/memcpy PCs the split needs;
+     * DXVK/driver PCs are not recorded at all (their category is
+     * already exact from the range bucket). Handler only does
+     * the same bounded atomic counting as guest slots. */
+    hp_gs_slot_t libc_pc[GS_LIBC_PC_SLOTS];
+    hp_gs_slot_t host_pc[GS_HOST_PC_SLOTS];
+    _Atomic uint64_t host_dropped;
     _Atomic uint64_t bucket[HP_GS_NKIND];
     _Atomic uint64_t bucket_main[HP_GS_NKIND];
     _Atomic uint64_t dropped;
@@ -141,6 +153,17 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
         int ridx = atomic_load_explicit(&g_ranges_idx,
                                         memory_order_acquire) & 1;
         kind = hp_gs_range_lookup(g_ranges[ridx], g_ranges_n[ridx], pc);
+        /* v2: record the raw PC for dump-time dladdr. Bounded
+         * atomic counting only -- no allocation/lock/IO here. */
+        if (kind == HP_GS_LIBC) {
+            if (!hp_gs_count(t->libc_pc, GS_LIBC_PC_SLOTS - 1, pc, is_main))
+                atomic_fetch_add_explicit(&t->host_dropped, 1,
+                                          memory_order_relaxed);
+        } else if (kind == HP_GS_MAIN || kind == HP_GS_OTHER) {
+            if (!hp_gs_count(t->host_pc, GS_HOST_PC_SLOTS - 1, pc, is_main))
+                atomic_fetch_add_explicit(&t->host_dropped, 1,
+                                          memory_order_relaxed);
+        }
     }
     atomic_fetch_add_explicit(&t->bucket[kind], 1, memory_order_relaxed);
     if (is_main)
@@ -178,22 +201,6 @@ static uint32_t gs_refresh_snapshot(void)
     return n;
 }
 
-static uint32_t gs_classify_path(const char *path)
-{
-    if (strstr(path, "libhp_dxvk"))
-        return HP_GS_DXVK;
-    if (strstr(path, "libvulkan") || strstr(path, "panvk") ||
-        strstr(path, "turnip") || strstr(path, "mesa") ||
-        strstr(path, "vulkan."))
-        return HP_GS_DRIVER;
-    if (strstr(path, "libc.so") || strstr(path, "libc++") ||
-        strstr(path, "libm.so") || strstr(path, "linker"))
-        return HP_GS_LIBC;
-    if (strstr(path, "libmain.so"))
-        return HP_GS_MAIN;
-    return HP_GS_OTHER;
-}
-
 /* Refresh executable-mapping ranges from /proc/self/maps (already
  * sorted by address). Sampler thread only; never in the handler. */
 static void gs_refresh_ranges(void)
@@ -220,7 +227,7 @@ static void gs_refresh_ranges(void)
         char *p = path;
         while (*p == ' ')
             p++;
-        uint32_t kind = gs_classify_path(p);
+        uint32_t kind = hp_gs_classify_path(p);
         if (n && g_ranges[nxt][n - 1].kind == kind &&
             g_ranges[nxt][n - 1].hi == lo) {
             g_ranges[nxt][n - 1].hi = hi; /* merge adjacent same-kind */
@@ -253,9 +260,97 @@ static void gs_publish_pdata(void)
     }
 }
 
+
+/* ---- v2 CPU-time snapshot (sampler thread only) ----
+ * Wall-clock samples cannot tell "parked in futex" from "busy in
+ * memcpy" when both sit in libc; kernel CPU accounting can.
+ * Once per window the sampler reads utime+stime for every
+ * registered guest tid (/proc/self/task/<tid>/stat) plus the
+ * whole process (/proc/self/stat, which also covers host-only
+ * threads the sampler never signals: DXVK render, SDL, itself).
+ * Delta ticks / CLK_TCK / window seconds = average busy cores.
+ * Validity is per series (hp_gs_cpu_snapshot_t in the header):
+ * proc, main and each guest tid carry their own read-ok flag,
+ * and a series invalid at either window boundary logs -1.00
+ * for that series only -- never a fake 0.00 (main tid absent
+ * from the set / stat unreadable) and never a delta against an
+ * unread 0 (a thread's lifetime ticks counted as one window).
+ * The guest delta sums only tids present and read ok in BOTH
+ * snapshots, so a tid entering/leaving/failing mid-window is
+ * excluded from both sides: under churn cpu_guest_cores is the
+ * common subset (a lower bound), while proc total stays exact
+ * but cannot attribute to guest vs host threads. Both are
+ * logged; neither is a per-sample weight. */
+
+static int gs_read_stat_cpu(const char *path, uint64_t *ticks_out)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (!n)
+        return 0;
+    buf[n] = 0;
+    uint64_t u = 0, st = 0;
+    if (!hp_gs_parse_stat_cpu(buf, &u, &st))
+        return 0;
+    *ticks_out = u + st;
+    return 1;
+}
+
+static hp_gs_cpu_snapshot_t gs_cpu_snapshot(void)
+{
+    hp_gs_cpu_snapshot_t c;
+    memset(&c, 0, sizeof c);
+    c.proc_valid = gs_read_stat_cpu("/proc/self/stat", &c.proc_ticks);
+    long tids[HP_GS_CPU_MAX_TIDS];
+    int n = w64_guest_sample_tids(tids, HP_GS_CPU_MAX_TIDS);
+    if (n < 0)
+        n = 0;
+    if (n > HP_GS_CPU_MAX_TIDS)
+        n = HP_GS_CPU_MAX_TIDS;
+    c.main_tid = w64_guest_sample_main_tid();
+    c.n_tids = n;
+    for (int i = 0; i < n; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/proc/self/task/%ld/stat", tids[i]);
+        c.tids[i].tid = tids[i];
+        c.tids[i].valid = gs_read_stat_cpu(path, &c.tids[i].ticks);
+        if (!c.tids[i].valid) {
+            c.tids[i].ticks = 0; /* unread: never a delta base */
+            c.missing++;
+        } else if (c.main_tid && tids[i] == c.main_tid) {
+            c.main_ticks = c.tids[i].ticks;
+            c.main_valid = 1;
+        }
+    }
+    /* main_valid stays 0 when the main tid is unknown, absent
+     * from the registered set, or its stat could not be read:
+     * cpu_main_cores then logs -1.00, not a fake 0.00. */
+    return c;
+}
+
+typedef struct {
+    const char *sym;
+    const char *mod;
+    int cat;
+    uint64_t n, n_main;
+} gs_host_ent_t;
+
+static int gs_host_ent_cmp(const void *a, const void *b)
+{
+    const gs_host_ent_t *ea = a, *eb = b;
+    int c = strcmp(ea->sym, eb->sym);
+    return c ? c : strcmp(ea->mod, eb->mod);
+}
+
 static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     uint64_t sent, uint64_t skipped_idle, uint32_t snap_n,
-                    uint64_t snap_ms)
+                    uint64_t snap_ms,
+                    const hp_gs_cpu_snapshot_t *cpu_prev,
+                    const hp_gs_cpu_snapshot_t *cpu_now)
 {
     uint64_t bucket[HP_GS_NKIND], bucket_main[HP_GS_NKIND];
     uint64_t total = 0, total_main = 0;
@@ -299,6 +394,153 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                                                      memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_handler_hits,
                                                      memory_order_relaxed));
+
+
+    /* ---- v2: symbol split of host_libc + CPU-time cores ----
+     * dladdr runs here, in the sampler thread, never in the
+     * handler. Distinct libc PCs per window are normally far
+     * below the table size; each dladdr is a lookup in the
+     * already-loaded libc. Category counts for guest/dxvk/
+     * driver/runtime/other/no_index stay the exact v1 buckets;
+     * only the libc lump is split by symbol, with whatever the
+     * PC table dropped or could not resolve reported as
+     * libc_unresolved instead of silently vanishing. */
+    {
+        uint64_t cat_n[HP_GS2_NCAT] = { 0 }, cat_main[HP_GS2_NCAT] = { 0 };
+        uint64_t classified = 0, classified_main = 0;
+        gs_host_ent_t *ents = malloc(
+            (GS_LIBC_PC_SLOTS + GS_HOST_PC_SLOTS) * sizeof *ents);
+        uint32_t nents = 0;
+        if (ents) {
+            for (int tbl = 0; tbl < 2; tbl++) {
+                hp_gs_slot_t *slots = tbl ? t->host_pc : t->libc_pc;
+                uint32_t cap = tbl ? GS_HOST_PC_SLOTS : GS_LIBC_PC_SLOTS;
+                for (uint32_t h = 0; h < cap; h++) {
+                    uint64_t pc = atomic_load_explicit(
+                        &slots[h].key, memory_order_relaxed);
+                    if (!pc)
+                        continue;
+                    uint64_t n = atomic_load_explicit(
+                        &slots[h].n, memory_order_relaxed);
+                    uint64_t nm = atomic_load_explicit(
+                        &slots[h].n_main, memory_order_relaxed);
+                    Dl_info dli;
+                    memset(&dli, 0, sizeof dli);
+                    int have = dladdr((const void *)(uintptr_t)pc, &dli);
+                    const char *sym = have && dli.dli_sname
+                                          ? dli.dli_sname : "?";
+                    const char *mod = have && dli.dli_fname
+                                          ? dli.dli_fname : "?";
+                    const char *slash = strrchr(mod, '/');
+                    if (slash)
+                        mod = slash + 1;
+                    int cat;
+                    if (tbl == 0) {
+                        cat = hp_gs_classify_symbol(
+                            HP_GS_LIBC, have ? dli.dli_sname : NULL);
+                        cat_n[cat] += n;
+                        cat_main[cat] += nm;
+                        classified += n;
+                        classified_main += nm;
+                    } else {
+                        cat = hp_gs_v2_from_kind(hp_gs_classify_path(
+                            have ? dli.dli_fname : NULL));
+                    }
+                    ents[nents].sym = sym;
+                    ents[nents].mod = mod;
+                    ents[nents].cat = cat;
+                    ents[nents].n = n;
+                    ents[nents].n_main = nm;
+                    nents++;
+                }
+            }
+        }
+        uint64_t unresolved = bucket[HP_GS_LIBC] > classified
+                                  ? bucket[HP_GS_LIBC] - classified : 0;
+        uint64_t unresolved_main =
+            bucket_main[HP_GS_LIBC] > classified_main
+                ? bucket_main[HP_GS_LIBC] - classified_main : 0;
+        /* Per-series validity: each cpu_*_cores is -1.00 when
+         * its own series is unusable at either boundary, while
+         * the other series still print real values. */
+        long cpu_tck = sysconf(_SC_CLK_TCK);
+        w64_log("[guest-sample] v2 cat_guest=%.1f cat_dxvk=%.1f "
+                "cat_driver=%.1f cat_runtime=%.1f cat_wait=%.1f "
+                "cat_libc_work=%.1f cat_libc_lock=%.1f "
+                "cat_libc_other=%.1f cat_libc_unresolved=%.1f "
+                "cat_other=%.1f cat_no_index=%.1f | "
+                "main_wait=%.1f main_libc_work=%.1f "
+                "main_libc_lock=%.1f main_libc_other=%.1f "
+                "main_libc_unresolved=%.1f | "
+                "cpu_guest_cores=%.2f cpu_proc_cores=%.2f "
+                "cpu_main_cores=%.2f guest_tids=%d cpu_missing=%d "
+                "host_pc_dropped=%llu",
+                bucket[HP_GS_GUEST] * inv, bucket[HP_GS_DXVK] * inv,
+                bucket[HP_GS_DRIVER] * inv, bucket[HP_GS_MAIN] * inv,
+                cat_n[HP_GS2_WAIT] * inv, cat_n[HP_GS2_LIBC_WORK] * inv,
+                cat_n[HP_GS2_LIBC_LOCK] * inv,
+                cat_n[HP_GS2_LIBC_OTHER] * inv, unresolved * inv,
+                bucket[HP_GS_OTHER] * inv, bucket[HP_GS_NO_INDEX] * inv,
+                cat_main[HP_GS2_WAIT] * inv_main,
+                cat_main[HP_GS2_LIBC_WORK] * inv_main,
+                cat_main[HP_GS2_LIBC_LOCK] * inv_main,
+                cat_main[HP_GS2_LIBC_OTHER] * inv_main,
+                unresolved_main * inv_main,
+                hp_gs_cpu_guest_cores(cpu_prev, cpu_now, dt_ns,
+                                      cpu_tck),
+                hp_gs_cpu_proc_cores(cpu_prev, cpu_now, dt_ns,
+                                     cpu_tck),
+                hp_gs_cpu_main_cores(cpu_prev, cpu_now, dt_ns,
+                                     cpu_tck),
+                cpu_now ? cpu_now->n_tids : 0,
+                cpu_now ? cpu_now->missing : 0,
+                (unsigned long long)atomic_load_explicit(
+                    &t->host_dropped, memory_order_relaxed));
+        if (ents && nents) {
+            /* Merge same symbol+module, then top-12 by count.
+             * Symbol names are the evidence for the split: if
+             * dladdr names look wrong on the phone, this list
+             * shows it instead of hiding behind categories. */
+            static const char *const cat_names[HP_GS2_NCAT] = {
+                "guest", "dxvk", "driver", "runtime", "wait",
+                "libc_work", "libc_lock", "libc_other", "other",
+                "no_index"
+            };
+            qsort(ents, nents, sizeof *ents, gs_host_ent_cmp);
+            uint32_t merged = 0;
+            for (uint32_t i = 0; i < nents; i++) {
+                if (merged && !strcmp(ents[merged - 1].sym, ents[i].sym) &&
+                    !strcmp(ents[merged - 1].mod, ents[i].mod)) {
+                    ents[merged - 1].n += ents[i].n;
+                    ents[merged - 1].n_main += ents[i].n_main;
+                } else {
+                    ents[merged++] = ents[i];
+                }
+            }
+            int shown[12];
+            for (int k = 0; k < 12; k++)
+                shown[k] = -1;
+            for (uint32_t i = 0; i < merged; i++) {
+                for (int k = 0; k < 12; k++) {
+                    if (shown[k] < 0 || ents[i].n > ents[shown[k]].n) {
+                        memmove(&shown[k + 1], &shown[k],
+                                (size_t)(11 - k) * sizeof(int));
+                        shown[k] = (int)i;
+                        break;
+                    }
+                }
+            }
+            for (int k = 0; k < 12 && shown[k] >= 0; k++) {
+                gs_host_ent_t *e = &ents[shown[k]];
+                w64_log("[guest-sample] hosttop%02d cat=%s n=%llu "
+                        "pct=%.2f main_n=%llu sym=%s mod=%s",
+                        k + 1, cat_names[e->cat],
+                        (unsigned long long)e->n, e->n * inv,
+                        (unsigned long long)e->n_main, e->sym, e->mod);
+            }
+        }
+        free(ents);
+    }
 
     /* Top-30 by count (insertion, same shape as [prof] dump). */
     uint64_t top_key[30] = { 0 }, top_n[30] = { 0 }, top_main[30] = { 0 };
@@ -360,6 +602,19 @@ static void gs_clear_table(gs_table_t *t)
         atomic_store_explicit(&t->slots[h].n, 0, memory_order_relaxed);
         atomic_store_explicit(&t->slots[h].n_main, 0, memory_order_relaxed);
     }
+    for (uint32_t h = 0; h < GS_LIBC_PC_SLOTS; h++) {
+        atomic_store_explicit(&t->libc_pc[h].key, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->libc_pc[h].n, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->libc_pc[h].n_main, 0,
+                              memory_order_relaxed);
+    }
+    for (uint32_t h = 0; h < GS_HOST_PC_SLOTS; h++) {
+        atomic_store_explicit(&t->host_pc[h].key, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->host_pc[h].n, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->host_pc[h].n_main, 0,
+                              memory_order_relaxed);
+    }
+    atomic_store_explicit(&t->host_dropped, 0, memory_order_relaxed);
     for (int k = 0; k < HP_GS_NKIND; k++) {
         atomic_store_explicit(&t->bucket[k], 0, memory_order_relaxed);
         atomic_store_explicit(&t->bucket_main[k], 0, memory_order_relaxed);
@@ -419,6 +674,7 @@ static void *gs_thread(void *arg)
 
     unsigned long frames0 = hp_present_count();
     uint64_t win_t0 = w64_now_ns();
+    hp_gs_cpu_snapshot_t cpu_prev = gs_cpu_snapshot();
     uint64_t sent = 0, skipped_idle = 0;
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
@@ -466,9 +722,12 @@ static void *gs_thread(void *arg)
              * visible as sent != samples. */
             struct timespec grace = { 0, 3000000L };
             nanosleep(&grace, NULL);
+            hp_gs_cpu_snapshot_t cpu_now = gs_cpu_snapshot();
             uint64_t samples = gs_dump(&g_tables[cur],
                     frames - frames0, now - win_t0,
-                    sent, skipped_idle, snap_n, snap_ms);
+                    sent, skipped_idle, snap_n, snap_ms,
+                    &cpu_prev, &cpu_now);
+            cpu_prev = cpu_now;
             gs_clear_table(&g_tables[cur]);
             int verdict = confirmed
                 ? HP_GS_VERDICT_CONFIRMED

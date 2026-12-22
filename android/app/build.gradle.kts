@@ -40,8 +40,8 @@ android {
         // 10096 = CI cache test build (third_party/Gradle/Cargo/
         // ccache/libre2jit caches; no APK content change intended).
         // Next AOT build increments from 10096.
-        versionCode = 10099
-        versionName = "1.0.27-aot.1"
+        versionCode = 10100
+        versionName = "1.0.28-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
