@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_spike_prof.h"
+#include "hp_superlog.h" /* COM kind counters (opt-in) */
 #include "hp_wave10.h" /* wave10 item 6: frame-pressure signal for worker batch sizing */
 #include "hp_sched.h" /* HP_ADPF_MULTI opt-in multi-thread hint session */
 #include <dlfcn.h>
@@ -320,6 +321,14 @@ void hp_dxvk_save_pipeline_cache(void) { if (g_dxvk && g_dxvk->save_pipeline_cac
 unsigned long hp_present_count(void) { return g_dxvk ? g_dxvk->present_count() : 0; }
 int hp_frame_median_ms10(void)
 { return (g_dxvk && g_dxvk->frame_median_ms10) ? g_dxvk->frame_median_ms10() : 0; }
+/* Superlog: tracked D3D resource live/peak bytes from the plugin
+ * (hp_reslog_report's counters; weak symbol would bind NULL). */
+int hp_superlog_reslog_totals(int64_t *live_bytes, int64_t *peak_bytes)
+{
+    if (!g_dxvk || !g_dxvk->reslog_totals) return 0;
+    g_dxvk->reslog_totals(live_bytes, peak_bytes);
+    return 1;
+}
 void hp_spike_add(int cat, uint64_t us, uint64_t bytes)
 { if (g_dxvk && g_dxvk->spike_add) g_dxvk->spike_add(cat, us, bytes); }
 void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap)
@@ -362,6 +371,12 @@ int32_t hp_d3d11_create_device(void *adapter, uint32_t driver, uint32_t flags, c
                                uint32_t sdk, void **device, void *level, void **context);
 int32_t hp_dxgi_create_factory(uint32_t flags, const void *riid, void **out);
 /* Host build: hp_spike_* are defined in gfx/hp_d3d11.cpp, same binary. */
+void hp_reslog_totals(int64_t *live_bytes, int64_t *peak_bytes);
+int hp_superlog_reslog_totals(int64_t *live_bytes, int64_t *peak_bytes)
+{
+    hp_reslog_totals(live_bytes, peak_bytes);
+    return 1;
+}
 void hp_spike_add(int cat, uint64_t us, uint64_t bytes);
 void hp_spike_set_thermal(int status, int headroom_milli, int effective_cap);
 void hp_spike_set_memory(int trim_level, int low_memory);
@@ -499,14 +514,21 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
             if (!key) return 0; /* first call of this method: classify on full path */
         }
     }
-    if (__builtin_expect(kind == NK_REG4, 1)) {
+    /* Superlog subclass rides the kind high byte (classify, only
+     * when on); the low byte is the historic NK_* kind. */
+    int base = HP_SL_KIND_BASE(kind);
+    if (__builtin_expect(g_hp_superlog_enabled, 0) &&
+        (base == NK_REG4 || base == NK_REG8 || base == NK_CLEAR_DSV ||
+         base == NK_SET_MINLOD || base == NK_GET_MINLOD))
+        hp_sl_com_note(kind);
+    if (__builtin_expect(base == NK_REG4, 1)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_REG8, 0)) {
+    if (__builtin_expect(base == NK_REG8, 0)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         uint64_t sp = r[4];
@@ -515,7 +537,7 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_CLEAR_DSV, 0)) {
+    if (__builtin_expect(base == NK_CLEAR_DSV, 0)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         float depth;
@@ -526,7 +548,7 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_SET_MINLOD, 0)) {
+    if (__builtin_expect(base == NK_SET_MINLOD, 0)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         float lod;
@@ -536,7 +558,7 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(kind == NK_GET_MINLOD, 0)) {
+    if (__builtin_expect(base == NK_GET_MINLOD, 0)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         float res = ((float (*)(void *, void *))(uintptr_t)fn)(
@@ -554,19 +576,22 @@ void w64_native_call(CPU *c, uint64_t fn)
     if (__builtin_expect(g_w64_prof_enabled, 0))
         __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
     int kind = kind_of(c, fn);
-    if (__builtin_expect(kind == NK_REG4, 1)) {
+    if (__builtin_expect(g_hp_superlog_enabled, 0))
+        hp_sl_com_note(kind);
+    int base = HP_SL_KIND_BASE(kind);
+    if (__builtin_expect(base == NK_REG4, 1)) {
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
         c->rsp += 8;
         return;
     }
-    if (__builtin_expect(kind == NK_REG8, 0)) {
+    if (__builtin_expect(base == NK_REG8, 0)) {
         uint64_t sp = c->rsp;
         c->rax = ((ncall8_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9,
                                            rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
         c->rsp += 8;
         return;
     }
-    switch (kind) {
+    switch (base) {
     case NK_CLEAR_DSV:          /* (this, dsv, UINT flags, FLOAT depth, UINT8 stencil) */
         ((void (*)(void *, void *, uint32_t, float, uint8_t))(uintptr_t)fn)(AP(0), AP(1), AU(2), c->xmm[3].f32[0], (uint8_t)A(4));
         break;
@@ -594,7 +619,7 @@ void w64_native_call(CPU *c, uint64_t fn)
             w64_thread_affinity_pref(1, "present-submit");
             w64_dynprio_protect_self("present-submit");
         }
-        c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
+        c->rax = (uint64_t)(uint32_t)hp_native_present(base, AP(0), fn, AU(1), AU(2), AP(3));
         break;
     }
     case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
@@ -631,13 +656,13 @@ void w64_native_call(CPU *c, uint64_t fn)
     }
     generic:
     default:
-        if (kind >= 40) {
+        if (base >= 40) {
             uint64_t a[14];
             for (int i = 0; i < 14; i++) a[i] = A(i);
-            c->rax = hp_native_trace(kind, fn, a);
+            c->rax = hp_native_trace(base, fn, a);
             break;
         }
-        if (kind >= NK_DESC_FIRST) { c->rax = (uint64_t)(uint32_t)hp_native_desc_call(kind, AP(0), fn, AP(1)); break; }
+        if (base >= NK_DESC_FIRST) { c->rax = (uint64_t)(uint32_t)hp_native_desc_call(base, AP(0), fn, AP(1)); break; }
         c->rax = ((ncall_t)(uintptr_t)fn)(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), A(8), A(9), A(10), A(11), A(12), A(13));
         break;
     }

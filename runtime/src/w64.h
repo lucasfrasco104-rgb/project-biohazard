@@ -128,9 +128,22 @@ enum {
     W64_HLE_FAST_FLS_SET,       /* FlsSetValue */
     W64_HLE_FAST_TRY_ENTER_CS,  /* TryEnterCriticalSection */
     W64_HLE_FAST_PEEK_MSG,      /* PeekMessageW/A, empty-queue only */
+    /* HLE extra (superlog build): leaf event/semaphore signalling,
+     * exact mirrors of SetEvent_/ResetEvent_/ReleaseSemaphore_ via
+     * shared helpers in k32_sync.c; HP_HLE_EXTRA=0 unclassifies. */
+    W64_HLE_FAST_SET_EVENT,     /* SetEvent / WSASetEvent */
+    W64_HLE_FAST_RESET_EVENT,   /* ResetEvent / WSAResetEvent */
+    W64_HLE_FAST_REL_SEM,       /* ReleaseSemaphore */
 };
 extern uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 void w64_reset_prof_slot(void);
+/* k32_sync.c shared leaf helpers: the slow HLE entry points
+ * (SetEvent_/ResetEvent_/ReleaseSemaphore_) and the SeCpu fast
+ * path both call these, so semantics cannot drift. Return is the
+ * Win32 BOOL (1 ok, 0 invalid/wrong-type handle or add<=0). */
+int w64_event_set_fast(uint64_t h);
+int w64_event_reset_fast(uint64_t h);
+int w64_sem_release_fast(uint64_t h, int32_t add, uint64_t prev_out);
 
 /* ---- host -> guest calls ---- */
 uint64_t w64_call(CPU *c, uint64_t fn, int n, ...);           /* integer/pointer args */
@@ -312,6 +325,7 @@ int w64_user32_peek_empty_fast(void);
  * up to 8 = spaced, hysteresis in hp_wave9.h). Kill-switch
  * HP_TELEM_ADAPT=0. Crash logging never consults this. */
 void hp_w9_thermal_note(int status);
+int  hp_w9_thermal_status(void); /* last noted status, -1 unknown */
 int  hp_w9_telem_mult(void);
 int  hp_w9_telem_adapt_on(void);
 

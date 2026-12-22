@@ -46,6 +46,16 @@ void hp_w9_thermal_note(int status)
     pthread_mutex_unlock(&g_mu);
 }
 
+/* Last Android thermal status noted by Java (-1 = never noted).
+ * Superlog window line only; never a guest/present path. */
+int hp_w9_thermal_status(void)
+{
+    pthread_mutex_lock(&g_mu);
+    int status = g_thermal.status;
+    pthread_mutex_unlock(&g_mu);
+    return status;
+}
+
 /* 1 = normal period; 2/4/8 = spaced under thermal pressure. Called by
  * the profiler/memreport threads only, never from a guest/present path. */
 int hp_w9_telem_mult(void)

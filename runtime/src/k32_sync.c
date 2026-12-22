@@ -1260,20 +1260,39 @@ static void CreateEventExW_(CPU *c)     /* (sa, name, flags, access): 1 = manual
     atomic_store_explicit(&o->signaled, (AU(2) & 2) != 0 ? 1 : 0, memory_order_relaxed);
     RET(w64_handle_new(H_EVENT, o));
 }
-static void SetEvent_(CPU *c)
+/* Shared leaf helpers (slow HLE + SeCpu fast path call the same
+ * code, so the fast path is an exact semantic mirror by
+ * construction). Note wobj() accepts EVENT/MUTEX/SEM/THREAD
+ * handles and SetEvent on a wrong-type waitable still returns 1
+ * and sets its signaled flag -- preserved exactly, not "fixed".
+ * No guest callback, no last-error write on failure, same as the
+ * original entry points. event_set_fast wakes futex/multi waiters
+ * exactly as before. */
+int w64_event_set_fast(uint64_t h)
 {
-    wobj_t *o = wobj(A(0));
-    if (!o) RET(0);
+    wobj_t *o = wobj(h);
+    if (!o) return 0;
     event_set_fast(o);
-    RET(1);
+    return 1;
 }
-static void ResetEvent_(CPU *c)
+int w64_event_reset_fast(uint64_t h)
 {
-    wobj_t *o = wobj(A(0));
-    if (!o) RET(0);
+    wobj_t *o = wobj(h);
+    if (!o) return 0;
     event_reset_fast(o);
-    RET(1);
+    return 1;
 }
+int w64_sem_release_fast(uint64_t h, int32_t add, uint64_t prev_out)
+{
+    wobj_t *o = wobj(h);
+    if (!o || o->kind != H_SEM) return 0;
+    if (add <= 0) return 0;
+    int32_t prev = sem_post_fast(o, add);
+    if (prev_out) wr32(prev_out, (uint32_t)prev);
+    return 1;
+}
+static void SetEvent_(CPU *c) { RET(w64_event_set_fast(A(0))); }
+static void ResetEvent_(CPU *c) { RET(w64_event_reset_fast(A(0))); }
 static void WSACreateEvent_k32_(CPU *c)
 {
     wobj_t *o = wobj_alloc(H_EVENT);
@@ -1328,13 +1347,7 @@ static void CreateSemaphoreExW_(CPU *c)  /* (sa, initial, max, name, flags, acce
 }
 static void ReleaseSemaphore_(CPU *c)
 {
-    wobj_t *o = wobj(A(0));
-    if (!o || o->kind != H_SEM) RET(0);
-    int32_t add = AI(1);
-    if (add <= 0) RET(0);
-    int32_t prev = sem_post_fast(o, add);
-    if (A(2)) wr32(A(2), (uint32_t)prev);
-    RET(1);
+    RET(w64_sem_release_fast(A(0), AI(1), A(2)));
 }
 
 /* Host-side waitable objects (DXVK's frame latency semaphore, Flush1 events): guest handles. */

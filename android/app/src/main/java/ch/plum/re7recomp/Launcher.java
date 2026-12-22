@@ -174,6 +174,7 @@ public class Launcher extends Activity {
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
+    static final String PREF_TSO_FAST = "tso_fast"; // opt-in, default OFF: SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -200,7 +201,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -690,6 +691,8 @@ public class Launcher extends Activity {
         if (thermalBtn != null) thermalBtn.setText(getString(R.string.setting_thermal_adaptive, getString(thermalAdaptive ? R.string.opt_on : R.string.opt_off)));
         boolean topoAdapt = p.getBoolean(PREF_TOPO_ADAPT, true);
         if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
+        boolean tsoFast = p.getBoolean(PREF_TSO_FAST, false);
+        if (tsoFastBtn != null) tsoFastBtn.setText(getString(R.string.setting_tso_fast, getString(tsoFast ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -774,7 +777,7 @@ public class Launcher extends Activity {
                   rowText(gpuProfBtn) },
                 { rowText(jitCompatBtn), rowText(jitPrecompileBtn),
                   rowText(jitPrecompileAllBtn), rowText(jitPrecompileWaitBtn),
-                  rowText(resIdxFixBtn), rowText(hudBtn) },
+                  rowText(tsoFastBtn), rowText(resIdxFixBtn), rowText(hudBtn) },
                 { rowText(touchBtn), rowText(rumbleBtn), rowText(languageBtn) },
         }));
     }
@@ -2851,6 +2854,7 @@ public class Launcher extends Activity {
           .append(" jitPrecompile=").append(p.getBoolean(PREF_JIT_PRECOMPILE, true))
           .append(" jitPrecompileAll=").append(p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false))
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
+          .append(" tsoFast=").append(p.getBoolean(PREF_TSO_FAST, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -4877,10 +4881,21 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_TOPO_ADAPT, !p.getBoolean(PREF_TOPO_ADAPT, true)).apply();
             updateSettingButtons();
         });
+        // TSO mode 4 toggle (opt-in, default OFF): Re7Activity
+        // exports SE64_JIT_TSO=4/3 at game-process boot, so it
+        // applies from the next game start (caption says so,
+        // including the first-session JIT cache recompile).
+        tsoFastBtn = new Button(this);
+        tsoFastBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_TSO_FAST, !p.getBoolean(PREF_TSO_FAST, false)).apply();
+            updateSettingButtons();
+        });
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
         settingsRow6.addView(topoAdaptBtn, wp);
+        settingsRow6.addView(tsoFastBtn, wp);
         col.addView(settingsRow6);
 
         LinearLayout settingsRow7 = new LinearLayout(this);
@@ -5863,6 +5878,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[1], jitPrecompileBtn, R.string.caption_jit_precompile);
         addSettingRow(pages[1], jitPrecompileAllBtn, R.string.caption_jit_precompile_all);
         addSettingRow(pages[1], jitPrecompileWaitBtn, R.string.caption_jit_precompile_wait);
+        addSettingRow(pages[1], tsoFastBtn, R.string.caption_tso_fast);
         addSettingRow(pages[1], resIdxFixBtn, R.string.caption_res_idx_fix);
         addSettingRow(pages[1], hudBtn, R.string.caption_fps_hud);
         // Driver & controls
@@ -7247,6 +7263,7 @@ public class Launcher extends Activity {
             i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
             i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
+            i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.

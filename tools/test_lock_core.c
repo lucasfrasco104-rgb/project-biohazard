@@ -44,6 +44,12 @@ int w64_native_code(uint64_t va) { (void)va; return 0; }
 void w64_native_call(CPU *c, uint64_t fn) { (void)c; (void)fn; }
 int w64_reported_cpus(void) { return 8; }
 void w64_spin_stats(uint64_t out[6]) { memset(out, 0, 6 * sizeof *out); }
+void hp_guest_sample_start(void) {}
+void hp_guest_sample_unblock_self(void) {}
+void hp_superlog_start(void) {}
+void hp_cheats_init(void) {}
+void hp_scan_init(void) {}
+int hp_w9_telem_mult(void) { return 1; }
 uint64_t w64_tls_array_new(void) { return (uint64_t)(uintptr_t)calloc(1, 4096); }
 void w64_tls_array_free(uint64_t arr) { free((void *)(uintptr_t)arr); }
 

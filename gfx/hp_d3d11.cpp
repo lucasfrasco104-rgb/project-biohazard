@@ -26,6 +26,7 @@
 #include "../runtime/src/hp_wave10.h" /* wave10 item 7: gradual cold-entry expiry */
 #include "../runtime/src/hp_drs_shadow.h" /* DRS shadow-only telemetry, HP_DRS_SHADOW=1 */
 #include "../runtime/src/hp_present_count.h" /* real-frame counting rule (no TEST/failed) */
+#include "../runtime/src/hp_superlog.h" /* [superlog] frame line + COM subclasses (opt-in) */
 static_assert(HP_PRESENT_TEST_FLAG == DXGI_PRESENT_TEST, "DXGI_PRESENT_TEST value drift");
 static_assert(HP_HR_S_OK == S_OK, "S_OK value drift");
 
@@ -410,6 +411,17 @@ extern "C" void hp_reslog_report(void) {
     if (tot > g_rk_peak) g_rk_peak = tot;
     w64_log("[res] live %lld MB (peak %lld):%s", (long long)(tot >> 20), (long long)(g_rk_peak >> 20), line);
 }
+/* Superlog window line: live/peak tracked resource bytes. The
+ * counters only fill when classify routed creates here, i.e.
+ * HP_TEXLOG/HP_RESLOG or the super log is on. */
+extern "C" void hp_reslog_totals(int64_t *live_bytes, int64_t *peak_bytes) {
+    int64_t tot = 0;
+    for (int k = 0; k < RK_N; k++) tot += g_rk_bytes[k].load(std::memory_order_relaxed);
+    if (tot > g_rk_peak.load(std::memory_order_relaxed))
+        g_rk_peak.store(tot, std::memory_order_relaxed);
+    if (live_bytes) *live_bytes = tot;
+    if (peak_bytes) *peak_bytes = g_rk_peak.load(std::memory_order_relaxed);
+}
 static void res_track(uint64_t out, int kind, int64_t bytes) {
     auto* r = out ? *reinterpret_cast<ID3D11Resource**>(out) : nullptr;
     if (!r) return;
@@ -561,7 +573,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     }
     int k;
     if ((k = probe<ID3D11DeviceContext>(self, fn, ctx, 3))) return k;
-    if (getenv("HP_TEXLOG") || getenv("HP_RESLOG")) {
+    if (getenv("HP_TEXLOG") || getenv("HP_RESLOG") || hp_sl_env_on()) {
         static const Slot dev[] = {
             { vidx(&ID3D11Device::CreateTexture2D), NK_TEX2D }, { vidx(&ID3D11Device::CreateTexture1D), NK_TEX1D },
             { vidx(&ID3D11Device::CreateTexture3D), NK_TEX3D }, { vidx(&ID3D11Device::CreateBuffer), NK_BUF },
@@ -588,6 +600,31 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
     if ((k = probe<IDXGISwapChain>(self, fn, swap, 5))) return k;
     if ((k = probe<IDXGIFactory2>(self, fn, factory, 2))) return k;
     if ((k = probe<IDXGIFactory>(self, fn, factory, 1))) return k;
+    if (hp_sl_env_on()) {
+        /* Superlog COM subclasses: same base kinds as ctx_fast
+         * below (identical call semantics), subclass in the kind
+         * high byte for the [superlog] com counters. Classify runs
+         * once per method address; the hot path only reads the
+         * cached kind. HP_D3DTRACE kinds above keep precedence. */
+        static const Slot sl[] = {
+            { vidx(&ID3D11DeviceContext::DrawIndexed), HP_SL_KIND(NK_REG4, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::Draw), HP_SL_KIND(NK_REG4, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::DrawIndexedInstanced), HP_SL_KIND(NK_REG8, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::DrawInstanced), HP_SL_KIND(NK_REG8, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::DrawIndexedInstancedIndirect), HP_SL_KIND(NK_REG4, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::DrawInstancedIndirect), HP_SL_KIND(NK_REG4, HP_SL_SUB_DRAW) },
+            { vidx(&ID3D11DeviceContext::Dispatch), HP_SL_KIND(NK_REG4, HP_SL_SUB_DISPATCH) },
+            { vidx(&ID3D11DeviceContext::DispatchIndirect), HP_SL_KIND(NK_REG4, HP_SL_SUB_DISPATCH) },
+            { vidx(&ID3D11DeviceContext::Map), HP_SL_KIND(NK_REG8, HP_SL_SUB_MAP) },
+            { vidx(&ID3D11DeviceContext::Unmap), HP_SL_KIND(NK_REG4, HP_SL_SUB_UNMAP) },
+            { vidx(&ID3D11DeviceContext::UpdateSubresource), HP_SL_KIND(NK_REG8, HP_SL_SUB_UPDATE) },
+            { vidx(&ID3D11DeviceContext1::UpdateSubresource1), HP_SL_KIND(NK_REG8, HP_SL_SUB_UPDATE) },
+            { vidx(&ID3D11DeviceContext::CopyResource), HP_SL_KIND(NK_REG4, HP_SL_SUB_COPY) },
+            { vidx(&ID3D11DeviceContext::CopySubresourceRegion), HP_SL_KIND(NK_GENERIC, HP_SL_SUB_COPY) },
+            { vidx(&ID3D11DeviceContext::Flush), HP_SL_KIND(NK_REG4, HP_SL_SUB_FLUSH) },
+        };
+        if ((k = probe<ID3D11DeviceContext1>(self, fn, sl, (int)(sizeof sl / sizeof sl[0])))) return k;
+    }
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)
     static const Slot ctx_fast[] = {
         { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_REG4 },
@@ -1190,6 +1227,14 @@ static_assert((uint32_t)DXGI_STATUS_OCCLUDED == HP_HR_DXGI_STATUS_OCCLUDED,
         static uint64_t w_cat_us[HP_SPIKE_NCAT], w_cat_bytes[HP_SPIKE_NCAT];
         static uint32_t w_cat_n[HP_SPIKE_NCAT];
         static uint32_t w_frames, w_hot, w_pf, w_lowmem, w_spikes, w_spike_hot, w_suppressed;
+        /* [superlog] frame extras: exact slow-frame counts and
+         * worst-frame attribution ([stutter] buckets/p50/p95/p99/
+         * max and [spike-prof] shares already exist; not repeated).
+         * Only accumulated when the super log is on. */
+        static uint32_t w_gt33, w_gt50, w_gt100, w_gt200, w_worst_dom;
+        static float w_min_dt, w_worst_dt;
+        static unsigned long w_worst_f;
+        static uint64_t w_pres_max_us, w_cpu_max_us, w_gate_max_us;
         static uint32_t w_dom[8]; /* cpu,pres,gate,io,remote,mf,pipe,susp (dt>=45ms frames) */
         static const char* const dom_names[8] = { "cpu", "pres", "gate", "io", "remote", "mf", "pipe", "susp" };
         uint32_t gp_n = g_st_gp_n.exchange(0, std::memory_order_relaxed);
@@ -1235,6 +1280,20 @@ static_assert((uint32_t)DXGI_STATUS_OCCLUDED == HP_HR_DXGI_STATUS_OCCLUDED,
             int dom = 0;
             for (int i = 1; i < 8; i++) if (dom_v[i] > dom_v[dom]) dom = i;
             if (dt >= 45.0f) w_dom[dom]++;
+            if (hp_sl_env_on()) {
+                if (dt > 33.0f) w_gt33++;
+                if (dt > 50.0f) w_gt50++;
+                if (dt > 100.0f) w_gt100++;
+                if (dt > 200.0f) w_gt200++;
+                if (w_min_dt == 0 || dt < w_min_dt) w_min_dt = dt;
+                if (dt > w_worst_dt) {
+                    w_worst_dt = dt; w_worst_f = n;
+                    w_worst_dom = (uint32_t)dom;
+                }
+                if (pres_us > w_pres_max_us) w_pres_max_us = pres_us;
+                if (cpu_us > w_cpu_max_us) w_cpu_max_us = cpu_us;
+                if (gate_us > w_gate_max_us) w_gate_max_us = gate_us;
+            }
             if (spike_on()) {
                 if (dt >= spike_threshold_ms()) {
                     w_spikes++;
@@ -1293,6 +1352,14 @@ static_assert((uint32_t)DXGI_STATUS_OCCLUDED == HP_HR_DXGI_STATUS_OCCLUDED,
                             w_hot * finv, w_pf * finv, w_lowmem * finv,
                             g_spk_th_status.load(std::memory_order_relaxed));
                 }
+                if (hp_sl_env_on() && w_dt_us && w_frames) {
+                    w64_log("[superlog] frame win_frames=%u fps=%.1f min_ms=%.1f gt33=%u gt50=%u gt100=%u gt200=%u worst_f=%lu worst_ms=%.1f worst_dom=%s pres_max_ms=%.1f cpu_max_ms=%.1f gate_max_ms=%.1f",
+                            w_frames, w_frames * 1000000.0 / (double)w_dt_us,
+                            w_min_dt, w_gt33, w_gt50, w_gt100, w_gt200,
+                            w_worst_f, w_worst_dt, dom_names[w_worst_dom],
+                            w_pres_max_us / 1000.0, w_cpu_max_us / 1000.0,
+                            w_gate_max_us / 1000.0);
+                }
                 if (drs_shadow_on() && w_dt_us && w_frames) {
                     static hp_drs_shadow_t drs;
                     static int drs_init = 0;
@@ -1322,6 +1389,9 @@ static_assert((uint32_t)DXGI_STATUS_OCCLUDED == HP_HR_DXGI_STATUS_OCCLUDED,
                 std::memset(w_cat_n, 0, sizeof w_cat_n);
                 std::memset(w_dom, 0, sizeof w_dom);
                 w_frames = w_hot = w_pf = w_lowmem = w_spikes = w_spike_hot = w_suppressed = 0;
+                w_gt33 = w_gt50 = w_gt100 = w_gt200 = w_worst_dom = 0;
+                w_min_dt = w_worst_dt = 0; w_worst_f = 0;
+                w_pres_max_us = w_cpu_max_us = w_gate_max_us = 0;
             }
         }
         /* Wave10 item 7: gradual cold expiry of the trace cache, only
@@ -1443,6 +1513,7 @@ static const hp_dxvk_backend_t g_hp_backend = {
     hp_spike_set_prefetch,
     hp_stutter_add_susp,
     hp_frame_median_ms10,
+    hp_reslog_totals,
 };
 extern "C" __attribute__((visibility("default"))) const hp_dxvk_backend_t* hp_dxvk_get_backend(void) {
     return &g_hp_backend;

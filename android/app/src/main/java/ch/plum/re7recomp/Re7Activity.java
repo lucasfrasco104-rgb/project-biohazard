@@ -276,6 +276,7 @@ public class Re7Activity extends SDLActivity {
         if (padView != null) padView.setFpsCap(fpsCap);
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
         boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", true) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, true);
+        boolean tsoFast = (in != null && in.hasExtra("tso_fast")) ? in.getBooleanExtra("tso_fast", false) : prefs.getBoolean(Launcher.PREF_TSO_FAST, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -340,6 +341,13 @@ public class Re7Activity extends SDLActivity {
         // default off, and debug.re7recomp.env HP_GUEST_SAMPLE=0
         // still wins (env_from_property overwrites after this).
         nativeSetenv("HP_GUEST_SAMPLE", perfLog ? "1" : "0");
+        // Super log (boundary/COM/JIT/mem/thermal/thread-role
+        // measurement per 150f window) rides the same perf_log
+        // opt-in; debug.re7recomp.env HP_SUPERLOG=0 still wins.
+        // HP_APP_VERSION feeds its session header line.
+        nativeSetenv("HP_SUPERLOG", perfLog ? "1" : "0");
+        nativeSetenv("HP_APP_VERSION",
+                BuildConfig.VERSION_NAME + "/" + BuildConfig.VERSION_CODE);
         // 0.4.4 JIT kill-switches: compat mode restores pre-0.4.4 behavior
         nativeSetenv("W64_JIT_FULL_RELOAD", jitCompat ? "1" : "0");
         nativeSetenv("W64_JIT_STAGING", jitCompat ? "0" : "1");
@@ -364,6 +372,14 @@ public class Re7Activity extends SDLActivity {
         // boot; toggling in the launcher applies next game start.
         // debug.re7recomp.env HP_TOPO_ADAPT=1/0 still wins natively.
         nativeSetenv("HP_TOPO_ADAPT", topoAdapt ? "1" : "0");
+        // TSO mode 4 (opt-in, default OFF): SE64_JIT_TSO=4 emits
+        // LDAPR/STLR (FEAT_LRCPC, hwcap-gated in the JIT with
+        // automatic fallback to mode 3 and its own -t4- cache).
+        // Off exports explicit 3, the proven LDAR/STLR default
+        // (also clears a stale 4 if the :game process is reused).
+        // debug.re7recomp.env SE64_JIT_TSO=... still wins natively
+        // (env_from_property runs after this). Applies next start.
+        nativeSetenv("SE64_JIT_TSO", tsoFast ? "4" : "3");
         nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
         nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
         nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");

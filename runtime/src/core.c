@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_guest_sample.h"
+#include "hp_superlog.h"
 #include "hp_cheats.h"
 #include "hp_scan.h"
 #include "hp_wave7.h"
@@ -722,7 +723,7 @@ static uint8_t classify_hle_fast(const char *name)
     if (hle_extra < 0) {
         const char *e = getenv("HP_HLE_EXTRA");
         hle_extra = !(e && *e && atoi(e) == 0);
-        w64_log("[hle] extra fast-paths %s (GetCurrentProcessId/Process/Thread, FlsGet/SetValue, TryEnterCriticalSection; HP_HLE_EXTRA=0 disables)",
+        w64_log("[hle] extra fast-paths %s (GetCurrentProcessId/Process/Thread, FlsGet/SetValue, TryEnterCriticalSection, SetEvent/ResetEvent/ReleaseSemaphore; HP_HLE_EXTRA=0 disables)",
                 hle_extra ? "on" : "off");
     }
     switch (name[0]) {
@@ -821,10 +822,13 @@ static uint8_t classify_hle_fast(const char *name)
     case 'R':
         if (!strcmp(name, "ReleaseSRWLockShared"))    return W64_HLE_FAST_REL_SRW_S;
         if (!strcmp(name, "ReleaseSRWLockExclusive")) return W64_HLE_FAST_REL_SRW_X;
+        if (hle_extra && !strcmp(name, "ResetEvent")) return W64_HLE_FAST_RESET_EVENT;
+        if (hle_extra && !strcmp(name, "ReleaseSemaphore")) return W64_HLE_FAST_REL_SEM;
         break;
     case 'S':
         if (!strcmp(name, "SwitchToThread")) return W64_HLE_FAST_YIELD;
         if (!strcmp(name, "SetLastError")) return W64_HLE_FAST_SET_LAST_ERROR;
+        if (hle_extra && !strcmp(name, "SetEvent")) return W64_HLE_FAST_SET_EVENT;
         break;
     case 'T':
         if (!strcmp(name, "TlsGetValue")) return W64_HLE_FAST_TLS_GET;
@@ -838,6 +842,9 @@ static uint8_t classify_hle_fast(const char *name)
     case 'W':
         if (!strcmp(name, "WakeConditionVariable"))    return W64_HLE_FAST_WAKE_CV;
         if (!strcmp(name, "WakeAllConditionVariable")) return W64_HLE_FAST_WAKE_ALL_CV;
+        /* WS2_32 aliases map to the same SetEvent_/ResetEvent_ fns */
+        if (hle_extra && !strcmp(name, "WSASetEvent")) return W64_HLE_FAST_SET_EVENT;
+        if (hle_extra && !strcmp(name, "WSAResetEvent")) return W64_HLE_FAST_RESET_EVENT;
         break;
     }
     return W64_HLE_FAST_NONE;
@@ -1767,6 +1774,7 @@ int w64_run_entry(void)
     CPU *c = calloc(1, sizeof(CPU));
     w64_thread_attach(c);
     hp_guest_sample_start(); /* no-op unless HP_GUEST_SAMPLE=1 */
+    hp_superlog_start(); /* no-op unless HP_SUPERLOG on (perf_log) */
     hp_cheats_init(); /* reads HP_CHEAT_* once; writes=off, no verified profile */
     hp_scan_init(); /* read-only scanner; no-op unless HP_CHEAT_SCAN=1 */
     if (w64_module_attach(&g_mods[0])) w64_fatal(c, "module initialisation failed");

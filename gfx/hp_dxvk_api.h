@@ -52,6 +52,10 @@ typedef struct hp_dxvk_backend {
     /* Median frame time (tenths of ms) over recent presents, for
      * the HUD's typical-frame readout. Appended at the end. */
     int (*frame_median_ms10)(void);
+    /* Superlog: tracked D3D resource live/peak bytes (the
+     * hp_reslog_report counters). Appended at the end so existing
+     * field offsets never move. */
+    void (*reslog_totals)(int64_t *live_bytes, int64_t *peak_bytes);
 } hp_dxvk_backend_t;
 
 typedef const hp_dxvk_backend_t *(*hp_dxvk_get_backend_fn)(void);

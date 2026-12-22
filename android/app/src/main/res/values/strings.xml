@@ -92,6 +92,7 @@
     <string name="setting_tbdr_safe">TBDR Safe Mode: %1$s</string>
     <string name="setting_thermal_adaptive">Thermal Adaptive Cap: %1$s</string>
     <string name="setting_topo_adapt">Workers on Big Cores (experimental): %1$s</string>
+    <string name="setting_tso_fast">Fast TSO (LDAPR, experimental): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -433,6 +434,7 @@
     <string name="caption_shader_threads">Parallel shader compilation threads. 2 is gentler during gameplay; 4 compiles faster but can hitch.</string>
     <string name="caption_thermal_adaptive">Lowers the FPS cap when the phone heats up, to avoid a hard slowdown.</string>
     <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
+    <string name="caption_tso_fast">Test only: lighter CPU memory ordering (LDAPR instead of LDAR). Off by default; applies on next game start. The first session with it on recompiles the JIT cache, so do not measure FPS in that session; measure from the second session on. Turning it off returns to the proven default.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

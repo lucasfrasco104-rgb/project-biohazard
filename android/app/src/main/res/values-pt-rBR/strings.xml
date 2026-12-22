@@ -92,6 +92,7 @@
     <string name="setting_tbdr_safe">Modo seguro TBDR: %1$s</string>
     <string name="setting_thermal_adaptive">Limite adaptativo térmico: %1$s</string>
     <string name="setting_topo_adapt">Workers nos núcleos fortes (experimental): %1$s</string>
+    <string name="setting_tso_fast">TSO rápido (LDAPR, experimental): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (estável)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -433,6 +434,7 @@
     <string name="caption_shader_threads">Threads paralelas de compilação de shader. 2 é mais leve durante o jogo; 4 compila mais rápido, mas pode travar.</string>
     <string name="caption_thermal_adaptive">Baixa o teto de FPS quando o celular esquenta, pra evitar uma queda brusca.</string>
     <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Ligado por padrão; vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>
+    <string name="caption_tso_fast">Só pra teste: ordenação de memória da CPU mais leve (LDAPR no lugar de LDAR). Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado ele recompila o cache do JIT, então não meça FPS nessa sessão; meça da segunda em diante. Desligar volta ao padrão provado.</string>
     <string name="caption_turbo">Impulso só pra Adreno. Sem efeito no Mali.</string>
     <string name="caption_perf_log">Grava telemetria detalhada de desempenho no log pra diagnóstico.</string>
     <string name="caption_gpu_prof">Grava tempos de GPU no log pra diagnóstico; custo pequeno.</string>

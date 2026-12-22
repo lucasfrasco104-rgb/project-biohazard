@@ -92,6 +92,7 @@
     <string name="setting_tbdr_safe">TBDR-Sicherheitsmodus: %1$s</string>
     <string name="setting_thermal_adaptive">Thermisches FPS-Limit: %1$s</string>
     <string name="setting_topo_adapt">Worker auf starken Kernen (experimentell): %1$s</string>
+    <string name="setting_tso_fast">Schnelles TSO (LDAPR, experimentell): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -433,6 +434,7 @@
     <string name="caption_shader_threads">Parallele Shader-Kompilier-Threads. 2 ist im Spiel schonender; 4 kompiliert schneller, kann aber ruckeln.</string>
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
     <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
+    <string name="caption_tso_fast">Nur zum Testen: leichtere CPU-Speicherordnung (LDAPR statt LDAR). Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit wird der JIT-Cache neu kompiliert, also keine FPS in dieser Sitzung messen; erst ab der zweiten messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>

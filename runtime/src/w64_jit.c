@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_wave13.h"   /* wave13 item 6: NEON medium copy/fill */
+#include "hp_superlog.h" /* boundary counters (opt-in, perf_log) */
 #include "eh64.h"
 #include <math.h>
 #include <sched.h>
@@ -203,6 +204,8 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     if (__builtin_expect(!fk, 0)) return 0;
     switch (fk) {
     case W64_HLE_FAST_MEMSET:
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_fast_mem_note(sc->r[8]);
         if (sc->r[1] && sc->r[8]) {
             if (hp_w13_memset_ex((void *)(uintptr_t)sc->r[1], (int)(sc->r[2] & 0xFFu), (size_t)sc->r[8]))
                 hp_w13_neon_note(sc->r[8]);
@@ -211,6 +214,8 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         break;
     case W64_HLE_FAST_MEMCPY: {
         uint64_t dst = sc->r[1], src = sc->r[2], len = sc->r[8];
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_fast_mem_note(len);
         if (__builtin_expect(dst && src && len, 1)) {
             uint8_t *d = (uint8_t *)(uintptr_t)dst;
             const uint8_t *s = (const uint8_t *)(uintptr_t)src;
@@ -228,6 +233,8 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     }
     case W64_HLE_FAST_MEMMOVE: {
         uint64_t dst = sc->r[1], src = sc->r[2], len = sc->r[8];
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_fast_mem_note(len);
         if (__builtin_expect(dst && src && len, 1)) {
             uint8_t *d = (uint8_t *)(uintptr_t)dst;
             const uint8_t *s = (const uint8_t *)(uintptr_t)src;
@@ -314,6 +321,27 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     case W64_HLE_FAST_REL_SRW_X:   w64_srw_unlock_x_fast(sc->r[1]); break;
     case W64_HLE_FAST_WAKE_CV:     w64_wake_cv_fast(sc->r[1]); break;
     case W64_HLE_FAST_WAKE_ALL_CV: w64_wake_all_cv_fast(sc->r[1]); break;
+    /* Leaf event/semaphore signalling: shared helpers with the
+     * slow HLE entry points (k32_sync.c), exact mirror incl.
+     * invalid/wrong-type handle -> 0. HP_HLE_EXTRA=0 unclassifies
+     * back to the slow dispatch. Superlog counts fast uses; slow
+     * is derived at dump from the per-slot boundary total. */
+    case W64_HLE_FAST_SET_EVENT:
+        sc->r[0] = (uint64_t)w64_event_set_fast(sc->r[1]);
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_event_fast_note(HP_SL_EV_SET);
+        break;
+    case W64_HLE_FAST_RESET_EVENT:
+        sc->r[0] = (uint64_t)w64_event_reset_fast(sc->r[1]);
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_event_fast_note(HP_SL_EV_RESET);
+        break;
+    case W64_HLE_FAST_REL_SEM:
+        sc->r[0] = (uint64_t)w64_sem_release_fast(
+            sc->r[1], (int32_t)sc->r[2], sc->r[8]);
+        if (__builtin_expect(g_hp_superlog_enabled, 0))
+            hp_sl_event_fast_note(HP_SL_EV_RELSEM);
+        break;
     case W64_HLE_FAST_GET_TID:     sc->r[0] = (uint32_t)w64_thread_id(); break;
     case W64_HLE_FAST_GET_PID:     sc->r[0] = 0x100; break;
     case W64_HLE_FAST_GET_PROCESS: sc->r[0] = (uint64_t)-1; break;
@@ -519,12 +547,24 @@ static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
         CPU *pc = (CPU *)sc->execution_context;
         if (pc) pc->rip = ret_addr;
     }
+    /* Superlog boundary accounting (opt-in): one volatile load
+     * when off; when on, relaxed atomic counts + 1/1024 sampled
+     * timing. Category/slot are recorded at the outcome site. */
+    int sl_on = __builtin_expect(g_hp_superlog_enabled, 0);
+    uint64_t sl_t0 = sl_on ? hp_sl_sample_begin() : 0;
+    int64_t sl_slot = (sl_on && W64_IS_SENTINEL(target))
+                          ? (int64_t)((target - HLE_BASE) / HLE_STRIDE)
+                          : -1;
     if (W64_IS_SENTINEL(target)) {
         if (__builtin_expect(se_hle_fast(sc, target), 1)) {
+            if (sl_on)
+                hp_sl_boundary_note(HP_SL_B_HLE_FAST, sl_slot, sl_t0);
             sc->rip = ret_addr;
             return SE_OK;
         }
     } else if (__builtin_expect(w64_native_call_fast_r(sc->r, sc->xmm, target), 1)) {
+        if (sl_on)
+            hp_sl_boundary_note(HP_SL_B_COM_FAST, -1, sl_t0);
         sc->rip = ret_addr;
         return SE_OK;
     }
@@ -534,6 +574,10 @@ static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
     c->rip = ret_addr;
     dispatch(c, target);
     sync_w64_to_se(sc, c);
+    if (sl_on)
+        hp_sl_boundary_note(sl_slot >= 0 ? HP_SL_B_HLE_SLOW
+                                         : HP_SL_B_SLOW,
+                            sl_slot, sl_t0);
     sc->rip = ret_addr;
     return SE_OK;
 }

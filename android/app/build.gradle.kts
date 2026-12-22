@@ -44,8 +44,12 @@ android {
         // FEAT_LRCPC, hwcap-gated with automatic fallback to mode 3;
         // default unchanged, kill-switch SE64_JIT_TSO=3). Local only
         // until the owner orders the upload.
-        versionCode = 10102
-        versionName = "1.0.30-aot.1"
+        // 10103 = TSO mode 4 launcher toggle (Settings > Performance,
+        // "Fast TSO (LDAPR, experimental)", pref tso_fast, default
+        // OFF; on exports SE64_JIT_TSO=4, off exports explicit 3).
+        // Local only until the owner orders the upload.
+        versionCode = 10103
+        versionName = "1.0.31-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
