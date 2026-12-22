@@ -1482,10 +1482,15 @@ int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
         if (sl >= 0 && sl < (int64_t)W64_SENT_SLOTS &&
             is_idle_import(g_slots[sl].name)) {
             skipped++;
+            hp_guest_sample_record_skip(g_slots[sl].name);
             continue;
         }
-        if (pthread_kill(t->host_thread, sig) == 0)
+        if (pthread_kill(t->host_thread, sig) == 0) {
             sent++;
+            hp_guest_sample_record_signaled();
+        } else {
+            hp_guest_sample_record_mask_blocked();
+        }
     }
     pthread_mutex_unlock(&g_slot_mu);
     if (skipped_idle_out) *skipped_idle_out = skipped;

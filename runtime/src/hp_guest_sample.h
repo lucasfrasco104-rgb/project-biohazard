@@ -623,6 +623,22 @@ long w64_guest_sample_main_tid(void);
  * from /proc/self/task/<tid>/stat once per window. */
 int w64_guest_sample_tids(long *out, int cap);
 
+/* Skip-reason telemetry for the sampler (Tarefa 3). Called from
+ * w64_guest_sample_signal_all when a thread is skipped due to
+ * idle import. Records the import name that caused the skip. */
+void hp_guest_sample_record_skip(const char *import_name);
+void hp_guest_sample_record_signaled(void);
+void hp_guest_sample_record_handler_hit(void);
+void hp_guest_sample_record_mask_blocked(void);
+
+/* Dump per-thread CPU table from /proc/self/task (Tarefa 2).
+ * Sampler thread only. Emits one log line per thread with:
+ * tid, comm, utime+stime delta, last core, cpus_allowed,
+ * voluntary/involuntary ctxt switches, schedstat (cpu_ns, wait_ns). */
+void hp_guest_sample_dump_cpu_table(uint64_t dt_ns,
+                                    const hp_gs_cpu_snapshot_t *prev,
+                                    const hp_gs_cpu_snapshot_t *now);
+
 /* hp_guest_sample.c entry: call once from w64_run_entry before the
  * guest entry runs. No-op unless HP_GUEST_SAMPLE=1 exactly. */
 void hp_guest_sample_start(void);

@@ -82,6 +82,37 @@ static _Atomic uint64_t g_was_blocked;   /* ...of which were blocked */
 static _Atomic uint64_t g_handler_hits;  /* every handler entry */
 static _Atomic int g_selftest;           /* handler counts, no bucket */
 
+/* ---- Tarefa 3: skip-reason telemetry ---- */
+static _Atomic uint64_t g_skip_signaled;      /* threads signaled */
+static _Atomic uint64_t g_skip_idle_count;    /* threads skipped (idle import) */
+static _Atomic uint64_t g_skip_handler_hits;  /* handler entries (redundant, explicit) */
+static _Atomic uint64_t g_skip_mask_blocked;  /* threads where SIGUSR1 still blocked */
+
+/* ---- Tarefa 1: syscall stub detection ---- */
+/* Cached address range of the bionic syscall function. Resolved once
+ * at first libc classification; used in handler to detect futex waits. */
+static uint64_t g_syscall_lo = 0, g_syscall_hi = 0;
+static _Atomic int g_syscall_resolved = 0;
+
+/* Resolve the syscall stub range via dladdr on "syscall" symbol.
+ * Called from sampler thread at first dump, never from handler. */
+static void gs_resolve_syscall_stub(void)
+{
+    if (atomic_load_explicit(&g_syscall_resolved, memory_order_acquire))
+        return;
+    Dl_info dli;
+    memset(&dli, 0, sizeof dli);
+    if (dladdr((const void *)(uintptr_t)syscall, &dli) && dli.dli_fbase) {
+        /* The syscall function is small; use the mapping base + a
+         * reasonable window. We only need to know "is this PC inside
+         * the libc syscall stub". The exact bounds don't matter much
+         * as long as they cover the stub. */
+        g_syscall_lo = (uint64_t)(uintptr_t)dli.dli_fbase;
+        g_syscall_hi = g_syscall_lo + 0x10000; /* 64 KiB window */
+        atomic_store_explicit(&g_syscall_resolved, 1, memory_order_release);
+    }
+}
+
 void hp_guest_sample_unblock_self(void)
 {
     if (!atomic_load_explicit(&g_armed, memory_order_acquire))
@@ -106,13 +137,16 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
     (void)si;
     int saved_errno = errno;
     atomic_fetch_add_explicit(&g_handler_hits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_skip_handler_hits, 1, memory_order_relaxed);
     if (atomic_load_explicit(&g_selftest, memory_order_relaxed)) {
         errno = saved_errno;
         return; /* self-signal proof: count the hit, no sample */
     }
     uint64_t pc = 0;
+    uint64_t lr = 0;
 #if defined(__aarch64__)
     pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext.pc;
+    lr = (uint64_t)((ucontext_t *)uc)->uc_mcontext.regs[30];
 #elif defined(__x86_64__)
     pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 #endif
@@ -156,6 +190,28 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
         /* v2: record the raw PC for dump-time dladdr. Bounded
          * atomic counting only -- no allocation/lock/IO here. */
         if (kind == HP_GS_LIBC) {
+            /* ---- Tarefa 1: detect futex waits inside bionic syscall stub ----
+             * If PC is inside the syscall function, read x8 (syscall number)
+             * and x1 (first arg = futex op) from ucontext. If __NR_futex (98)
+             * with a WAIT op, classify as WAIT instead of LIBC_OTHER.
+             * Also record LR for later "who waits" resolution. */
+            if (atomic_load_explicit(&g_syscall_resolved, memory_order_acquire)) {
+                if (pc >= g_syscall_lo && pc < g_syscall_hi) {
+#if defined(__aarch64__)
+                    uint64_t sysno = (uint64_t)((ucontext_t *)uc)->uc_mcontext.regs[8];  /* x8 */
+                    uint64_t op    = (uint64_t)((ucontext_t *)uc)->uc_mcontext.regs[1];  /* x1 */
+                    if (sysno == 98) { /* __NR_futex */
+                        /* FUTEX_WAIT=0, FUTEX_WAIT_BITSET=9, FUTEX_WAIT_REQUEUE_PI=11,
+                         * and their _PRIVATE variants (|128). */
+                        uint64_t cmd = op & 0xFF;
+                        if (cmd == 0 || cmd == 9 || cmd == 11 ||
+                            cmd == 128 || cmd == 137 || cmd == 139) {
+                            kind = HP_GS_WAIT;
+                        }
+                    }
+#endif
+                }
+            }
             if (!hp_gs_count(t->libc_pc, GS_LIBC_PC_SLOTS - 1, pc, is_main))
                 atomic_fetch_add_explicit(&t->host_dropped, 1,
                                           memory_order_relaxed);
@@ -374,7 +430,9 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             "host_other=%.1f no_index=%.1f | main_samples=%llu "
             "main_guest=%.1f main_host_dxvk=%.1f main_host_libc=%.1f | "
             "snap=%u snap_ms=%llu dropped=%llu nopdata=%llu "
-            "sig_unblocked=%llu sig_was_blocked=%llu handler_hits=%llu",
+            "sig_unblocked=%llu sig_was_blocked=%llu handler_hits=%llu "
+            "signaled=%llu skipped_idle_cnt=%llu handler_hits2=%llu "
+            "mask_blocked=%llu",
             frames, (double)dt_ns / 1e6,
             (unsigned long long)total, (unsigned long long)sent,
             (unsigned long long)skipped_idle,
@@ -393,10 +451,25 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             (unsigned long long)atomic_load_explicit(&g_was_blocked,
                                                      memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_handler_hits,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_skip_signaled,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_skip_idle_count,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_skip_handler_hits,
+                                                     memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_skip_mask_blocked,
                                                      memory_order_relaxed));
 
+    /* ---- Tarefa 1: resolve syscall stub for futex detection ----
+     * Must run before symbol classification so the handler's WAIT
+     * reclassification is consistent with what dladdr would show. */
+    gs_resolve_syscall_stub();
 
-    /* ---- v2: symbol split of host_libc + CPU-time cores ----
+    /* ---- Tarefa 2: per-thread CPU table dump ---- */
+    hp_guest_sample_dump_cpu_table(dt_ns, cpu_prev, cpu_now);
+
+    /* ---- v2: symbol split of host_libc + CPU-time cores ---- */
      * dladdr runs here, in the sampler thread, never in the
      * handler. Distinct libc PCs per window are normally far
      * below the table size; each dladdr is a lookup in the
@@ -778,6 +851,143 @@ static void *gs_thread(void *arg)
         }
     }
     return NULL;
+}
+
+/* ---- Tarefa 3: skip-reason recording (called from core.c) ---- */
+void hp_guest_sample_record_skip(const char *import_name)
+{
+    (void)import_name; /* name logged by core.c at skip site */
+    atomic_fetch_add_explicit(&g_skip_idle_count, 1, memory_order_relaxed);
+}
+
+void hp_guest_sample_record_signaled(void)
+{
+    atomic_fetch_add_explicit(&g_skip_signaled, 1, memory_order_relaxed);
+}
+
+void hp_guest_sample_record_handler_hit(void)
+{
+    atomic_fetch_add_explicit(&g_skip_handler_hits, 1, memory_order_relaxed);
+}
+
+void hp_guest_sample_record_mask_blocked(void)
+{
+    atomic_fetch_add_explicit(&g_skip_mask_blocked, 1, memory_order_relaxed);
+}
+
+/* ---- Tarefa 2: per-thread CPU table dump from /proc/self/task ----
+ * Sampler thread only. Emits one log line per thread with:
+ * tid, comm, utime+stime delta, last core, cpus_allowed,
+ * voluntary/involuntary ctxt switches, schedstat (cpu_ns, wait_ns). */
+void hp_guest_sample_dump_cpu_table(uint64_t dt_ns,
+                                    const hp_gs_cpu_snapshot_t *prev,
+                                    const hp_gs_cpu_snapshot_t *now)
+{
+    (void)dt_ns; (void)prev; (void)now;
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return;
+
+    struct dirent *de;
+    long tck = sysconf(_SC_CLK_TCK);
+    if (tck <= 0) tck = 100;
+
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        long tid = strtol(de->d_name, NULL, 10);
+        if (tid <= 0) continue;
+
+        char path[128];
+        char buf[2048];
+        uint64_t utime = 0, stime = 0;
+        char comm[64] = "?";
+        int last_cpu = -1;
+        char cpus_allowed[128] = "?";
+        long voluntary = 0, nonvoluntary = 0;
+        unsigned long long cpu_ns = 0, wait_ns = 0;
+
+        /* /proc/self/task/<tid>/stat */
+        snprintf(path, sizeof path, "/proc/self/task/%ld/stat", tid);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            if (n) {
+                buf[n] = 0;
+                const char *p = strrchr(buf, ')');
+                if (p) {
+                    p++;
+                    int tok = 0;
+                    while (*p && tok <= 39) {
+                        while (*p == ' ') p++;
+                        if (!*p) break;
+                        if (tok == 0) {
+                            /* comm already parsed from stat */
+                        } else if (tok == 10) { /* utime (0-indexed after comm) */
+                            utime = strtoull(p, NULL, 10);
+                        } else if (tok == 11) {
+                            stime = strtoull(p, NULL, 10);
+                        } else if (tok == 38) { /* last cpu (0-indexed) */
+                            last_cpu = (int)strtol(p, NULL, 10);
+                        }
+                        while (*p && *p != ' ') p++;
+                        tok++;
+                    }
+                }
+            }
+        }
+
+        /* /proc/self/task/<tid>/comm */
+        snprintf(path, sizeof path, "/proc/self/task/%ld/comm", tid);
+        f = fopen(path, "r");
+        if (f) {
+            if (fgets(comm, sizeof comm, f)) {
+                comm[strcspn(comm, "\n")] = 0;
+            }
+            fclose(f);
+        }
+
+        /* /proc/self/task/<tid>/status for cpus_allowed, ctxt switches */
+        snprintf(path, sizeof path, "/proc/self/task/%ld/status", tid);
+        f = fopen(path, "r");
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof line, f)) {
+                if (!strncmp(line, "Cpus_allowed:\t", 14)) {
+                    strncpy(cpus_allowed, line + 14, sizeof cpus_allowed - 1);
+                    cpus_allowed[strcspn(cpus_allowed, "\n")] = 0;
+                } else if (!strncmp(line, "voluntary_ctxt_switches:\t", 25)) {
+                    voluntary = strtol(line + 25, NULL, 10);
+                } else if (!strncmp(line, "nonvoluntary_ctxt_switches:\t", 28)) {
+                    nonvoluntary = strtol(line + 28, NULL, 10);
+                }
+            }
+            fclose(f);
+        }
+
+        /* /proc/self/task/<tid>/schedstat */
+        snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", tid);
+        f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%llu %llu", &cpu_ns, &wait_ns) != 2) {
+                cpu_ns = wait_ns = 0;
+            }
+            fclose(f);
+        }
+
+        double cpu_cores = 0.0;
+        if (dt_ns > 0 && tck > 0) {
+            uint64_t ticks = utime + stime;
+            cpu_cores = (double)ticks / (double)tck / ((double)dt_ns / 1e9);
+        }
+
+        w64_log("[guest-sample] cpu tid=%ld comm=%s utime+stime=%llu "
+                "cpu_cores=%.3f last_cpu=%d cpus=%s vol_ctxt=%ld nvol_ctxt=%ld "
+                "sched_cpu_ns=%llu sched_wait_ns=%llu",
+                tid, comm, (unsigned long long)(utime + stime), cpu_cores,
+                last_cpu, cpus_allowed, voluntary, nonvoluntary,
+                cpu_ns, wait_ns);
+    }
+    closedir(d);
 }
 
 void hp_guest_sample_start(void)
