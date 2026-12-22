@@ -175,7 +175,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <RE2_game_dir_or_re7.exe> <out_dir> [--jobs N] [--caps 0..7] [--tso 0..3] [--limit N]",
+            "Usage: {} <RE2_game_dir_or_re7.exe> <out_dir> [--jobs N] [--caps 0..7] [--tso 0..4] [--limit N]",
             args[0]
         );
         std::process::exit(2);
@@ -188,6 +188,9 @@ fn main() {
         .unwrap_or(4);
     let mut caps: u32 = 0; // Portable baseline ARMv8-A by default (runs on 100% of ARM64 devices)
     let mut tso: u32 = 3;  // Full x86-TSO LDAR/STLR (matches Android ARM64 default SE64_JIT_TSO=3)
+    // --tso 4 emits LDAPR/STLR (FEAT_LRCPC) instead; the bundle is named
+    // -t4- and a device only looks for it when SE64_JIT_TSO=4 resolves to
+    // mode 4, which arm_tso_mode() gates on HWCAP_LRCPC (else mode 3/-t3-).
     let mut limit: Option<usize> = None;
 
     let mut i = 3;
@@ -202,7 +205,7 @@ fn main() {
                 i += 2;
             }
             "--tso" if i + 1 < args.len() => {
-                tso = args[i + 1].parse::<u32>().unwrap_or(3).min(3);
+                tso = args[i + 1].parse::<u32>().unwrap_or(3).min(4);
                 i += 2;
             }
             "--limit" if i + 1 < args.len() => {

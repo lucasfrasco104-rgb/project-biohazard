@@ -32,6 +32,11 @@ int w64_guest_sample_tids(long *out, int cap)
     (void)out; (void)cap;
     return 0;
 }
+int w64_guest_sample_thread_stats(hp_gs_thread_stat_t *out, int cap)
+{
+    (void)out; (void)cap;
+    return 0;
+}
 
 static void test_pdata(void)
 {
@@ -254,6 +259,12 @@ static void test_classify(void)
     /* Unknown / unresolved: visibly other, never guessed. */
     assert(hp_gs_classify_symbol(HP_GS_LIBC, NULL) == HP_GS2_LIBC_OTHER);
     assert(hp_gs_classify_symbol(HP_GS_LIBC, "") == HP_GS2_LIBC_OTHER);
+    /* "syscall" by NAME stays LIBC_OTHER: without nr/op it cannot
+     * be told from syscall(getpid). That name-only path is what
+     * made bionic __futex and runtime raw futex waits
+     * (k32_sync.c syscall(SYS_futex,...)) count as libc work;
+     * the handler now intercepts the stub by address and reads
+     * nr/op from registers -- see test_syscall_stub. */
     assert(hp_gs_classify_symbol(HP_GS_LIBC, "syscall") == HP_GS2_LIBC_OTHER);
     assert(hp_gs_classify_symbol(HP_GS_LIBC, "getpid") == HP_GS2_LIBC_OTHER);
 
@@ -266,6 +277,91 @@ static void test_classify(void)
     assert(hp_gs_classify_symbol(HP_GS_NO_INDEX, NULL) == HP_GS2_NO_INDEX);
     assert(hp_gs_classify_symbol(HP_GS_GUEST, NULL) == HP_GS2_GUEST);
     printf("classify ok\n");
+}
+
+static void test_syscall_stub(void)
+{
+    /* aarch64 __NR_futex=98; FUTEX_WAIT=0, FUTEX_WAKE=1,
+     * FUTEX_WAIT_BITSET=9, FUTEX_PRIVATE_FLAG=128,
+     * FUTEX_CLOCK_REALTIME=256. */
+    const uint64_t futex = 98;
+    assert(hp_gs_classify_syscall(futex, futex, 0) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 128) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 0 | 256) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 0 | 128 | 256) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 9) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 9 | 128) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 9 | 256) == HP_GS2_WAIT);
+    assert(hp_gs_classify_syscall(futex, futex, 9 | 128 | 256) == HP_GS2_WAIT);
+    /* Wake/requeue are quick syscalls, not waiting. */
+    assert(hp_gs_classify_syscall(futex, futex, 1) == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_syscall(futex, futex, 1 | 128) == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_syscall(futex, futex, 3) == HP_GS2_LIBC_OTHER);
+    /* Other syscalls through the stub: other, never guessed wait
+     * (172=getpid, 73=ppoll on aarch64 -- ppoll via the generic
+     * stub stays other and shows up per-nr in the dump). */
+    assert(hp_gs_classify_syscall(172, futex, 0) == HP_GS2_LIBC_OTHER);
+    assert(hp_gs_classify_syscall(73, futex, 0) == HP_GS2_LIBC_OTHER);
+    assert(!hp_gs_syscall_is_futex_wait(0, futex, 0));
+    printf("syscall_stub ok\n");
+}
+
+static void test_parse_thread(void)
+{
+    /* stat: pid (comm) state ... utime(14) stime(15) ...
+     * processor(39). Build fields 3..39 programmatically. */
+    char buf[1024];
+    int off = snprintf(buf, sizeof buf, "4242 (dxvk-cs) S");
+    for (int f = 4; f <= 39; f++) {
+        long v = f == 14 ? 500 : f == 15 ? 60 : f == 39 ? 6 : 0;
+        off += snprintf(buf + off, sizeof buf - (size_t)off,
+                        " %ld", v);
+    }
+    hp_gs_stat_thread_t st;
+    assert(hp_gs_parse_stat_thread(buf, &st));
+    assert(!strcmp(st.comm, "dxvk-cs"));
+    assert(st.utime_ticks == 500 && st.stime_ticks == 60);
+    assert(st.processor == 6);
+    /* comm with spaces/parens: first '(' to LAST ')', spaces
+     * become '_' for single-token log lines. */
+    off = snprintf(buf, sizeof buf, "99 (DXVK (render) thread) R");
+    for (int f = 4; f <= 39; f++) {
+        long v = f == 14 ? 7 : f == 15 ? 8 : f == 39 ? 2 : 0;
+        off += snprintf(buf + off, sizeof buf - (size_t)off,
+                        " %ld", v);
+    }
+    assert(hp_gs_parse_stat_thread(buf, &st));
+    assert(!strcmp(st.comm, "DXVK_(render)_thread"));
+    assert(st.utime_ticks == 7 && st.stime_ticks == 8);
+    assert(st.processor == 2);
+    /* Truncated after stime: cpu ok, processor absent (-1). */
+    assert(hp_gs_parse_stat_thread(
+        "7 (x) S 1 2 3 0 -1 0 0 0 0 0 11 22", &st));
+    assert(st.utime_ticks == 11 && st.stime_ticks == 22);
+    assert(st.processor == -1);
+    assert(!hp_gs_parse_stat_thread(NULL, &st));
+    assert(!hp_gs_parse_stat_thread("no parens", &st));
+    assert(!hp_gs_parse_stat_thread("1 (x) S 1 2", &st));
+
+    hp_gs_status_thread_t ss;
+    assert(hp_gs_parse_status_thread(
+        "Name:\tdxvk-submit\nCpus_allowed_list:\t0-7\n"
+        "voluntary_ctxt_switches:\t1234\n"
+        "nonvoluntary_ctxt_switches:\t56\n", &ss) == 3);
+    assert(!strcmp(ss.cpus_allowed, "0-7"));
+    assert(ss.vol_ctxt == 1234 && ss.invol_ctxt == 56);
+    assert(ss.have_vol && ss.have_invol);
+    assert(hp_gs_parse_status_thread("Name:\tx\n", &ss) == 0);
+    assert(hp_gs_parse_status_thread(NULL, &ss) == 0);
+
+    uint64_t cpu_ns = 0, wait_ns = 0;
+    assert(hp_gs_parse_schedstat("123456789 987654 42\n",
+                                 &cpu_ns, &wait_ns));
+    assert(cpu_ns == 123456789 && wait_ns == 987654);
+    assert(!hp_gs_parse_schedstat("123", &cpu_ns, &wait_ns));
+    assert(!hp_gs_parse_schedstat("", &cpu_ns, &wait_ns));
+    assert(!hp_gs_parse_schedstat(NULL, &cpu_ns, &wait_ns));
+    printf("parse_thread ok\n");
 }
 
 static void test_parse_stat(void)
@@ -401,6 +497,8 @@ int main(void)
     test_verdict();
     test_unblock();
     test_classify();
+    test_syscall_stub();
+    test_parse_thread();
     test_parse_stat();
     test_cpu_cores();
     printf("test_guest_sample PASS\n");

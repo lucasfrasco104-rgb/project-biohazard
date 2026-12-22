@@ -614,6 +614,195 @@ static inline double hp_gs_cpu_guest_cores(
     return (double)delta / (double)tck / ((double)dt_ns / 1e9);
 }
 
+
+/* ---- sampler v2 fix: generic syscall() stub samples ----
+ * Bionic's inline __futex (libc/private/bionic_futex.h) and the
+ * runtime's raw waits (k32_sync.c syscall(SYS_futex,...)) both
+ * park inside libc's generic syscall() stub, whose symbol name
+ * alone classified as HP_GS2_LIBC_OTHER: every futex wait was
+ * counted as libc work. The handler now recognises the stub by
+ * address range (resolved once at start via dladdr of syscall
+ * itself) and reads the syscall number / futex op from the
+ * ucontext registers (aarch64 x8/x1 at the svc). Only a futex
+ * WAIT/WAIT_BITSET (private or not) earns HP_GS2_WAIT; every
+ * other syscall through the stub stays HP_GS2_LIBC_OTHER, but
+ * is aggregated by number in the dump so it is visible instead
+ * of silently lumped. Name-only classification of "syscall"
+ * deliberately stays LIBC_OTHER: without nr/op it cannot be
+ * told apart from syscall(getpid). nr_futex is passed in
+ * (SYS_futex at the call site) so this stays host-testable. */
+static inline int hp_gs_syscall_is_futex_wait(uint64_t nr,
+                                              uint64_t nr_futex,
+                                              uint64_t op)
+{
+    if (nr != nr_futex)
+        return 0;
+    /* FUTEX_PRIVATE_FLAG=128, FUTEX_CLOCK_REALTIME=256;
+     * FUTEX_WAIT=0, FUTEX_WAIT_BITSET=9.
+     * Wake/requeue/etc. are quick syscalls, not waiting. */
+    uint64_t cmd = op & ~(128ull | 256ull);
+    return cmd == 0 || cmd == 9;
+}
+static inline int hp_gs_classify_syscall(uint64_t nr, uint64_t nr_futex,
+                                         uint64_t op)
+{
+    return hp_gs_syscall_is_futex_wait(nr, nr_futex, op)
+               ? HP_GS2_WAIT : HP_GS2_LIBC_OTHER;
+}
+
+/* ---- sampler v2: per-thread CPU table parsing ----
+ * Once per window (never per frame, never in the handler) the
+ * sampler scans /proc/self/task/ so host threads it never
+ * signals (DXVK cs/submit, driver, SDL) also get real CPU-time
+ * attribution. Pure parsers, host-testable. */
+typedef struct {
+    char comm[64];
+    uint64_t utime_ticks; /* stat field 14 */
+    uint64_t stime_ticks; /* stat field 15 */
+    long processor;       /* stat field 39, -1 when absent */
+} hp_gs_stat_thread_t;
+
+/* comm may contain spaces/parens: it is between the FIRST '('
+ * and the LAST ')'. After that, token 0 is field 3 (state), so
+ * utime/stime are tokens 11/12 and processor (field 39) is
+ * token 36. Returns 1 when utime/stime parsed (processor is
+ * best-effort). comm is copied with spaces -> '_' so log lines
+ * stay single-token parseable. */
+static inline int hp_gs_parse_stat_thread(const char *buf,
+                                          hp_gs_stat_thread_t *out)
+{
+    if (!buf || !out)
+        return 0;
+    memset(out, 0, sizeof *out);
+    out->processor = -1;
+    const char *open = strchr(buf, '(');
+    const char *close = strrchr(buf, ')');
+    if (!open || !close || close <= open)
+        return 0;
+    size_t clen = (size_t)(close - open - 1);
+    if (clen >= sizeof out->comm)
+        clen = sizeof out->comm - 1;
+    memcpy(out->comm, open + 1, clen);
+    out->comm[clen] = 0;
+    for (size_t i = 0; i < clen; i++)
+        if (out->comm[i] == ' ' || out->comm[i] == '\t')
+            out->comm[i] = '_';
+    const char *p = close + 1;
+    int have_cpu = 0;
+    for (int tok = 0; tok <= 36; tok++) {
+        while (*p == ' ')
+            p++;
+        if (!*p)
+            break;
+        if (tok == 11 || tok == 12 || tok == 36) {
+            char *end = NULL;
+            long long v = strtoll(p, &end, 10);
+            if (end == p)
+                return 0;
+            if (tok == 11)
+                out->utime_ticks = (uint64_t)v;
+            else if (tok == 12) {
+                out->stime_ticks = (uint64_t)v;
+                have_cpu = 1;
+            } else
+                out->processor = (long)v;
+            p = end;
+        } else {
+            while (*p && *p != ' ')
+                p++;
+        }
+    }
+    return have_cpu;
+}
+
+typedef struct {
+    char cpus_allowed[32]; /* Cpus_allowed_list, e.g. "0-7" */
+    uint64_t vol_ctxt;     /* voluntary_ctxt_switches */
+    uint64_t invol_ctxt;   /* nonvoluntary_ctxt_switches */
+    int have_vol, have_invol;
+} hp_gs_status_thread_t;
+
+/* Parse the three fields wanted from /proc/<tid>/status text.
+ * Returns count of fields found (0..3). */
+static inline int hp_gs_parse_status_thread(const char *buf,
+                                            hp_gs_status_thread_t *out)
+{
+    if (!buf || !out)
+        return 0;
+    memset(out, 0, sizeof *out);
+    int found = 0;
+    const char *p = buf;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[128];
+        if (len >= sizeof line)
+            len = sizeof line - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        if (!strncmp(line, "Cpus_allowed_list:", 18)) {
+            const char *v = line + 18;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            size_t vl = strlen(v);
+            if (vl >= sizeof out->cpus_allowed)
+                vl = sizeof out->cpus_allowed - 1;
+            memcpy(out->cpus_allowed, v, vl);
+            out->cpus_allowed[vl] = 0;
+            found++;
+        } else if (!strncmp(line, "voluntary_ctxt_switches:", 24)) {
+            out->vol_ctxt = strtoull(line + 24, NULL, 10);
+            out->have_vol = 1;
+            found++;
+        } else if (!strncmp(line, "nonvoluntary_ctxt_switches:", 27)) {
+            out->invol_ctxt = strtoull(line + 27, NULL, 10);
+            out->have_invol = 1;
+            found++;
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return found;
+}
+
+/* /proc/<tid>/schedstat: "<cpu ns> <runqueue wait ns> <slices>".
+ * Returns 1 when both ns fields parsed. */
+static inline int hp_gs_parse_schedstat(const char *buf,
+                                        uint64_t *cpu_ns_out,
+                                        uint64_t *wait_ns_out)
+{
+    if (!buf)
+        return 0;
+    char *end = NULL;
+    unsigned long long cpu = strtoull(buf, &end, 10);
+    if (end == buf)
+        return 0;
+    const char *p = end;
+    unsigned long long wait = strtoull(p, &end, 10);
+    if (end == p)
+        return 0;
+    if (cpu_ns_out)
+        *cpu_ns_out = (uint64_t)cpu;
+    if (wait_ns_out)
+        *wait_ns_out = (uint64_t)wait;
+    return 1;
+}
+
+/* Per-registered-thread signal accounting (main_samples=0 hunt):
+ * core.c counts, per guest thread and per window, how often the
+ * sampler signalled it vs skipped it as idle (with the import
+ * name that caused the last skip). Snapshot-and-reset under the
+ * registry mutex; sampler merges handler_hits/mask_blocked from
+ * its own tid table. Measurement only -- policy unchanged. */
+typedef struct {
+    long tid;
+    uint64_t signaled;
+    uint64_t skipped_idle;
+    const char *idle_import; /* last idle import seen, or NULL */
+    int is_main;
+} hp_gs_thread_stat_t;
+
 /* core.c hooks (thread registry lives there). */
 int w64_guest_sample_signal_all(int sig, int *skipped_idle_out);
 long w64_guest_sample_main_tid(void);
@@ -622,22 +811,9 @@ long w64_guest_sample_main_tid(void);
  * copied (<= cap). Lets the sampler read per-thread CPU time
  * from /proc/self/task/<tid>/stat once per window. */
 int w64_guest_sample_tids(long *out, int cap);
-
-/* Skip-reason telemetry for the sampler (Tarefa 3). Called from
- * w64_guest_sample_signal_all when a thread is skipped due to
- * idle import. Records the import name that caused the skip. */
-void hp_guest_sample_record_skip(const char *import_name);
-void hp_guest_sample_record_signaled(void);
-void hp_guest_sample_record_handler_hit(void);
-void hp_guest_sample_record_mask_blocked(void);
-
-/* Dump per-thread CPU table from /proc/self/task (Tarefa 2).
- * Sampler thread only. Emits one log line per thread with:
- * tid, comm, utime+stime delta, last core, cpus_allowed,
- * voluntary/involuntary ctxt switches, schedstat (cpu_ns, wait_ns). */
-void hp_guest_sample_dump_cpu_table(uint64_t dt_ns,
-                                    const hp_gs_cpu_snapshot_t *prev,
-                                    const hp_gs_cpu_snapshot_t *now);
+/* Snapshot per-thread signaled/skipped_idle counters and reset
+ * them for the next window. Sampler thread only. */
+int w64_guest_sample_thread_stats(hp_gs_thread_stat_t *out, int cap);
 
 /* hp_guest_sample.c entry: call once from w64_run_entry before the
  * guest entry runs. No-op unless HP_GUEST_SAMPLE=1 exactly. */

@@ -877,7 +877,15 @@ const char *w64_hostfn_name(uint64_t va)
 static __thread uint64_t t_cur_slot;
 /* thread registry for the watchdog (W64_WATCH=<seconds>) */
 typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked;
-                 pthread_t host_thread; long host_tid; int is_main; } treg_t;
+                 pthread_t host_thread; long host_tid; int is_main;
+                 /* Guest-sampler signal accounting (opt-in sampler;
+                  * counted under g_slot_mu in signal_all, snapshot+
+                  * reset once per window by the sampler thread).
+                  * Diagnoses main_samples=0: signaled vs skipped as
+                  * idle (and by which import). Zero cost in effect
+                  * when the sampler never signals. */
+                 uint64_t gs_signaled, gs_skipped_idle;
+                 const char *gs_idle_import; } treg_t;
 static treg_t g_threads[256];
 static int g_nthreads, g_live_threads;
 static __thread treg_t *t_reg;
@@ -1234,6 +1242,8 @@ void w64_thread_attach(CPU *c)
     if (!t_reg && g_nthreads < 256) t_reg = &g_threads[g_nthreads++];
     if (t_reg) {
         t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid;
+        t_reg->gs_signaled = 0; t_reg->gs_skipped_idle = 0;
+        t_reg->gs_idle_import = NULL; /* recycled entry: fresh counts */
         t_reg->host_thread = pthread_self();
         t_reg->host_tid = (long)syscall(SYS_gettid);
         t_reg->is_main = atomic_exchange_explicit(&g_next_attach_is_main, 0, memory_order_relaxed);
@@ -1482,14 +1492,13 @@ int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
         if (sl >= 0 && sl < (int64_t)W64_SENT_SLOTS &&
             is_idle_import(g_slots[sl].name)) {
             skipped++;
-            hp_guest_sample_record_skip(g_slots[sl].name);
+            t->gs_skipped_idle++;
+            t->gs_idle_import = g_slots[sl].name;
             continue;
         }
         if (pthread_kill(t->host_thread, sig) == 0) {
             sent++;
-            hp_guest_sample_record_signaled();
-        } else {
-            hp_guest_sample_record_mask_blocked();
+            t->gs_signaled++;
         }
     }
     pthread_mutex_unlock(&g_slot_mu);
@@ -1511,6 +1520,34 @@ int w64_guest_sample_tids(long *out, int cap)
         treg_t *t = &g_threads[i];
         if (!t->c || !t->host_tid) continue;
         out[n++] = t->host_tid;
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    return n;
+}
+
+/* Guest sampler: per-thread signaled/skipped_idle snapshot for
+ * the window dump, resetting the counters for the next window.
+ * Same mutex as signal_all, so no increment is lost or double
+ * counted. Threads that exited mid-window are absent (their
+ * counts go with them). Sampler thread only. */
+int w64_guest_sample_thread_stats(hp_gs_thread_stat_t *out, int cap)
+{
+    int n = 0;
+    if (!out || cap <= 0) return 0;
+    pthread_mutex_lock(&g_slot_mu);
+    for (int i = 0; i < g_nthreads && i < 256 && n < cap; i++) {
+        treg_t *t = &g_threads[i];
+        if (!t->c || !t->host_tid) continue;
+        out[n].tid = t->host_tid;
+        out[n].signaled = t->gs_signaled;
+        out[n].skipped_idle = t->gs_skipped_idle;
+        out[n].idle_import = t->gs_idle_import;
+        out[n].is_main = t->is_main;
+        n++;
+        t->gs_signaled = 0;
+        t->gs_skipped_idle = 0;
+        /* gs_idle_import kept: "last idle import seen" stays
+         * readable in windows where the thread is signalled. */
     }
     pthread_mutex_unlock(&g_slot_mu);
     return n;

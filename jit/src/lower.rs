@@ -397,19 +397,67 @@ pub fn host_arm64_caps() -> u32 {
     })
 }
 
+/// FEAT_LRCPC (Armv8.3 `LDAPR*`, also implemented by Cortex-A55/A76) present
+/// on this device, via `AT_HWCAP` bit 15 (`HWCAP_LRCPC`). The kernel reports
+/// the sanitised feature set common to all cores, so a set bit means LDAPR
+/// cannot SIGILL on any core the guest thread may run on.
+///
+/// Deliberately NOT part of `host_arm64_caps()`: that bitmask is embedded in
+/// the disk-cache filename (`-c{caps}-`), so adding a bit would cold-start
+/// the warm cache of every LRCPC device even in the default TSO mode. Mode 4
+/// is separated by the existing `-t{tso}-` cache key instead, and
+/// `arm_tso_mode()` only ever resolves to 4 when this returns true, so a
+/// `-t4-` cache/AOT bundle is never even looked for on a CPU without LDAPR.
+pub fn host_has_lrcpc() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            (libc::getauxval(libc::AT_HWCAP) & (1 << 15)) != 0 // HWCAP_LRCPC
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    })
+}
+
 /// ARM64 x86-TSO memory ordering mode (`SE64_JIT_TSO`):
 ///   0 = Off (only explicit LOCK / XCHG [mem] / FENCE / PAUSE)
 ///   1 = Smart TSO: writable RIP globals + sync functions
 ///       (LOCK/XCHG/CMPXCHG/PAUSE/FENCE) + invariant spin-wait loops
 ///   2 = Smart TSO + Store-Release (`STLR`) on all non-RSP stores
 ///   3 = Full Strict TSO (default on aarch64: `LDAR`/`STLR` on all non-RSP, non-RO loads & stores)
+///   4 = Full Strict TSO via FEAT_LRCPC: exactly the coverage of 3, but loads
+///       are emitted as `LDAPR*` (RCpc acquire) instead of `LDAR*` (RCsc
+///       acquire); stores stay `STLR*`. `LDAPR`+`STLR` forbids exactly the
+///       reorderings x86-TSO forbids (load-load, load-store, store-store)
+///       and still allows store->load, i.e. it is TSO itself rather than
+///       the stronger ordering of mode 3. Opt-in only
+///       (`debug.re7recomp.env SE64_JIT_TSO=4`); without FEAT_LRCPC it
+///       falls back to 3 automatically (logged). Kill-switch:
+///       `SE64_JIT_TSO=3` (or unset) returns to the default LDAR/STLR
+///       codegen and its separate `-t3-` cache.
 /// Legacy `SE64_JIT_STRICT_TSO=0|1` is honoured if `SE64_JIT_TSO` is unset.
 pub fn arm_tso_mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| {
         if let Ok(v) = std::env::var("SE64_JIT_TSO") {
             if let Ok(n) = v.parse::<u32>() {
-                return n.min(3);
+                let n = n.min(4);
+                if n == 4 {
+                    if host_has_lrcpc() {
+                        eprintln!(
+                            "[jit] tso mode 4 (LDAPR/STLR, FEAT_LRCPC present; kill-switch SE64_JIT_TSO=3)"
+                        );
+                        return 4;
+                    }
+                    eprintln!(
+                        "[jit] tso mode 4 requested but FEAT_LRCPC absent (HWCAP_LRCPC=0); falling back to mode 3 (LDAR/STLR)"
+                    );
+                    return 3;
+                }
+                return n;
             }
         }
         if let Ok(v) = std::env::var("SE64_JIT_STRICT_TSO") {
@@ -417,6 +465,44 @@ pub fn arm_tso_mode() -> u32 {
         }
         if cfg!(target_arch = "aarch64") { 3 } else { 0 }
     })
+}
+
+/// Rewrite Cranelift-emitted `LDAR*` words to `LDAPR*` in place (TSO mode 4).
+///
+/// Cranelift 0.138 has no LRCPC lowering (`atomic_load` always emits `LDAR*`)
+/// and no inline-asm IR, so the RCpc form is produced by re-encoding those
+/// words after compilation. Encodings (size/Rn/Rt fields preserved):
+///   `LDAR*`  = size<<30 | 0x08DF_FC00 | Rn<<5 | Rt
+///   `LDAPR*` = size<<30 | 0x38BF_C000 | Rn<<5 | Rt   (FEAT_LRCPC, no offset)
+///
+/// The only `atomic_load` sites in this crate are the TSO loads in
+/// `mem_load_ex`, and `expected` is exactly how many the lowerer emitted for
+/// this function (LOCK/XCHG/CMPXCHG use `atomic_rmw`/`atomic_cas`, which
+/// encode as LSE or LDAXR/STLXR and never match the LDAR pattern). The
+/// rewrite is all-or-nothing: if the number of LDAR-shaped words in the
+/// buffer differs from `expected` -- e.g. a constant-pool word that happens
+/// to match the pattern -- nothing is changed and the function keeps correct
+/// mode-3 LDAR code. Returns the number rewritten (0 on mismatch).
+fn rewrite_ldar_to_ldapr(bytes: &mut [u8], expected: usize) -> usize {
+    const LDAR_MASK: u32 = 0x3FFF_FC00; // fixed bits 29..=10
+    const LDAR_BASE: u32 = 0x08DF_FC00;
+    const LDAPR_BASE: u32 = 0x38BF_C000;
+    let mut hits: Vec<(usize, u32)> = Vec::new();
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        if w & LDAR_MASK == LDAR_BASE {
+            hits.push((i * 4, w));
+        }
+    }
+    if hits.len() != expected {
+        return 0;
+    }
+    for (off, w) in hits {
+        // Keep size (31..=30), Rn (9..=5) and Rt (4..=0); replace the rest.
+        let ldapr = (w & 0xC000_03FF) | LDAPR_BASE;
+        bytes[off..off + 4].copy_from_slice(&ldapr.to_le_bytes());
+    }
+    expected
 }
 
 /// Identify synchronization functions (containing LOCK/XCHG-mem/CMPXCHG/XADD/PAUSE/FENCE)
@@ -1057,6 +1143,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) identity_mem: bool,
     pub(crate) narrow_reload: bool,
     pub(crate) arm_tso_mode: u32,
+    /// TSO `atomic_load`s emitted by `mem_load_ex` for this function; the
+    /// expected LDAR count for the mode-4 LDAR->LDAPR rewrite.
+    pub(crate) tso_atomic_loads: usize,
     pub(crate) is_sync_func: bool,
     pub(crate) cur_blk_is_spin: bool,
     pub(crate) ro_ranges: Vec<(u64, u64)>,
@@ -1404,6 +1493,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ) -> Value {
         if self.identity_mem {
             if self.arm_tso_mode != 0 && ordered_arm_tso {
+                // Exactly one atomic_load is emitted below on either the
+                // known-aligned path or the fast block of the alignment
+                // branch; count it for the mode-4 LDAR->LDAPR rewrite.
+                self.tso_atomic_loads += 1;
                 let ty = match size {
                     1 => types::I8,
                     2 => types::I16,
@@ -3975,7 +4068,11 @@ pub fn compile_function_for_isa(
 }
 
 /// Compile a decoded x86-64 function for an explicit Cranelift `TargetIsa` and explicit ARM64 TSO mode
-/// (used by the offline AOT cross-compiler on x86-64 hosts to emit ARM64 `tso_mode = 3` LDAR/STLR).
+/// (used by the offline AOT cross-compiler on x86-64 hosts to emit ARM64 `tso_mode = 3` LDAR/STLR,
+/// or `tso_mode = 4` LDAPR/STLR for FEAT_LRCPC devices; the caller is
+/// responsible for only requesting 4 where LDAPR is guaranteed -- on-device
+/// that gate is `arm_tso_mode()`, offline it is the explicit `--tso 4` flag
+/// plus the `-t4-` bundle name the device only looks for in mode 4).
 pub fn compile_function_for_isa_with_tso(
     decoded: &DecodedFunction,
     stop_pc: u64,
@@ -3983,6 +4080,8 @@ pub fn compile_function_for_isa_with_tso(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     tso_mode: u32,
 ) -> Result<CompiledCode, String> {
+    // Modes 3 and 4 order every non-RSP/non-RO access, so the sync/spin
+    // profile that modes 1-2 need to pick out ordered accesses is unused.
     let (is_sync_func, spin_blocks) = if tso_mode != 0 && tso_mode < 3 {
         compute_sync_profile(decoded)
     } else {
@@ -4002,6 +4101,7 @@ pub fn compile_function_for_isa_with_tso(
     ctx.func.signature = sig;
 
     let mut fb_ctx = FunctionBuilderContext::new();
+    let mut tso_atomic_loads: usize;
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
 
@@ -4069,6 +4169,7 @@ pub fn compile_function_for_isa_with_tso(
             identity_mem,
             narrow_reload: narrow_reload_enabled(),
             arm_tso_mode: tso_mode,
+            tso_atomic_loads: 0,
             is_sync_func,
             cur_blk_is_spin: false,
             ro_ranges: decoded.ro_ranges.clone(),
@@ -4158,11 +4259,12 @@ pub fn compile_function_for_isa_with_tso(
         }
 
         lower.b.seal_all_blocks();
+        tso_atomic_loads = lower.tso_atomic_loads;
         drop(lower);
         b.finalize(isa.frontend_config());
     }
 
-    let (bytes, raw_relocs) = {
+    let (mut bytes, raw_relocs) = {
         let compiled = ctx
             .compile(isa, &mut Default::default())
             .map_err(|e| format!("cranelift compile error: {e:?}"))?;
@@ -4189,6 +4291,26 @@ pub fn compile_function_for_isa_with_tso(
         }
         (compiled.code_buffer().to_vec(), raw_relocs)
     };
+
+    // TSO mode 4: re-encode the TSO loads from LDAR* (RCsc) to LDAPR*
+    // (RCpc). Stores are already STLR* and LOCK/FENCE paths are untouched.
+    // A count mismatch keeps the whole function at mode-3 LDAR (correct,
+    // just not RCpc) and is logged once instead of per function.
+    if tso_mode == 4
+        && matches!(
+            isa.triple().architecture,
+            target_lexicon::Architecture::Aarch64(_)
+        )
+        && rewrite_ldar_to_ldapr(&mut bytes, tso_atomic_loads) != tso_atomic_loads
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[jit] tso mode 4: LDAR count mismatch at guest 0x{:x} (lowerer emitted {}); keeping LDAR for such functions",
+                decoded.entry, tso_atomic_loads
+            );
+        }
+    }
 
     let relocs: Vec<(u32, u16)> = raw_relocs
         .into_iter()
@@ -4320,6 +4442,126 @@ mod tests {
         assert_eq!(rc, SE_OK, "JIT returned error rc={rc} err={}", cpu.error);
         assert_eq!(cpu.rip, ret_addr, "unexpected return RIP");
         cpu
+    }
+
+    // ---- TSO mode 4 (LDAPR/STLR via FEAT_LRCPC) ----
+
+    #[test]
+    fn test_rewrite_ldar_to_ldapr_encodings() {
+        // Encodings cross-checked against clang --target=aarch64
+        // -march=armv8.3-a (ldar*/ldapr* pairs, stlr, ldaxr).
+        let ldar = [
+            0x08DF_FF87u32, // ldarb w7, [x28]
+            0x48DF_FC62,    // ldarh w2, [x3]
+            0x88DF_FC0F,    // ldar w15, [x0]
+            0xC8DF_FCFC,    // ldar x28, [x7]
+        ];
+        let ldapr = [
+            0x38BF_C387u32, // ldaprb w7, [x28]
+            0x78BF_C062,    // ldaprh w2, [x3]
+            0xB8BF_C00F,    // ldapr w15, [x0]
+            0xF8BF_C0FC,    // ldapr x28, [x7]
+        ];
+        let untouched = [
+            0xC89F_FCFCu32, // stlr x28, [x7]
+            0xC85F_FC20,    // ldaxr x0, [x1]
+            0xF940_0420,    // ldr x0, [x1]
+            0xD503_3BBF,    // dmb ish
+        ];
+        let mut bytes: Vec<u8> = ldar
+            .iter()
+            .chain(untouched.iter())
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, 4), 4);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&words[..4], &ldapr[..]);
+        assert_eq!(&words[4..], &untouched[..]);
+
+        // Count mismatch (e.g. a constant-pool word matching the LDAR
+        // pattern): all-or-nothing, buffer left byte-identical.
+        let mut bytes: Vec<u8> = ldar.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let orig = bytes.clone();
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, 3), 0);
+        assert_eq!(bytes, orig);
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, 0), 0);
+        assert_eq!(bytes, orig);
+        // No LDAR and none expected: success with nothing to do.
+        let mut bytes: Vec<u8> = untouched.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(rewrite_ldar_to_ldapr(&mut bytes, 0), 0);
+    }
+
+    #[test]
+    fn test_tso_mode4_compiles_ldapr_same_coverage_as_mode3() {
+        // Non-RSP loads of 8/4/2/1 bytes + one non-RSP store (ordered in
+        // modes 3 and 4), RSP load/store (never ordered), LOCK ADD and
+        // MFENCE (must stay LDAXR/STLXR-class and DMB in both modes).
+        let code: &[u8] = &[
+            0x48, 0x8B, 0x01, // mov rax, [rcx]
+            0x8B, 0x51, 0x08, // mov edx, [rcx+8]
+            0x0F, 0xB7, 0x41, 0x10, // movzx eax, word [rcx+16]
+            0x0F, 0xB6, 0x41, 0x18, // movzx eax, byte [rcx+24]
+            0x48, 0x89, 0x02, // mov [rdx], rax
+            0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8], rax
+            0x48, 0x8B, 0x44, 0x24, 0x08, // mov rax, [rsp+8]
+            0xF0, 0x48, 0x01, 0x01, // lock add [rcx], rax
+            0x0F, 0xAE, 0xF0, // mfence
+            0xC3, // ret
+        ];
+        let decoded = decode_snippet(code);
+        let isa = make_arm64_isa(false);
+        let t3 = compile_function_for_isa_with_tso(&decoded, 0, true, isa.as_ref(), 3)
+            .expect("tso3 ARM64 compile failed");
+        let t4 = compile_function_for_isa_with_tso(&decoded, 0, true, isa.as_ref(), 4)
+            .expect("tso4 ARM64 compile failed");
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let (w3, w4) = (words(&t3.bytes), words(&t4.bytes));
+        assert_eq!(w3.len(), w4.len(), "mode 4 must not change code size");
+        let is_ldar = |w: u32| w & 0x3FFF_FC00 == 0x08DF_FC00;
+        let is_ldapr = |w: u32| w & 0x3FFF_FC00 == 0x38BF_C000;
+        let is_stlr = |w: u32| w & 0x3FFF_FC00 == 0x089F_FC00;
+        assert_eq!(w3.iter().filter(|&&w| is_ldar(w)).count(), 4, "mode3 LDAR count");
+        assert_eq!(w3.iter().filter(|&&w| is_ldapr(w)).count(), 0, "mode3 LDAPR count");
+        assert_eq!(w4.iter().filter(|&&w| is_ldar(w)).count(), 0, "mode4 LDAR count");
+        assert_eq!(w4.iter().filter(|&&w| is_ldapr(w)).count(), 4, "mode4 LDAPR count");
+        // All four access sizes present as LDAPR (size field 0,1,2,3).
+        let mut sizes: Vec<u32> = w4
+            .iter()
+            .filter(|&&w| is_ldapr(w))
+            .map(|w| w >> 30)
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![0, 1, 2, 3], "mode4 LDAPR sizes");
+        assert_eq!(
+            w3.iter().filter(|&&w| is_stlr(w)).count(),
+            w4.iter().filter(|&&w| is_stlr(w)).count(),
+            "STLR count must be identical"
+        );
+        // MFENCE plus the fence pairs of the unaligned slow paths.
+        let dmb3 = w3.iter().filter(|&&w| w == 0xD503_3BBF).count();
+        assert!(dmb3 >= 1, "mode3 DMB present");
+        assert_eq!(
+            dmb3,
+            w4.iter().filter(|&&w| w == 0xD503_3BBF).count(),
+            "DMB count must be identical"
+        );
+        // The buffers differ only at the LDAR positions, preserving
+        // size/Rn/Rt of each rewritten load.
+        for (a, b) in w3.iter().zip(w4.iter()) {
+            if is_ldar(*a) {
+                assert!(is_ldapr(*b), "LDAR {a:#010x} became {b:#010x}");
+                assert_eq!(a & 0xC000_03FF, b & 0xC000_03FF, "size/Rn/Rt preserved");
+            } else {
+                assert_eq!(a, b, "non-LDAR word changed");
+            }
+        }
     }
 
     // ---- Independent x86-64 flag reference model (equivalence tests) ----

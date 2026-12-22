@@ -40,8 +40,12 @@ android {
         // 10096 = CI cache test build (third_party/Gradle/Cargo/
         // ccache/libre2jit caches; no APK content change intended).
         // Next AOT build increments from 10096.
-        versionCode = 10101
-        versionName = "1.0.29-aot.1"
+        // 10102 = TSO mode 4 experiment (SE64_JIT_TSO=4: LDAPR/STLR via
+        // FEAT_LRCPC, hwcap-gated with automatic fallback to mode 3;
+        // default unchanged, kill-switch SE64_JIT_TSO=3). Local only
+        // until the owner orders the upload.
+        versionCode = 10102
+        versionName = "1.0.30-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
