@@ -395,8 +395,18 @@ enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, N
        NK_DEDUP_3 = 24,    /* (this, ptr, fmt, offset): IASetIndexBuffer */
        NK_DEDUP_SHADER = 25, /* (this, shader, instances, count): *SetShader, skip only count==0 */
        NK_DEDUP_BLEND = 26,  /* (this, state, factor[4]*, mask): OMSetBlendState, factor compared by content */
-       NK_STATE_RESET = 27,  /* ClearState / ExecuteCommandList / FinishCommandList: forward + invalidate ctx */
-       NK_RELEASE = 28 };    /* IUnknown::Release: forward; result 0 invalidates entries naming the object */
+       NK_STATE_RESET = 27,  /* ClearState / ExecuteCommandList / FinishCommandList / SwapDeviceContextState / SOSetTargets: forward + invalidate ctx (scalar + array) */
+       NK_RELEASE = 28,      /* IUnknown::Release: forward; result 0 invalidates entries naming the object */
+       /* 10105 array-setter dedup (hp_boundary.h section 4) */
+       NK_DEDUP_ARR = 29,    /* (this, start, count, ptr-array): *SetSamplers (gen 0) */
+       NK_DEDUP_RT = 30,     /* (this, count, views-array, dsv): OMSetRenderTargets (gen_rt) */
+       NK_DEDUP_VP = 31,     /* (this, count, viewports[24B]): RSSetViewports, count <= 4 (gen 0) */
+       NK_DEDUP_SCISSOR = 32,/* (this, count, rects[16B]): RSSetScissorRects, count <= 4 (gen 0) */
+       NK_DEDUP_VB = 33,     /* (this, start, count, buffers, strides, offsets): IASetVertexBuffers, reg8 shape (gen 0) */
+       NK_HAZARD = 34,       /* CSSetUnorderedAccessViews / OMSetRenderTargetsAndUnorderedAccessViews: forward + bump gen_srv and gen_rt, reg8 shape */
+       NK_DEDUP_SRV = 35,    /* *SetShaderResources: NK_DEDUP_ARR shape (gen_srv) */
+       NK_DEDUP_CB = 36,     /* *SetConstantBuffers: NK_DEDUP_ARR shape (gen 0, CB class) */
+       NK_CB1 = 37 };        /* *SetConstantBuffers1: forward + drop ctx CB-class entries, reg8 shape */
 
 /* ---- the native image: code range (call targets) and whole range (vtables) ---- */
 static uint64_t g_code_lo, g_code_hi, g_img_lo, g_img_hi;
@@ -501,9 +511,10 @@ typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
  * Only the scalar/pointer setters classified NK_DEDUP_* in
  * gfx/hp_d3d11.cpp can skip; every other COM call forwards
  * exactly as before. Array setters (SRV/CB/samplers/VB/RT/
- * viewports/scissors) stay forwarded: their state lives behind
- * the array pointer and can change without the pointer changing.
- * Invalidation: NK_STATE_RESET drops the context's entries,
+ * viewports/scissors) have their own content-keyed cache
+ * below (10105). Invalidation: NK_STATE_RESET (incl.
+ * SwapDeviceContextState, SOSetTargets) drops the context's
+ * scalar and array entries,
  * NK_RELEASE to zero drops entries naming the destroyed object
  * as context or bound argument (ABA guard). A bound object
  * cannot be destroyed while it is still the last-set value
@@ -597,21 +608,245 @@ static void com_dedup_record(int base, uint64_t fn, uint64_t self,
     hp_bnd_com_store(&g_com_dedup, self, fn, a, b, c, fp);
     pthread_mutex_unlock(&g_com_dedup_mu);
 }
+static hp_bnd_com_arr_cache_t g_com_dedup_arr;
 static void com_dedup_invalidate_ctx(uint64_t self)
 {
     pthread_mutex_lock(&g_com_dedup_mu);
     hp_bnd_com_invalidate_ctx(&g_com_dedup, self);
+    hp_bnd_com_arr_invalidate_ctx(&g_com_dedup_arr, self);
     pthread_mutex_unlock(&g_com_dedup_mu);
 }
 static void com_dedup_invalidate_obj(uint64_t obj)
 {
     pthread_mutex_lock(&g_com_dedup_mu);
     hp_bnd_com_invalidate_obj(&g_com_dedup, obj);
+    hp_bnd_com_arr_invalidate_obj(&g_com_dedup_arr, obj);
+    pthread_mutex_unlock(&g_com_dedup_mu);
+}
+
+/* ---- 10105 array-setter dedup (HP_COM_DEDUP_ARR=0 off) ----
+ * Tuple = array contents copied from guest memory (count
+ * capped, zero-padded); see hp_boundary.h section 4 for the
+ * directional hazard-generation rule: SRV entries carry
+ * gen_srv, RT entries gen_rt, CB/sampler/VB/viewport/scissor
+ * gen 0. A forwarded SRV set bumps gen_rt only, a forwarded
+ * RT set gen_srv only, a UAV set (NK_HAZARD) both -- so
+ * repeated VS+PS SRV sets hit instead of evicting each other.
+ * A forwarded *SetConstantBuffers1 (NK_CB1) drops the
+ * context's CB-class entries. */
+static _Atomic int g_com_dedup_arr_on = -1;
+static _Atomic uint64_t g_com_arr_skipped, g_com_arr_forwarded;
+#define COM_GEN_N 64u
+static struct { _Atomic uint64_t ctx, gen_srv, gen_rt; } g_com_gen[COM_GEN_N];
+
+static int com_dedup_arr_enabled(void)
+{
+    if (!com_dedup_enabled()) return 0;
+    int v = atomic_load_explicit(&g_com_dedup_arr_on, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("HP_COM_DEDUP_ARR");
+        v = !(e && *e && atoi(e) == 0);
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_com_dedup_arr_on, &expected, v,
+                memory_order_relaxed, memory_order_relaxed))
+            w64_log("[com-dedup] array setters %s (HP_COM_DEDUP_ARR=0 forwards every array set)",
+                    v ? "on" : "off");
+        else
+            v = expected;
+    }
+    return v;
+}
+static uint32_t com_gen_idx(uint64_t ctx)
+{
+    return (uint32_t)(((ctx >> 4) * 0x9E3779B97F4A7C15ull) >> 58) & (COM_GEN_N - 1);
+}
+static uint32_t com_cls_of(int base)
+{
+    switch (base) {
+    case NK_DEDUP_CB:  return HP_BND_CLS_CB;
+    case NK_DEDUP_SRV: return HP_BND_CLS_SRV;
+    case NK_DEDUP_RT:  return HP_BND_CLS_RT;
+    default:           return HP_BND_CLS_NONE; /* sampler/VB/VP/scissor */
+    }
+}
+/* Generation to check an entry of this class against. Gen-0
+ * classes never touch the table. Unknown/collided context
+ * returns ~0: entries recorded under a real gen never match,
+ * and the record path claims the slot. */
+static uint64_t com_gen_for(uint64_t ctx, uint32_t cls)
+{
+    if (cls != HP_BND_CLS_SRV && cls != HP_BND_CLS_RT) return 0;
+    uint32_t i = com_gen_idx(ctx);
+    if (atomic_load_explicit(&g_com_gen[i].ctx, memory_order_relaxed) != ctx)
+        return ~0ull;
+    return atomic_load_explicit(cls == HP_BND_CLS_SRV
+                                    ? &g_com_gen[i].gen_srv
+                                    : &g_com_gen[i].gen_rt,
+                                memory_order_relaxed);
+}
+/* A set of this class was forwarded (hp_bnd_gen_forwarded in
+ * atomics): claim the slot, bump the opposite side's gen,
+ * return the gen to record this entry under. */
+static uint64_t com_gen_forwarded(uint64_t ctx, uint32_t cls)
+{
+    if (cls != HP_BND_CLS_SRV && cls != HP_BND_CLS_RT) return 0;
+    uint32_t i = com_gen_idx(ctx);
+    atomic_store_explicit(&g_com_gen[i].ctx, ctx, memory_order_relaxed);
+    atomic_fetch_add_explicit(cls == HP_BND_CLS_SRV
+                                  ? &g_com_gen[i].gen_rt
+                                  : &g_com_gen[i].gen_srv,
+                              1, memory_order_relaxed);
+    return atomic_load_explicit(cls == HP_BND_CLS_SRV
+                                    ? &g_com_gen[i].gen_srv
+                                    : &g_com_gen[i].gen_rt,
+                                memory_order_relaxed);
+}
+/* Forwarded UAV set (NK_HAZARD): may have hazard-unbound both
+ * SRV and RT binds, so both generations move. */
+static void com_gen_bump_uav(uint64_t ctx)
+{
+    uint32_t i = com_gen_idx(ctx);
+    atomic_store_explicit(&g_com_gen[i].ctx, ctx, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_com_gen[i].gen_srv, 1,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_com_gen[i].gen_rt, 1,
+                              memory_order_relaxed);
+}
+/* Forwarded *SetConstantBuffers1: plain-CB tuples cannot see
+ * the CB1 window state, so CB-class entries of this context
+ * drop; every other class keeps hitting. */
+static void com_dedup_invalidate_cb(uint64_t self)
+{
+    pthread_mutex_lock(&g_com_dedup_mu);
+    hp_bnd_com_arr_invalidate_class(&g_com_dedup_arr, self,
+                                    HP_BND_CLS_CB);
+    pthread_mutex_unlock(&g_com_dedup_mu);
+}
+/* Normalise one array-setter call into (start, count, elems,
+ * aux). args = guest args 1..5 (x, y, z, w, v). Returns 0 for
+ * shapes that must never skip (count over cap, required array
+ * pointer NULL): caller forwards and poisons the slot. */
+static int com_arr_tuple(int base, const uint64_t args[5],
+                         uint64_t *start, uint32_t *count,
+                         uint64_t elems[HP_BND_COM_ARR_ELEMS],
+                         uint64_t aux[HP_BND_COM_ARR_ELEMS])
+{
+    memset(elems, 0, sizeof(uint64_t) * HP_BND_COM_ARR_ELEMS);
+    memset(aux, 0, sizeof(uint64_t) * HP_BND_COM_ARR_ELEMS);
+    uint32_t n;
+    switch (base) {
+    case NK_DEDUP_ARR: /* (start, count, ptrs): samplers */
+    case NK_DEDUP_CB:
+    case NK_DEDUP_SRV:
+        *start = (uint32_t)args[0];
+        n = (uint32_t)args[1];
+        if (n > HP_BND_COM_ARR_ELEMS) return 0;
+        *count = n;
+        if (args[2]) /* NULL array = unbind all (D3D11) */
+            memcpy(elems, (const void *)(uintptr_t)args[2],
+                   sizeof(uint64_t) * n);
+        return 1;
+    case NK_DEDUP_RT: /* (count, views, dsv) */
+        *start = args[2];
+        n = (uint32_t)args[0];
+        if (n > HP_BND_COM_ARR_ELEMS) return 0;
+        *count = n;
+        if (args[1])
+            memcpy(elems, (const void *)(uintptr_t)args[1],
+                   sizeof(uint64_t) * n);
+        return 1;
+    case NK_DEDUP_VP: { /* (count, viewports 24B each), count <= 4 */
+        *start = 0;
+        n = (uint32_t)args[0];
+        if (n > 4) return 0;
+        if (n && !args[1]) return 0;
+        *count = n;
+        uint64_t buf[12] = { 0 };
+        if (n) memcpy(buf, (const void *)(uintptr_t)args[1], 24u * n);
+        memcpy(elems, buf, sizeof(uint64_t) * 8);
+        memcpy(aux, buf + 8, sizeof(uint64_t) * 4);
+        return 1;
+    }
+    case NK_DEDUP_SCISSOR: /* (count, rects 16B each), count <= 4 */
+        *start = 0;
+        n = (uint32_t)args[0];
+        if (n > 4) return 0;
+        if (n && !args[1]) return 0;
+        *count = n;
+        if (n) memcpy(elems, (const void *)(uintptr_t)args[1], 16u * n);
+        return 1;
+    case NK_DEDUP_VB: { /* (start, count, buffers, strides, offsets) */
+        *start = (uint32_t)args[0];
+        n = (uint32_t)args[1];
+        if (n > HP_BND_COM_ARR_ELEMS) return 0;
+        if (n && (!args[3] || !args[4])) return 0;
+        *count = n;
+        if (args[2])
+            memcpy(elems, (const void *)(uintptr_t)args[2],
+                   sizeof(uint64_t) * n);
+        if (n) {
+            const uint32_t *st = (const uint32_t *)(uintptr_t)args[3];
+            const uint32_t *of = (const uint32_t *)(uintptr_t)args[4];
+            for (uint32_t i = 0; i < n; i++)
+                aux[i] = (uint64_t)st[i] | ((uint64_t)of[i] << 32);
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+static int com_arr_is_skip(int base, uint64_t fn, uint64_t self,
+                           const uint64_t args[5])
+{
+    uint64_t start, elems[HP_BND_COM_ARR_ELEMS], aux[HP_BND_COM_ARR_ELEMS];
+    uint32_t count;
+    if (!com_arr_tuple(base, args, &start, &count, elems, aux))
+        return 0;
+    if (!hp_bnd_com_arr_hit(&g_com_dedup_arr, self, fn, start,
+                            com_gen_for(self, com_cls_of(base)),
+                            count, elems, aux))
+        return 0;
+    uint64_t n = atomic_fetch_add_explicit(&g_com_arr_skipped, 1,
+                                           memory_order_relaxed) + 1;
+    if ((n & 0xFFFFFu) == 0)
+        w64_log("[com-dedup] array skipped %llu redundant setters, forwarded %llu (HP_COM_DEDUP_ARR=0 off)",
+                (unsigned long long)n,
+                (unsigned long long)atomic_load_explicit(
+                    &g_com_arr_forwarded, memory_order_relaxed));
+    return 1;
+}
+static void com_arr_record(int base, uint64_t fn, uint64_t self,
+                           const uint64_t args[5])
+{
+    uint64_t start = 0, elems[HP_BND_COM_ARR_ELEMS], aux[HP_BND_COM_ARR_ELEMS];
+    uint32_t count = ~0u; /* poison unless tuple is skippable */
+    atomic_fetch_add_explicit(&g_com_arr_forwarded, 1,
+                              memory_order_relaxed);
+    int ok = com_arr_tuple(base, args, &start, &count, elems, aux);
+    /* Forwarded SRV/RT bind may have hazard-unbound the other
+     * side inside DXVK: bump that side's gen, record own tuple
+     * under own gen (0 for CB/sampler/VB/VP/scissor). A poison
+     * shape still bumps: the call was forwarded either way. */
+    uint32_t cls = com_cls_of(base);
+    uint64_t gen = com_gen_forwarded(self, cls);
+    if (!ok) { count = ~0u; memset(elems, 0, sizeof elems);
+               memset(aux, 0, sizeof aux); }
+    pthread_mutex_lock(&g_com_dedup_mu);
+    hp_bnd_com_arr_store(&g_com_dedup_arr, self, fn, start, gen,
+                         cls, count, elems, aux);
     pthread_mutex_unlock(&g_com_dedup_mu);
 }
 static int com_dedup_base(int base)
 {
     return base >= NK_DEDUP_1 && base <= NK_DEDUP_BLEND;
+}
+static int com_arr_base(int base) /* reg4-shaped array setters */
+{
+    return base == NK_DEDUP_ARR || base == NK_DEDUP_RT ||
+           base == NK_DEDUP_VP || base == NK_DEDUP_SCISSOR ||
+           base == NK_DEDUP_SRV || base == NK_DEDUP_CB;
 }
 
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16]/xmm[16]
@@ -650,21 +885,31 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
     if (__builtin_expect(g_hp_superlog_enabled, 0) &&
         (base == NK_REG4 || base == NK_REG8 || base == NK_CLEAR_DSV ||
          base == NK_SET_MINLOD || base == NK_GET_MINLOD ||
-         (base >= NK_DEDUP_1 && base <= NK_RELEASE)))
+         (base >= NK_DEDUP_1 && base <= NK_CB1)))
         hp_sl_com_note(kind);
     if (__builtin_expect(base == NK_REG4 ||
-                         (base >= NK_DEDUP_1 && base <= NK_RELEASE), 1)) {
+                         (base >= NK_DEDUP_1 && base <= NK_RELEASE) ||
+                         com_arr_base(base), 1)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         int dedup = com_dedup_base(base) && com_dedup_enabled();
+        int arr = com_arr_base(base) && com_dedup_arr_enabled();
+        uint64_t aargs[5] = { r[2], r[8], r[9], 0, 0 };
         if (dedup && com_dedup_is_skip(base, fn, r[1], r[2], r[8], r[9])) {
             r[0] = 0;   /* void setter: rax is undefined for the guest */
+            r[4] += 8;
+            return 1;
+        }
+        if (arr && com_arr_is_skip(base, fn, r[1], aargs)) {
+            r[0] = 0;
             r[4] += 8;
             return 1;
         }
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
         if (dedup)
             com_dedup_record(base, fn, r[1], r[2], r[8], r[9]);
+        else if (arr)
+            com_arr_record(base, fn, r[1], aargs);
         else if (base == NK_STATE_RESET && com_dedup_enabled())
             com_dedup_invalidate_ctx(r[1]);
         else if (base == NK_RELEASE && (uint32_t)r[0] == 0 &&
@@ -673,12 +918,27 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
         r[4] += 8;
         return 1;
     }
-    if (__builtin_expect(base == NK_REG8, 0)) {
+    if (__builtin_expect(base == NK_REG8 || base == NK_DEDUP_VB ||
+                         base == NK_HAZARD || base == NK_CB1, 0)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
         uint64_t sp = r[4];
+        int arr = base == NK_DEDUP_VB && com_dedup_arr_enabled();
+        uint64_t aargs[5] = { r[2], r[8], r[9], rd64(sp + 0x28),
+                              rd64(sp + 0x30) };
+        if (arr && com_arr_is_skip(base, fn, r[1], aargs)) {
+            r[0] = 0;
+            r[4] += 8;
+            return 1;
+        }
         r[0] = ((ncall8_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9],
                                          rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
+        if (arr)
+            com_arr_record(base, fn, r[1], aargs);
+        else if (base == NK_HAZARD && com_dedup_arr_enabled())
+            com_gen_bump_uav(r[1]);
+        else if (base == NK_CB1 && com_dedup_arr_enabled())
+            com_dedup_invalidate_cb(r[1]);
         r[4] += 8;
         return 1;
     }
@@ -725,10 +985,18 @@ void w64_native_call(CPU *c, uint64_t fn)
         hp_sl_com_note(kind);
     int base = HP_SL_KIND_BASE(kind);
     if (__builtin_expect(base == NK_REG4 ||
-                         (base >= NK_DEDUP_1 && base <= NK_RELEASE), 1)) {
+                         (base >= NK_DEDUP_1 && base <= NK_RELEASE) ||
+                         com_arr_base(base), 1)) {
         int dedup = com_dedup_base(base) && com_dedup_enabled();
+        int arr = com_arr_base(base) && com_dedup_arr_enabled();
+        uint64_t aargs[5] = { c->rdx, c->r8, c->r9, 0, 0 };
         if (dedup && com_dedup_is_skip(base, fn, c->rcx, c->rdx,
                                        c->r8, c->r9)) {
+            c->rax = 0;
+            c->rsp += 8;
+            return;
+        }
+        if (arr && com_arr_is_skip(base, fn, c->rcx, aargs)) {
             c->rax = 0;
             c->rsp += 8;
             return;
@@ -736,6 +1004,8 @@ void w64_native_call(CPU *c, uint64_t fn)
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
         if (dedup)
             com_dedup_record(base, fn, c->rcx, c->rdx, c->r8, c->r9);
+        else if (arr)
+            com_arr_record(base, fn, c->rcx, aargs);
         else if (base == NK_STATE_RESET && com_dedup_enabled())
             com_dedup_invalidate_ctx(c->rcx);
         else if (base == NK_RELEASE && (uint32_t)c->rax == 0 &&
@@ -744,10 +1014,25 @@ void w64_native_call(CPU *c, uint64_t fn)
         c->rsp += 8;
         return;
     }
-    if (__builtin_expect(base == NK_REG8, 0)) {
+    if (__builtin_expect(base == NK_REG8 || base == NK_DEDUP_VB ||
+                         base == NK_HAZARD || base == NK_CB1, 0)) {
         uint64_t sp = c->rsp;
+        int arr = base == NK_DEDUP_VB && com_dedup_arr_enabled();
+        uint64_t aargs[5] = { c->rdx, c->r8, c->r9, rd64(sp + 0x28),
+                              rd64(sp + 0x30) };
+        if (arr && com_arr_is_skip(base, fn, c->rcx, aargs)) {
+            c->rax = 0;
+            c->rsp += 8;
+            return;
+        }
         c->rax = ((ncall8_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9,
                                            rd64(sp + 0x28), rd64(sp + 0x30), rd64(sp + 0x38), rd64(sp + 0x40));
+        if (arr)
+            com_arr_record(base, fn, c->rcx, aargs);
+        else if (base == NK_HAZARD && com_dedup_arr_enabled())
+            com_gen_bump_uav(c->rcx);
+        else if (base == NK_CB1 && com_dedup_arr_enabled())
+            com_dedup_invalidate_cb(c->rcx);
         c->rsp += 8;
         return;
     }

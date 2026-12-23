@@ -13,22 +13,31 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 /// millions of transitions/s across guest threads.
 static TAIL_HOPS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
-thread_local! {
-    static TAIL_PENDING: Cell<u64> = const { Cell::new(0) };
-    static DIRECT_PENDING: Cell<u64> = const { Cell::new(0) };
-}
 
+/// 10105: pending counters live in the dispatcher's ThreadL1
+/// (SeCpu.l1_cache) instead of two std thread_locals -- on
+/// Android each thread_local .with() is a pthread_getspecific
+/// call, and this ran per tail hop / direct CALL. Same batch
+/// flush (8192) to the same globals; HP_JIT_L1_SECPU=0 keeps
+/// the TLS L1 (one getspecific, as before, never two).
 #[inline(always)]
-fn bump(pending: &'static std::thread::LocalKey<Cell<u64>>, global: &AtomicU64) {
-    pending.with(|c| {
-        let n = c.get() + 1;
-        if n >= 8192 {
-            c.set(0);
-            global.fetch_add(n, Ordering::Relaxed);
+unsafe fn bump(c: *mut SeCpu, tail: bool) {
+    let l1 = &mut *crate::arena::l1_for(crate::l1_slot(c));
+    let pending = if tail {
+        &mut l1.tail_pending
+    } else {
+        &mut l1.direct_pending
+    };
+    *pending += 1;
+    if *pending >= 8192 {
+        let n = *pending;
+        *pending = 0;
+        if tail {
+            TAIL_HOPS.fetch_add(n, Ordering::Relaxed);
         } else {
-            c.set(n);
+            DIRECT_CALLS.fetch_add(n, Ordering::Relaxed);
         }
-    });
+    }
 }
 
 pub fn tail_hops() -> u64 {
@@ -498,7 +507,7 @@ pub unsafe fn invoke_jit(c: *mut SeCpu, target: u64, func: SeNtFn64, has_eh: boo
 #[inline]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_push: u64) -> i32 {
     if (0x14000_0000..0x20000_0000).contains(&target) {
-        if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target) {
+        if let Some((func, has_eh)) = crate::nt_fast_lookup_global(target, crate::l1_slot(c)) {
             return invoke_jit(c, target, func, has_eh);
         }
     }
@@ -515,7 +524,7 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
 unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     let cpu = &mut *c;
     while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
-        bump(&TAIL_PENDING, &TAIL_HOPS);
+        bump(c, true);
         let next = cpu.rip;
         rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
     }
@@ -532,7 +541,7 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
-    bump(&DIRECT_PENDING, &DIRECT_CALLS);
+    bump(c, false);
     let cpu = &mut *c;
     if cpu.error != SE_OK {
         return cpu.error;
@@ -547,7 +556,7 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     cpu.call_depth += 1;
     // Direct-link site cache keyed by this call site's resume PC; on a
     // miss the normal lookup/compile runs and publishes the site.
-    let rc = if let Some((func, has_eh)) = crate::nt_direct_lookup_global(resume, target) {
+    let rc = if let Some((func, has_eh)) = crate::nt_direct_lookup_global(resume, target, crate::l1_slot(c)) {
         invoke_jit(c, target, func, has_eh)
     } else {
         nt_dispatch_one(c, target, resume, new_rsp)

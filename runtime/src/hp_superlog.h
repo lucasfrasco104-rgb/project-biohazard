@@ -145,8 +145,8 @@ static inline int hp_sl_com_bucket(int kind)
     if (base >= 47 && base <= 49) return HP_SL_COM_SPECIAL;
     if (base == 5 || base == 6) return HP_SL_COM_PRESENT;
     if (base >= 16 && base <= 21) return HP_SL_COM_DESC;
-    if (base == 10 || (base >= 22 && base <= 28)) return HP_SL_COM_REG4; /* 22..28: 10104 dedup/reset/release, reg4-shaped */
-    if (base == 11) return HP_SL_COM_REG8;
+    if (base == 10 || (base >= 22 && base <= 32) || base == 35 || base == 36) return HP_SL_COM_REG4; /* 22..32,35,36: dedup/reset/release/array/CB, reg4-shaped */
+    if (base == 11 || base == 33 || base == 34 || base == 37) return HP_SL_COM_REG8; /* 33/34/37: VB/hazard/CB1, reg8-shaped */
     if (base == 1) return HP_SL_COM_GENERIC;
     return HP_SL_COM_SPECIAL;
 }
@@ -193,16 +193,72 @@ static inline uint64_t hp_sl_sample_begin(void)
 /* Count one boundary exit. slot = import slot for sentinel targets,
  * -1 otherwise. sample_t0 from hp_sl_sample_begin() (0 = unsampled).
  * Caller must already have checked g_hp_superlog_enabled. */
+/* 10105: producer batching. Telemetry sessions run with the
+ * superlog ON, so its per-boundary atomic fetch_adds (boundary
+ * + slot + COM bucket, shared cache lines across guest
+ * threads) taxed the FPS being measured. Counts now accumulate
+ * in per-thread pendings (per-TU, like hp_sl_sample_begin) and
+ * flush every 1024 notes; sampled timing stays immediate.
+ * Dump totals lag by <1024 notes/thread -- the same documented
+ * lag class as the JIT lookup counters. HP_SL_BATCH=0 restores
+ * per-call atomics exactly. */
+static inline int hp_sl_batch_on(void)
+{
+    static __thread int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HP_SL_BATCH");
+        on = !(e && *e && atoi(e) == 0);
+    }
+    return on;
+}
 static inline void hp_sl_boundary_note(int cat, int64_t slot,
                                        uint64_t sample_t0)
 {
     if (cat < 0 || cat >= HP_SL_B_N)
         return;
-    atomic_fetch_add_explicit(&g_hp_sl_boundary[cat], 1,
-                              memory_order_relaxed);
-    if (slot >= 0 && slot < (int64_t)HP_SL_HLE_SLOTS)
-        atomic_fetch_add_explicit(&g_hp_sl_hle_slot[slot], 1,
+    if (hp_sl_batch_on()) {
+        static __thread uint32_t pend_cat[HP_SL_B_N];
+        static __thread int64_t pend_slot[2];
+        static __thread uint32_t pend_slot_n[2];
+        static __thread uint32_t pend_total;
+        pend_cat[cat]++;
+        if (slot >= 0 && slot < (int64_t)HP_SL_HLE_SLOTS) {
+            if (pend_slot[0] == slot) pend_slot_n[0]++;
+            else if (pend_slot[1] == slot) pend_slot_n[1]++;
+            else {
+                int v = pend_slot_n[0] <= pend_slot_n[1] ? 0 : 1;
+                if (pend_slot_n[v])
+                    atomic_fetch_add_explicit(
+                        &g_hp_sl_hle_slot[pend_slot[v]], pend_slot_n[v],
+                        memory_order_relaxed);
+                pend_slot[v] = slot;
+                pend_slot_n[v] = 1;
+            }
+        }
+        if (++pend_total >= 1024) {
+            pend_total = 0;
+            for (int i = 0; i < HP_SL_B_N; i++)
+                if (pend_cat[i]) {
+                    atomic_fetch_add_explicit(&g_hp_sl_boundary[i],
+                                              pend_cat[i],
+                                              memory_order_relaxed);
+                    pend_cat[i] = 0;
+                }
+            for (int i = 0; i < 2; i++)
+                if (pend_slot_n[i]) {
+                    atomic_fetch_add_explicit(
+                        &g_hp_sl_hle_slot[pend_slot[i]], pend_slot_n[i],
+                        memory_order_relaxed);
+                    pend_slot_n[i] = 0;
+                }
+        }
+    } else {
+        atomic_fetch_add_explicit(&g_hp_sl_boundary[cat], 1,
                                   memory_order_relaxed);
+        if (slot >= 0 && slot < (int64_t)HP_SL_HLE_SLOTS)
+            atomic_fetch_add_explicit(&g_hp_sl_hle_slot[slot], 1,
+                                      memory_order_relaxed);
+    }
     if (sample_t0) {
         uint64_t dt = hp_sl_now_ns() - sample_t0;
         atomic_fetch_add_explicit(&g_hp_sl_boundary_sampled_n[cat], 1,
@@ -222,12 +278,38 @@ static inline void hp_sl_boundary_note(int cat, int64_t slot,
 
 static inline void hp_sl_com_note(int kind)
 {
-    atomic_fetch_add_explicit(&g_hp_sl_com[hp_sl_com_bucket(kind)], 1,
+    int b = hp_sl_com_bucket(kind);
+    if (hp_sl_batch_on()) {
+        static __thread uint32_t pend[HP_SL_COM_N];
+        static __thread uint32_t pend_total;
+        pend[b]++;
+        if (++pend_total >= 1024) {
+            pend_total = 0;
+            for (int i = 0; i < HP_SL_COM_N; i++)
+                if (pend[i]) {
+                    atomic_fetch_add_explicit(&g_hp_sl_com[i], pend[i],
+                                              memory_order_relaxed);
+                    pend[i] = 0;
+                }
+        }
+        return;
+    }
+    atomic_fetch_add_explicit(&g_hp_sl_com[b], 1,
                               memory_order_relaxed);
 }
 
 static inline void hp_sl_fast_mem_note(uint64_t bytes)
 {
+    if (hp_sl_batch_on()) {
+        static __thread uint64_t pend;
+        pend += bytes;
+        if (pend >= (1u << 20)) {
+            atomic_fetch_add_explicit(&g_hp_sl_fast_mem_bytes, pend,
+                                      memory_order_relaxed);
+            pend = 0;
+        }
+        return;
+    }
     atomic_fetch_add_explicit(&g_hp_sl_fast_mem_bytes, bytes,
                               memory_order_relaxed);
 }
@@ -246,9 +328,25 @@ extern _Atomic uint64_t g_hp_sl_event_fast[HP_SL_EV_N];
 
 static inline void hp_sl_event_fast_note(int which)
 {
-    if (which >= 0 && which < HP_SL_EV_N)
-        atomic_fetch_add_explicit(&g_hp_sl_event_fast[which], 1,
-                                  memory_order_relaxed);
+    if (which < 0 || which >= HP_SL_EV_N) return;
+    if (hp_sl_batch_on()) {
+        static __thread uint32_t pend[HP_SL_EV_N];
+        static __thread uint32_t pend_total;
+        pend[which]++;
+        if (++pend_total >= 256) {
+            pend_total = 0;
+            for (int i = 0; i < HP_SL_EV_N; i++)
+                if (pend[i]) {
+                    atomic_fetch_add_explicit(&g_hp_sl_event_fast[i],
+                                              pend[i],
+                                              memory_order_relaxed);
+                    pend[i] = 0;
+                }
+        }
+        return;
+    }
+    atomic_fetch_add_explicit(&g_hp_sl_event_fast[which], 1,
+                              memory_order_relaxed);
 }
 #endif /* !__cplusplus */
 

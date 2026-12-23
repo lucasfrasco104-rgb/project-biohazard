@@ -70,9 +70,11 @@ struct SeCpu {
     uint64_t return_prediction_misses;
     void    *region_gate;
     size_t  *region_count_shared;
+    void    *l1_cache; /* 10105: Rust dispatcher ThreadL1 (arena.rs), appended last */
 };
 
-_Static_assert(sizeof(SeCpu) == 6704, "SeCpu size mismatch with jit/src/cpu.rs");
+_Static_assert(sizeof(SeCpu) == 6712, "SeCpu size mismatch with jit/src/cpu.rs");
+_Static_assert(offsetof(SeCpu, l1_cache) == 6704, "SeCpu.l1_cache offset mismatch");
 _Static_assert(offsetof(SeCpu, rip) == 128, "SeCpu.rip offset mismatch");
 _Static_assert(offsetof(SeCpu, xmm) == 152, "SeCpu.xmm offset mismatch");
 _Static_assert(offsetof(SeCpu, dispatch) == 448, "SeCpu.dispatch offset mismatch");
@@ -705,6 +707,9 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
         /* Nested host->guest callback (e.g. WndProc, TLS callback, catch funclet):
          * use a fresh frame-local SeCpu so outer SeCpu call_depth/error stay intact. */
         memset(&local_sc, 0, sizeof local_sc);
+        /* Same thread: share the outer SeCpu's dispatcher L1
+         * (10105) instead of falling back to the TLS L1. */
+        local_sc.l1_cache = t_secpu->l1_cache;
         sc = &local_sc;
     }
     SeCpu *volatile sc_v = sc;
@@ -753,7 +758,17 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
     t_sj_frame = sj.prev;
     t_active_secpu = prev_active;
     sync_se_to_w64(c_v, sc_v);
-    (void)nested;
+    /* 10105: if the dispatcher L1 was first allocated inside
+     * this nested callback (outer slot was still null at entry,
+     * so local_sc got the allocation), propagate it back to the
+     * heap SeCpu instead of leaking it with the stack frame and
+     * allocating a second, cold L1 on the next outer dispatch.
+     * Never overwrite an outer slot filled meanwhile (deeper
+     * nesting): that L1 stays canonical, this one is dropped
+     * (telemetry pending in it is lost, as with a dying thread).
+     * HP_JIT_L1_SECPU=0 leaves both slots null: no-op. */
+    if (nested && t_secpu && local_sc.l1_cache && !t_secpu->l1_cache)
+        t_secpu->l1_cache = local_sc.l1_cache;
     if (rc != SE_OK) {
         w64_fatal(c_v, "[jit] execution error rc=%d err=%d target=%#llx rip=%#llx",
                   rc, sc_v->error, (unsigned long long)target, (unsigned long long)sc_v->rip);

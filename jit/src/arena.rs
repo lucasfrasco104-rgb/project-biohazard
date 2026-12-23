@@ -73,7 +73,7 @@ pub fn aligned_offset(cursor: usize, len: usize) -> usize {
     align_up(cursor, entry_align(len))
 }
 
-struct ThreadL1 {
+pub(crate) struct ThreadL1 {
     gen: u64,
     entries: [(u64, usize); L1_SLOTS],
     /// (resume_pc, target, tagged fn) direct-link entries; same gen
@@ -91,8 +91,71 @@ struct ThreadL1 {
     hits_pending: u64,
     miss_pending: u64,
     slow_pending: u64,
+    /// 10105: tail-hop / direct-call telemetry pending (memory.rs
+    /// bump). Were two separate std thread_locals: on Android
+    /// (no target_thread_local cfg) every .with() is a
+    /// pthread_getspecific call, paid per guest transition.
+    pub(crate) tail_pending: u64,
+    pub(crate) direct_pending: u64,
     global_mode: bool,
     mode_known: bool,
+}
+
+impl ThreadL1 {
+    const fn new() -> Self {
+        Self {
+            gen: 0,
+            entries: [(0, 0); L1_SLOTS],
+            link_entries: [(0, 0, 0); LINK_SLOTS],
+            link_hits_pending: 0,
+            link_miss_pending: 0,
+            hits_pending: 0,
+            miss_pending: 0,
+            slow_pending: 0,
+            tail_pending: 0,
+            direct_pending: 0,
+            global_mode: false,
+            mode_known: false,
+        }
+    }
+}
+
+/// 10105: resolve this thread's dispatcher L1 without
+/// pthread_getspecific on the hot path. `slot` points at
+/// SeCpu.l1_cache (null slot = caller has no SeCpu: TLS path).
+/// First use on a SeCpu allocates the ThreadL1 once and stores
+/// it in the slot; the SeCpu is per-guest-thread for its whole
+/// life (runtime/src/w64_jit.c t_secpu, nested callbacks share
+/// the pointer), so the L1 is only ever touched by its owning
+/// thread -- exactly the old TLS guarantee. The allocation is
+/// leaked like the SeCpu itself (calloc, never freed today).
+/// HP_JIT_L1_SECPU=0 never stores the pointer: every lookup
+/// takes the exact old TLS path. The env is only read while
+/// the slot is null, so the hot path is one load + null check.
+pub(crate) unsafe fn l1_for(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 {
+    if !slot.is_null() {
+        let cur = *slot;
+        if !cur.is_null() {
+            return cur as *mut ThreadL1;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = std::env::var("HP_JIT_L1_SECPU")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(true);
+            eprintln!(
+                "[jit] dispatcher L1 in SeCpu {} (HP_JIT_L1_SECPU=0 restores TLS L1)",
+                if on { "on" } else { "off" }
+            );
+            on
+        });
+        if on {
+            let l1 = Box::leak(Box::new(ThreadL1::new()));
+            *slot = l1 as *mut ThreadL1 as *mut core::ffi::c_void;
+            return l1;
+        }
+    }
+    L1_CACHE.with(|cell| cell.get())
 }
 
 const COUNTER_FLUSH_BATCH: u64 = 8192;
@@ -113,18 +176,7 @@ fn global_counters_mode() -> bool {
 
 thread_local! {
     static L1_CACHE: core::cell::UnsafeCell<ThreadL1> = const {
-        core::cell::UnsafeCell::new(ThreadL1 {
-            gen: 0,
-            entries: [(0, 0); L1_SLOTS],
-            link_entries: [(0, 0, 0); LINK_SLOTS],
-            link_hits_pending: 0,
-            link_miss_pending: 0,
-            hits_pending: 0,
-            miss_pending: 0,
-            slow_pending: 0,
-            global_mode: false,
-            mode_known: false,
-        })
+        core::cell::UnsafeCell::new(ThreadL1::new())
     };
 }
 
@@ -188,12 +240,22 @@ impl CodeTable {
 
     #[inline(always)]
     pub fn get_tagged(&self, target: u64) -> Option<(SeNtFn64, bool)> {
+        self.get_tagged_l1(target, core::ptr::null_mut())
+    }
+
+    /// 10105: `slot` = &mut SeCpu.l1_cache (null = TLS L1).
+    #[inline(always)]
+    pub fn get_tagged_l1(
+        &self,
+        target: u64,
+        slot: *mut *mut core::ffi::c_void,
+    ) -> Option<(SeNtFn64, bool)> {
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::l1_idx(target);
-        // Returns (hit, hits_to_flush, miss_to_flush): pending TLS counters
-        // are drained inside the same TLS access that did the L1 probe.
-        let (hit, flush_hits, flush_miss, global_mode) = L1_CACHE.with(|cell| unsafe {
-            let l1 = &mut *cell.get();
+        // Returns (hit, hits_to_flush, miss_to_flush): pending counters
+        // are drained inside the same L1 access that did the probe.
+        let (hit, flush_hits, flush_miss, global_mode) = unsafe {
+            let l1 = &mut *l1_for(slot);
             if !l1.mode_known {
                 l1.global_mode = global_counters_mode();
                 l1.mode_known = true;
@@ -227,7 +289,7 @@ impl CodeTable {
                 l1.miss_pending = 0;
             }
             (found, fh, fm, l1.global_mode)
-        });
+        };
         if global_mode {
             if hit.is_some() {
                 self.l1_hits.fetch_add(1, Ordering::Relaxed);
@@ -255,23 +317,23 @@ impl CodeTable {
         } else if k0 == 0 {
             return None;
         } else {
-            self.get_slow_raw(target, h)?
+            self.get_slow_raw(target, h, slot)?
         };
-        L1_CACHE.with(|cell| unsafe {
-            let l1 = &mut *cell.get();
+        unsafe {
+            let l1 = &mut *l1_for(slot);
             *l1.entries.get_unchecked_mut(idx) = (target, raw);
-        });
+        }
         Some(Self::unpack(raw))
     }
 
     #[cold]
     #[inline(never)]
-    fn get_slow_raw(&self, target: u64, h: usize) -> Option<usize> {
+    fn get_slow_raw(&self, target: u64, h: usize, slot: *mut *mut core::ffi::c_void) -> Option<usize> {
         if global_counters_mode() {
             self.slow_probes.fetch_add(1, Ordering::Relaxed);
         } else {
-            let flush = L1_CACHE.with(|cell| unsafe {
-                let l1 = &mut *cell.get();
+            let flush = unsafe {
+                let l1 = &mut *l1_for(slot);
                 l1.slow_pending += 1;
                 if l1.slow_pending >= COUNTER_FLUSH_BATCH {
                     let n = l1.slow_pending;
@@ -280,7 +342,7 @@ impl CodeTable {
                 } else {
                     0
                 }
-            });
+            };
             if flush > 0 {
                 self.slow_probes.fetch_add(flush, Ordering::Relaxed);
             }
@@ -309,13 +371,23 @@ impl CodeTable {
     /// previously resolved callee for exactly this (resume_pc, target).
     #[inline(always)]
     pub fn get_direct_link(&self, resume_pc: u64, target: u64) -> Option<(SeNtFn64, bool)> {
+        self.get_direct_link_l1(resume_pc, target, core::ptr::null_mut())
+    }
+
+    #[inline(always)]
+    pub fn get_direct_link_l1(
+        &self,
+        resume_pc: u64,
+        target: u64,
+        slot: *mut *mut core::ffi::c_void,
+    ) -> Option<(SeNtFn64, bool)> {
         if !direct_link_enabled() {
             return None;
         }
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::link_idx(resume_pc);
-        let (hit, fh, fm) = L1_CACHE.with(|cell| unsafe {
-            let l1 = &mut *cell.get();
+        let (hit, fh, fm) = unsafe {
+            let l1 = &mut *l1_for(slot);
             if l1.gen != cur_gen {
                 l1.entries.fill((0, 0));
                 l1.link_entries.fill((0, 0, 0));
@@ -343,7 +415,7 @@ impl CodeTable {
                 l1.link_miss_pending = 0;
             }
             (found, fh, fm)
-        });
+        };
         if fh > 0 {
             self.link_hits.fetch_add(fh, Ordering::Relaxed);
         }
@@ -358,14 +430,26 @@ impl CodeTable {
     /// hot path, no code-page patch (see LINK_SLOTS doc).
     #[inline(always)]
     pub fn publish_direct_link(&self, resume_pc: u64, target: u64, func: SeNtFn64, has_eh: bool) {
+        self.publish_direct_link_l1(resume_pc, target, func, has_eh, core::ptr::null_mut())
+    }
+
+    #[inline(always)]
+    pub fn publish_direct_link_l1(
+        &self,
+        resume_pc: u64,
+        target: u64,
+        func: SeNtFn64,
+        has_eh: bool,
+        slot: *mut *mut core::ffi::c_void,
+    ) {
         if !direct_link_enabled() || resume_pc == 0 {
             return;
         }
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::link_idx(resume_pc);
         let raw = (func as usize) | (has_eh as usize);
-        let is_new = L1_CACHE.with(|cell| unsafe {
-            let l1 = &mut *cell.get();
+        let is_new = unsafe {
+            let l1 = &mut *l1_for(slot);
             if l1.gen != cur_gen {
                 l1.entries.fill((0, 0));
                 l1.link_entries.fill((0, 0, 0));
@@ -375,7 +459,7 @@ impl CodeTable {
             let is_new = *slot != (resume_pc, target, raw);
             *slot = (resume_pc, target, raw);
             is_new
-        });
+        };
         if is_new {
             self.link_published.fetch_add(1, Ordering::Relaxed);
         }
@@ -799,6 +883,33 @@ mod tests {
         // flushed by lookup_stats itself.
         assert!(hits >= 99, "hits={hits}");
         assert!(miss >= 2, "miss={miss}");
+    }
+
+    #[test]
+    fn secpu_l1_slot_allocates_once_and_hits() {
+        // 10105: slot path (SeCpu.l1_cache) must allocate the
+        // ThreadL1 once, reuse it, and serve hits from it --
+        // independent of this thread's TLS L1.
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x1000usize) };
+        table.insert_tagged(0x14000_3000, func, true);
+        let mut slot: *mut core::ffi::c_void = core::ptr::null_mut();
+        let slot_ptr = &mut slot as *mut *mut core::ffi::c_void;
+        assert!(table.get_tagged_l1(0x14000_3000, slot_ptr).is_some());
+        assert!(!slot.is_null(), "first use must store the L1");
+        let stored = slot;
+        for _ in 0..100 {
+            let (f, eh) = table.get_tagged_l1(0x14000_3000, slot_ptr).unwrap();
+            assert_eq!(f as usize, 0x1000);
+            assert!(eh);
+        }
+        assert_eq!(slot, stored, "L1 pointer must be stable");
+        assert!(table.get_tagged_l1(0x14000_4000, slot_ptr).is_none());
+        // Tail/direct pending counters live in the same L1.
+        let l1 = unsafe { &mut *l1_for(slot_ptr) };
+        assert_eq!(l1 as *mut ThreadL1 as *mut core::ffi::c_void, stored);
+        l1.tail_pending += 1;
+        assert_eq!(l1.tail_pending, 1);
     }
 
     #[test]

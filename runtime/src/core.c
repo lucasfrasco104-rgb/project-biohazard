@@ -647,9 +647,50 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
 
 /* Guest workers are unrestricted by default (legacy). Only under
  * HP_TOPO=1 do they take the worker mask {2..5} on the G99; the
- * caller has just restored the original mask via _reset. */
+ * caller has just restored the original mask via _reset.
+ * 10105: HP_WORKER_MASK=<mask> (G99: 0x3f = {0..5} little x6,
+ * 0x3c = {2..5}, 0xfc = {2..7} = 4 little + 2 big) overrides
+ * the worker placement for A/B
+ * without a rebuild: intersected with the original allowed
+ * mask (a ROM cpuset is never widened), empty intersection
+ * keeps the unrestricted mask, HP_AFFINITY=0 still wins.
+ * Unset = exact old behaviour. No SCHED_FIFO, no nice change. */
 void w64_thread_affinity_topo_worker(const char *role)
 {
+    const char *wm = getenv("HP_WORKER_MASK");
+    if (wm && *wm) {
+        const char *e = getenv("HP_AFFINITY");
+        if (e && *e && atoi(e) == 0) return;
+        char *end = NULL;
+        uint64_t mask = strtoull(wm, &end, 0);
+        cpu_set_t allowed, want;
+        CPU_ZERO(&allowed);
+        CPU_ZERO(&want);
+        if (!mask || end == wm || !aff_capture_allowed(&allowed)) {
+            w64_log("[affinity] role=%s worker_mask=%s result=ignored(invalid)",
+                    role, wm);
+            return;
+        }
+        uint64_t applied = 0;
+        for (int cpu = 0; cpu < 64; cpu++)
+            if ((mask & (1ull << cpu)) && CPU_ISSET(cpu, &allowed)) {
+                CPU_SET(cpu, &want);
+                applied |= 1ull << cpu;
+            }
+        if (!applied) {
+            w64_log("[affinity] role=%s worker_mask=%#llx result=none(empty intersection, unrestricted kept)",
+                    role, (unsigned long long)mask);
+            return;
+        }
+        if (sched_setaffinity(0, sizeof want, &want) != 0) {
+            w64_log("[affinity] role=%s worker_mask=%#llx result=failed(errno=%d)",
+                    role, (unsigned long long)applied, errno);
+            return;
+        }
+        w64_log("[affinity] role=%s worker_mask=%#llx result=ok (HP_WORKER_MASK)",
+                role, (unsigned long long)applied);
+        return;
+    }
     if (hp_sched_env_on(getenv("HP_TOPO")))
         w64_thread_affinity_pref(0, role);
 }
@@ -1844,6 +1885,10 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     if (tz > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
     (void)pos;
+    /* weak: host harnesses that include core.c without
+     * k32_sync.c still link; the real build always has it. */
+    extern void w64_cs_srw_stats_log(void) __attribute__((weak));
+    if (w64_cs_srw_stats_log) w64_cs_srw_stats_log();
     w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,

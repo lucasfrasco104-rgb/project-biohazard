@@ -231,16 +231,26 @@ impl JitEngine {
         }
     }
 
+    /// 10105: `slot` = &mut SeCpu.l1_cache of the calling guest
+    /// thread (null = TLS L1 fallback, e.g. host/precompile).
     #[inline(always)]
-    pub(crate) fn nt_fast_lookup(&self, target: u64) -> Option<(SeNtFn64, bool)> {
-        if let Some(hit) = self.nt_table.get_tagged(target) {
+    pub(crate) fn nt_fast_lookup(
+        &self,
+        target: u64,
+        slot: *mut *mut core::ffi::c_void,
+    ) -> Option<(SeNtFn64, bool)> {
+        if let Some(hit) = self.nt_table.get_tagged_l1(target, slot) {
             return Some(hit);
         }
-        self.find_or_compile(target)
+        self.find_or_compile(target, slot)
     }
 
-    fn find_or_compile(&self, target: u64) -> Option<(SeNtFn64, bool)> {
-        if let Some(hit) = self.nt_table.get_tagged(target) {
+    fn find_or_compile(
+        &self,
+        target: u64,
+        slot: *mut *mut core::ffi::c_void,
+    ) -> Option<(SeNtFn64, bool)> {
+        if let Some(hit) = self.nt_table.get_tagged_l1(target, slot) {
             return Some(hit);
         }
 
@@ -280,7 +290,7 @@ impl JitEngine {
         self.demand_active_max
             .fetch_max(active_now, Ordering::Relaxed);
         let _demand_guard = DemandGuard(&self.demand_active);
-        if let Some(hit) = self.nt_table.get_tagged(target) {
+        if let Some(hit) = self.nt_table.get_tagged_l1(target, slot) {
             return Some(hit);
         }
 
@@ -328,7 +338,7 @@ impl JitEngine {
             } else {
                 None
             };
-            if let Some(hit) = self.nt_table.get_tagged(target) {
+            if let Some(hit) = self.nt_table.get_tagged_l1(target, slot) {
                 return Some(hit);
             }
             let out = self.publish_live(target, has_eh, &demanded.patched, insns);
@@ -401,7 +411,7 @@ impl JitEngine {
                         "[jit] staging emit_batch failed target=0x{target:x} batch={} err={e}; falling back to emit_live",
                         batch.len()
                     );
-                    if let Some(hit) = self.nt_table.get_tagged(target) {
+                    if let Some(hit) = self.nt_table.get_tagged_l1(target, slot) {
                         return Some(hit);
                     }
                     let out = self.publish_live(target, has_eh, &batch[0].patched, insns);
@@ -474,7 +484,7 @@ impl JitEngine {
                 Some((func, has_eh))
             }
             // A concurrent compile of the same VA won; use its entry.
-            None => self.nt_table.get_tagged(target),
+            None => self.nt_table.get_tagged_l1(target, slot),
         }
     }
 
@@ -618,8 +628,21 @@ fn engine() -> &'static JitEngine {
 }
 
 #[inline(always)]
-pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
-    engine().nt_fast_lookup(entry)
+pub(crate) fn nt_fast_lookup_global(
+    entry: u64,
+    slot: *mut *mut core::ffi::c_void,
+) -> Option<(SeNtFn64, bool)> {
+    engine().nt_fast_lookup(entry, slot)
+}
+
+/// 10105: slot pointer for a SeCpu (null cpu = TLS fallback).
+#[inline(always)]
+pub(crate) unsafe fn l1_slot(c: *mut SeCpu) -> *mut *mut core::ffi::c_void {
+    if c.is_null() {
+        core::ptr::null_mut()
+    } else {
+        core::ptr::addr_of_mut!((*c).l1_cache)
+    }
 }
 
 /// Constant-target CALL fast path: TLS direct-link site cache first,
@@ -628,13 +651,15 @@ pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<(SeNtFn64, bool)> {
 pub(crate) fn nt_direct_lookup_global(
     resume_pc: u64,
     target: u64,
+    slot: *mut *mut core::ffi::c_void,
 ) -> Option<(SeNtFn64, bool)> {
     let eng = engine();
-    if let Some(hit) = eng.nt_table.get_direct_link(resume_pc, target) {
+    if let Some(hit) = eng.nt_table.get_direct_link_l1(resume_pc, target, slot) {
         return Some(hit);
     }
-    let hit = eng.nt_fast_lookup(target)?;
-    eng.nt_table.publish_direct_link(resume_pc, target, hit.0, hit.1);
+    let hit = eng.nt_fast_lookup(target, slot)?;
+    eng.nt_table
+        .publish_direct_link_l1(resume_pc, target, hit.0, hit.1, slot);
     Some(hit)
 }
 
@@ -849,7 +874,7 @@ pub unsafe extern "C" fn w64_jit_call(c: *mut SeCpu, mut target: u64) -> i32 {
     }
     let eng = engine();
     loop {
-        let Some((func, has_eh)) = eng.nt_fast_lookup(target) else {
+        let Some((func, has_eh)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
             if let Some(disp) = (*c).dispatch {
                 return disp(c, target);
             }
@@ -873,7 +898,7 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
         return SE_TARGET;
     }
     let eng = engine();
-    let Some((func, _)) = eng.nt_fast_lookup(target) else {
+    let Some((func, _)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
         (*c).rip = target;
         (*c).error = SE_TARGET;
         return SE_TARGET;
@@ -881,7 +906,7 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
     let mut rc = func(c);
     while rc == SE_TAIL_PENDING && (*c).error == SE_OK {
         target = (*c).rip;
-        let Some((f2, eh2)) = eng.nt_fast_lookup(target) else {
+        let Some((f2, eh2)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
             if let Some(disp) = (*c).dispatch {
                 return disp(c, target);
             }

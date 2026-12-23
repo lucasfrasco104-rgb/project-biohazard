@@ -85,6 +85,11 @@ pub struct SeCpu {
     pub return_prediction_misses: u64,
     pub region_gate: *mut c_void,
     pub region_count_shared: *mut usize,
+    /// 10105: dispatcher ThreadL1 pointer owned by this SeCpu's
+    /// thread (arena.rs). Appended last: every pre-existing offset
+    /// and the re2jit-v8 code cache are unchanged. Null = not yet
+    /// allocated (or HP_JIT_L1_SECPU=0: TLS L1 fallback).
+    pub l1_cache: *mut c_void,
 }
 
 #[repr(C)]
@@ -119,7 +124,8 @@ const _: () = {
     assert!(core::mem::size_of::<SeRegion>() == 32);
     assert!(core::mem::size_of::<SeReturnPrediction64>() == 24);
     assert!(core::mem::size_of::<SeImportEntry64>() == 24);
-    assert!(core::mem::size_of::<SeCpu>() == 6704);
+    assert!(core::mem::size_of::<SeCpu>() == 6712);
+    assert!(core::mem::offset_of!(SeCpu, l1_cache) == 6704);
     assert!(core::mem::offset_of!(SeCpu, r) == 0);
     assert!(core::mem::offset_of!(SeCpu, rip) == 128);
     assert!(core::mem::offset_of!(SeCpu, flags) == 136);

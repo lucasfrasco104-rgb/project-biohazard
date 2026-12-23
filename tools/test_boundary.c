@@ -425,6 +425,288 @@ static void test_com_dedup(void)
     printf("com dedup cache ok\n");
 }
 
+/* ---------------- COM array dedup cache (10105) ---------------- */
+static hp_bnd_com_arr_cache_t g_test_arr_cache;
+static void *com_arr_writer_main(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 100000; i++) {
+        uint64_t v = (i & 1) ? 2 : 1;
+        uint64_t elems[HP_BND_COM_ARR_ELEMS] = { v, v, 0 };
+        uint64_t aux[HP_BND_COM_ARR_ELEMS] = { v, 0 };
+        pthread_mutex_lock(&g_test_mu);
+        hp_bnd_com_arr_store(&g_test_arr_cache, 0x1000, 0x2000,
+                             0, 7, HP_BND_CLS_NONE, 2, elems, aux);
+        pthread_mutex_unlock(&g_test_mu);
+    }
+    return NULL;
+}
+static void test_com_arr_dedup(void)
+{
+    static hp_bnd_com_arr_cache_t cache;
+    uint64_t e1[HP_BND_COM_ARR_ELEMS] = { 0xA0, 0xB0, 0 };
+    uint64_t e2[HP_BND_COM_ARR_ELEMS] = { 0xA0, 0xC0, 0 };
+    uint64_t a1[HP_BND_COM_ARR_ELEMS] = { 16, 32, 0 };
+    uint64_t a2[HP_BND_COM_ARR_ELEMS] = { 16, 64, 0 };
+    uint64_t zero[HP_BND_COM_ARR_ELEMS] = { 0 };
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a1));
+    hp_bnd_com_arr_store(&cache, 0x1000, 0x2000, 0, 7, HP_BND_CLS_NONE, 2, e1, a1);
+    assert(hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a1));
+    /* contents behind same array pointer changed: miss */
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e2, a1));
+    /* aux (stride/offset) differs: miss */
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a2));
+    /* start slot differs: miss */
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 1, 7, 2, e1, a1));
+    /* hazard generation moved: miss (SRV/RT unbind guard) */
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 8, 2, e1, a1));
+    /* count differs: miss; poisoned entry never hits */
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 3, e1, a1));
+    hp_bnd_com_arr_store(&cache, 0x1000, 0x2000, 0, 7, HP_BND_CLS_NONE, ~0u, zero, zero);
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a1));
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, ~0u, zero, zero));
+    /* invalidate by element object (Release to zero / ABA) */
+    hp_bnd_com_arr_store(&cache, 0x1000, 0x2000, 0, 7, HP_BND_CLS_NONE, 2, e1, a1);
+    hp_bnd_com_arr_store(&cache, 0x1000, 0x3000, 0xD0, 7, HP_BND_CLS_NONE, 1, e2, zero);
+    hp_bnd_com_arr_invalidate_obj(&cache, 0xB0);
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a1));
+    assert(hp_bnd_com_arr_hit(&cache, 0x1000, 0x3000, 0xD0, 7, 1, e2, zero));
+    /* invalidate by DSV (start field) and by context */
+    hp_bnd_com_arr_invalidate_obj(&cache, 0xD0);
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x3000, 0xD0, 7, 1, e2, zero));
+    hp_bnd_com_arr_store(&cache, 0x1000, 0x2000, 0, 7, HP_BND_CLS_NONE, 2, e1, a1);
+    hp_bnd_com_arr_invalidate_ctx(&cache, 0x1000);
+    assert(!hp_bnd_com_arr_hit(&cache, 0x1000, 0x2000, 0, 7, 2, e1, a1));
+    /* seqlock: readers never see torn elems/aux mix */
+    {
+        uint64_t elems[HP_BND_COM_ARR_ELEMS] = { 1, 1, 0 };
+        uint64_t aux[HP_BND_COM_ARR_ELEMS] = { 1, 0 };
+        hp_bnd_com_arr_store(&g_test_arr_cache, 0x1000, 0x2000,
+                             0, 7, HP_BND_CLS_NONE, 2, elems, aux);
+    }
+    pthread_t th;
+    assert(pthread_create(&th, NULL, com_arr_writer_main, NULL) == 0);
+    for (int i = 0; i < 100000; i++) {
+        uint64_t bad_e[HP_BND_COM_ARR_ELEMS] = { 1, 2, 0 };
+        uint64_t ok_a[HP_BND_COM_ARR_ELEMS] = { 1, 0 };
+        uint64_t bad_a[HP_BND_COM_ARR_ELEMS] = { 2, 0 };
+        uint64_t ok_e[HP_BND_COM_ARR_ELEMS] = { 1, 1, 0 };
+        assert(!hp_bnd_com_arr_hit(&g_test_arr_cache, 0x1000, 0x2000,
+                                   0, 7, 2, bad_e, ok_a));
+        assert(!hp_bnd_com_arr_hit(&g_test_arr_cache, 0x1000, 0x2000,
+                                   0, 7, 2, ok_e, bad_a));
+    }
+    assert(pthread_join(th, NULL) == 0);
+    printf("com array dedup cache ok\n");
+}
+
+
+/* ---- 10105 integration sequences (review blockers) ----
+ * Drives the exact native_call.c sequence on the header
+ * primitives: skip-check = hp_bnd_com_arr_hit under
+ * hp_bnd_gen_for_class, forward+record = hp_bnd_gen_forwarded
+ * + hp_bnd_com_arr_store, CB1 = hp_bnd_com_arr_invalidate_class
+ * (CB), UAV = hp_bnd_gen_bump_uav. native_call.c mirrors these
+ * transitions in atomics (com_gen_for/com_gen_forwarded/
+ * com_gen_bump_uav/com_dedup_invalidate_cb); the classify
+ * wiring itself is gfx/hp_d3d11.cpp (not host-compilable). */
+static int sim_arr_skip(const hp_bnd_com_arr_cache_t *cache,
+                        const hp_bnd_hazard_gen_t *gens,
+                        uint64_t ctx, uint64_t fn, uint32_t cls,
+                        uint64_t start, uint32_t count,
+                        const uint64_t elems[HP_BND_COM_ARR_ELEMS])
+{
+    uint64_t aux[HP_BND_COM_ARR_ELEMS] = { 0 };
+    return hp_bnd_com_arr_hit(cache, ctx, fn, start,
+                              hp_bnd_gen_for_class(cls, gens),
+                              count, elems, aux);
+}
+static void sim_arr_forward(hp_bnd_com_arr_cache_t *cache,
+                            hp_bnd_hazard_gen_t *gens,
+                            uint64_t ctx, uint64_t fn, uint32_t cls,
+                            uint64_t start, uint32_t count,
+                            const uint64_t elems[HP_BND_COM_ARR_ELEMS])
+{
+    uint64_t aux[HP_BND_COM_ARR_ELEMS] = { 0 };
+    uint64_t gen = hp_bnd_gen_forwarded(gens, cls);
+    hp_bnd_com_arr_store(cache, ctx, fn, start, gen, cls, count,
+                         elems, aux);
+}
+static void test_com_dedup_integration(void)
+{
+    static hp_bnd_com_arr_cache_t cache;
+    hp_bnd_hazard_gen_t gens = { 0, 0 };
+    const uint64_t ctx = 0x1000;
+    const uint64_t fn_vs_cb = 0x2100, fn_ps_cb = 0x2180;
+    const uint64_t fn_vs_smp = 0x2200, fn_vs_srv = 0x2300;
+    const uint64_t fn_ps_srv = 0x2380, fn_rt = 0x2400;
+    uint64_t cb_a[HP_BND_COM_ARR_ELEMS] = { 0xA0, 0 };
+    uint64_t smp[HP_BND_COM_ARR_ELEMS] = { 0xB0, 0 };
+    uint64_t tex1[HP_BND_COM_ARR_ELEMS] = { 0xC0, 0 };
+    uint64_t tex2[HP_BND_COM_ARR_ELEMS] = { 0xD0, 0 };
+    uint64_t rtv[HP_BND_COM_ARR_ELEMS] = { 0xE0, 0 };
+
+    /* CB -> CB1 -> CB: the CB1 set (same slots, window state
+     * the plain tuple cannot see) must force the next plain CB
+     * set to forward, without evicting sampler/SRV entries. */
+    sim_arr_forward(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                    0, 1, cb_a);
+    sim_arr_forward(&cache, &gens, ctx, fn_ps_cb, HP_BND_CLS_CB,
+                    0, 1, cb_a);
+    sim_arr_forward(&cache, &gens, ctx, fn_vs_smp, HP_BND_CLS_NONE,
+                    0, 1, smp);
+    sim_arr_forward(&cache, &gens, ctx, fn_vs_srv, HP_BND_CLS_SRV,
+                    0, 1, tex1);
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                        0, 1, cb_a));
+    /* forwarded *SetConstantBuffers1 (NK_CB1) */
+    hp_bnd_com_arr_invalidate_class(&cache, ctx, HP_BND_CLS_CB);
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                         0, 1, cb_a));   /* must forward again */
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_ps_cb, HP_BND_CLS_CB,
+                         0, 1, cb_a));   /* every stage's CB drops */
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_smp, HP_BND_CLS_NONE,
+                        0, 1, smp));     /* sampler survives CB1 */
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_srv, HP_BND_CLS_SRV,
+                        0, 1, tex1));    /* SRV survives CB1 */
+    sim_arr_forward(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                    0, 1, cb_a);
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                        0, 1, cb_a));    /* re-recorded: hits again */
+
+    /* VS+PS SRV repeated: with the old single generation each
+     * forwarded SRV set evicted the other stage and neither
+     * ever hit. Directional gens: SRV forwards bump gen_rt
+     * only, so both stages keep hitting round after round. */
+    sim_arr_forward(&cache, &gens, ctx, fn_ps_srv, HP_BND_CLS_SRV,
+                    0, 1, tex2);
+    for (int round = 0; round < 3; round++) {
+        assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_srv,
+                            HP_BND_CLS_SRV, 0, 1, tex1));
+        assert(sim_arr_skip(&cache, &gens, ctx, fn_ps_srv,
+                            HP_BND_CLS_SRV, 0, 1, tex2));
+    }
+    /* RT forward bumps gen_srv only: SRV entries miss (hazard
+     * unbind guard), gen-0 CB/sampler entries keep hitting. */
+    sim_arr_forward(&cache, &gens, ctx, fn_rt, HP_BND_CLS_RT,
+                    0xF0, 1, rtv);
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_rt, HP_BND_CLS_RT,
+                        0xF0, 1, rtv));
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_vs_srv,
+                         HP_BND_CLS_SRV, 0, 1, tex1));
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_ps_srv,
+                         HP_BND_CLS_SRV, 0, 1, tex2));
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                        0, 1, cb_a));
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_smp, HP_BND_CLS_NONE,
+                        0, 1, smp));
+    /* SRV re-forward bumps gen_rt: RT entry now misses, the
+     * other SRV stage (re-recorded after it) hits again. */
+    sim_arr_forward(&cache, &gens, ctx, fn_vs_srv, HP_BND_CLS_SRV,
+                    0, 1, tex1);
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_rt, HP_BND_CLS_RT,
+                         0xF0, 1, rtv));
+    sim_arr_forward(&cache, &gens, ctx, fn_ps_srv, HP_BND_CLS_SRV,
+                    0, 1, tex2);
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_srv, HP_BND_CLS_SRV,
+                        0, 1, tex1));
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_ps_srv, HP_BND_CLS_SRV,
+                        0, 1, tex2));
+    /* UAV forward bumps both: SRV and RT miss, gen-0 survives. */
+    sim_arr_forward(&cache, &gens, ctx, fn_rt, HP_BND_CLS_RT,
+                    0xF0, 1, rtv);
+    hp_bnd_gen_bump_uav(&gens);
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_vs_srv,
+                         HP_BND_CLS_SRV, 0, 1, tex1));
+    assert(!sim_arr_skip(&cache, &gens, ctx, fn_rt, HP_BND_CLS_RT,
+                         0xF0, 1, rtv));
+    assert(sim_arr_skip(&cache, &gens, ctx, fn_vs_cb, HP_BND_CLS_CB,
+                        0, 1, cb_a));
+    printf("com dedup integration (CB->CB1->CB, VS+PS SRV) ok\n");
+}
+
+/* ---- 10105 CS/SRW contention stress (adaptive spin) ---- */
+static uint8_t g_cs2[64] __attribute__((aligned(8)));
+static uint64_t g_srw2;
+static long g_counter;
+static void *cs_stress_main(void *arg)
+{
+    (void)arg;
+    CPU *c = calloc(1, sizeof *c);
+    w64_thread_attach(c);
+    uint64_t me = w64_thread_id();
+    for (int i = 0; i < 50000; i++) {
+        w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs2, me);
+        if ((i & 0x3FF) == 0) /* recursive re-enter under contention */
+            w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs2, me);
+        g_counter++;
+        if ((i & 0x3FF) == 0)
+            w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs2);
+        w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs2);
+    }
+    return NULL;
+}
+static void *srw_stress_main(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 50000; i++) {
+        w64_srw_lock_x_fast((uint64_t)(uintptr_t)&g_srw2);
+        g_counter++;
+        w64_srw_unlock_x_fast((uint64_t)(uintptr_t)&g_srw2);
+        w64_srw_lock_s_fast((uint64_t)(uintptr_t)&g_srw2);
+        w64_srw_unlock_s_fast((uint64_t)(uintptr_t)&g_srw2);
+    }
+    return NULL;
+}
+static void test_cs_srw_contention(void)
+{
+    memset(g_cs2, 0, sizeof g_cs2);
+    g_counter = 0;
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++)
+        assert(pthread_create(&th[i], NULL, cs_stress_main, NULL) == 0);
+    for (int i = 0; i < 4; i++)
+        assert(pthread_join(th[i], NULL) == 0);
+    assert(g_counter == 200000);
+    g_srw2 = 0;
+    g_counter = 0;
+    for (int i = 0; i < 4; i++)
+        assert(pthread_create(&th[i], NULL, srw_stress_main, NULL) == 0);
+    for (int i = 0; i < 4; i++)
+        assert(pthread_join(th[i], NULL) == 0);
+    assert(g_counter == 200000);
+    /* HP_CS_STATS gate: per-lock counters move only when on.
+     * Recursive count is deterministic: 49 re-enters/thread
+     * (i = 0,1024,...,49152) x 4 threads = 196. */
+    {
+        const char *e = getenv("HP_CS_STATS");
+        int stats_on = !(e && *e && atoi(e) == 0);
+        cs_lock_t *m = (cs_lock_t *)(uintptr_t)rd64(
+            (uint64_t)(uintptr_t)g_cs2);
+        srw_t *srw = (srw_t *)(uintptr_t)g_srw2;
+        assert(m && srw);
+        if (stats_on) {
+            assert(m->recursive == 196);
+            assert(atomic_load(&m->contended) > 0);
+        } else {
+            assert(m->recursive == 0);
+            assert(atomic_load(&m->contended) == 0);
+            assert(atomic_load(&m->spin_acq) == 0);
+            assert(atomic_load(&m->spin_iters) == 0);
+            assert(atomic_load(&m->futex_waits) == 0);
+            assert(atomic_load(&srw->contended) == 0);
+            assert(atomic_load(&srw->spin_acq) == 0);
+            assert(atomic_load(&srw->spin_iters) == 0);
+            assert(atomic_load(&srw->futex_waits) == 0);
+        }
+        printf("cs stats gate ok (HP_CS_STATS %s)\n",
+               stats_on ? "on" : "off");
+    }
+    extern void w64_cs_srw_stats_log(void);
+    w64_cs_srw_stats_log();
+    printf("cs/srw contention stress ok\n");
+}
+
 int main(void)
 {
     test_small_mem();
@@ -432,6 +714,9 @@ int main(void)
     test_cs_srw();
     test_sym_cache();
     test_com_dedup();
+    test_com_arr_dedup();
+    test_com_dedup_integration();
+    test_cs_srw_contention();
     printf("test_boundary PASS\n");
     return 0;
 }

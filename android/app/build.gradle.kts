@@ -55,8 +55,8 @@ android {
         // cache incl. unknown, COM redundant-setter dedup with
         // HP_COM_DEDUP=0; approximate math rejected with proof).
         // Local only until the owner orders the upload.
-        versionCode = 10104
-        versionName = "1.0.32-aot.1"
+        versionCode = 10105
+        versionName = "1.0.33-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
