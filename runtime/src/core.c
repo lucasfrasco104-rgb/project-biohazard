@@ -654,7 +654,8 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
  * without a rebuild: intersected with the original allowed
  * mask (a ROM cpuset is never widened), empty intersection
  * keeps the unrestricted mask, HP_AFFINITY=0 still wins.
- * Unset = exact old behaviour. No SCHED_FIFO, no nice change. */
+ * Unset = exact old behaviour (10106: stays opt-in only; the
+ * 10105 log ran unset, mask=0xfc). No SCHED_FIFO, no nice change. */
 void w64_thread_affinity_topo_worker(const char *role)
 {
     const char *wm = getenv("HP_WORKER_MASK");

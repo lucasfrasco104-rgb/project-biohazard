@@ -766,7 +766,8 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
      * Never overwrite an outer slot filled meanwhile (deeper
      * nesting): that L1 stays canonical, this one is dropped
      * (telemetry pending in it is lost, as with a dying thread).
-     * HP_JIT_L1_SECPU=0 leaves both slots null: no-op. */
+     * 10106 default (unset/0) leaves both slots null: no-op;
+     * HP_JIT_L1_SECPU=1 opts into the SeCpu L1. */
     if (nested && t_secpu && local_sc.l1_cache && !t_secpu->l1_cache)
         t_secpu->l1_cache = local_sc.l1_cache;
     if (rc != SE_OK) {

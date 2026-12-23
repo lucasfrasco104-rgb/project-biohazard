@@ -656,7 +656,7 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         // com_arr_tuple), directional hazard gens (SRV=gen_srv,
         // RT=gen_rt, CB/sampler/VB/VP/scissor gen 0); UAV sets bump
         // both gens, *SetConstantBuffers1 drops CB-class entries.
-        // HP_COM_DEDUP_ARR=0 off.
+        // 10106: opt-in HP_COM_DEDUP_ARR=1; default forwards all.
         { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_DEDUP_CB },
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_DEDUP_CB },
         { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_DEDUP_CB },

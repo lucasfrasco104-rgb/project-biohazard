@@ -301,7 +301,8 @@ static inline void hp_bnd_com_invalidate_obj(hp_bnd_com_cache_t *cache,
  * not capture; SRV/sampler/etc. entries survive);
  * SwapDeviceContextState and SOSetTargets drop every entry of
  * the context (whole-state swap / stream-output write hazard).
- * HP_COM_DEDUP_ARR=0 (or HP_COM_DEDUP=0) forwards everything. */
+ * 10106: opt-in HP_COM_DEDUP_ARR=1 only; unset/0 (or
+ * HP_COM_DEDUP=0) forwards everything, as in 10104. */
 #define HP_BND_COM_ARR_N 256u
 #define HP_BND_COM_ARR_ELEMS 8u
 

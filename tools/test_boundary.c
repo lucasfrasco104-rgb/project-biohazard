@@ -675,12 +675,13 @@ static void test_cs_srw_contention(void)
     for (int i = 0; i < 4; i++)
         assert(pthread_join(th[i], NULL) == 0);
     assert(g_counter == 200000);
-    /* HP_CS_STATS gate: per-lock counters move only when on.
+    /* HP_CS_STATS gate (10106 opt-in =1; unset/0 = off, the
+     * 10104 default): per-lock counters move only when on.
      * Recursive count is deterministic: 49 re-enters/thread
      * (i = 0,1024,...,49152) x 4 threads = 196. */
     {
         const char *e = getenv("HP_CS_STATS");
-        int stats_on = !(e && *e && atoi(e) == 0);
+        int stats_on = e && e[0] == '1' && e[1] == '\0';
         cs_lock_t *m = (cs_lock_t *)(uintptr_t)rd64(
             (uint64_t)(uintptr_t)g_cs2);
         srw_t *srw = (srw_t *)(uintptr_t)g_srw2;

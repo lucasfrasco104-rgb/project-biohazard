@@ -200,14 +200,19 @@ static inline uint64_t hp_sl_sample_begin(void)
  * in per-thread pendings (per-TU, like hp_sl_sample_begin) and
  * flush every 1024 notes; sampled timing stays immediate.
  * Dump totals lag by <1024 notes/thread -- the same documented
- * lag class as the JIT lookup counters. HP_SL_BATCH=0 restores
- * per-call atomics exactly. */
+ * lag class as the JIT lookup counters. 10106: OPT-IN
+ * (HP_SL_BATCH=1 exactly); unset/0 = per-call atomics exactly,
+ * the 10104 behaviour -- the 10105 log gave no proof of lower
+ * ms (sampled hle_fast_us median 0.70 -> 1.07 us, draws>700),
+ * so batching does not stay default. */
 static inline int hp_sl_batch_on(void)
 {
     static __thread int on = -1;
     if (on < 0) {
         const char *e = getenv("HP_SL_BATCH");
-        on = !(e && *e && atoi(e) == 0);
+        /* exact "1", hp_sched_env_on semantics (this header is
+         * also included from gfx C++ without hp_sched.h) */
+        on = e && e[0] == '1' && e[1] == '\0';
     }
     return on;
 }

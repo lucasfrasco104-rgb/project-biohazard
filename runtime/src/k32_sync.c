@@ -495,8 +495,11 @@ static int spin_limit(int legacy)
     }
     return v ? 32 : legacy;
 }
-/* 10105: per-lock adaptive spin budget (HP_CS_SPIN_ADAPT=0 =
- * legacy fixed 64, HP_SPIN32 cap still wins). A lock whose
+/* 10105: per-lock adaptive spin budget. 10106: OPT-IN
+ * (HP_CS_SPIN_ADAPT=1 exactly); unset/0 = legacy fixed 64, the
+ * 10104 behaviour -- in the 10105 log it was inert anyway
+ * (HP_SPIN32 cap wins in spin_budget_get) with no proof of
+ * lower ms. HP_SPIN32 cap still wins when opted in. A lock whose
  * contenders keep acquiring late in the spin grows its budget
  * (64 -> 512: futex wake latency on Android dwarfs a few
  * hundred yield-hint iterations when the holder is running);
@@ -509,13 +512,12 @@ static int spin_adapt_on(void)
     static _Atomic int on = -1;
     int v = atomic_load_explicit(&on, memory_order_relaxed);
     if (v < 0) {
-        const char *e = getenv("HP_CS_SPIN_ADAPT");
-        v = !(e && *e && atoi(e) == 0);
+        v = hp_sched_env_on(getenv("HP_CS_SPIN_ADAPT"));
         int expected = -1;
         if (atomic_compare_exchange_strong_explicit(
                 &on, &expected, v, memory_order_relaxed,
                 memory_order_relaxed))
-            w64_log("[spin] adaptive per-lock budget %s (HP_CS_SPIN_ADAPT=0 legacy 64; HP_SPIN32 cap wins)",
+            w64_log("[spin] adaptive per-lock budget %s (default off/legacy; HP_CS_SPIN_ADAPT=1 opts in; HP_SPIN32 cap wins)",
                     v ? "on 16..512" : "off");
         else
             v = expected;
@@ -564,11 +566,14 @@ void w64_spin_stats(uint64_t out[6])
  * profiler [sys] snapshot (core.c). Totals + top-5 contended
  * CS locks (guest address) so the next optimisation targets a
  * named lock instead of a family average. Plain/atomic relaxed
- * reads: telemetry, never logic. HP_CS_STATS=0 silences the
- * dump AND gates every per-lock counter increment below
- * (contended/spin_acq/spin_iters/futex_waits/recursive), so
- * opting out costs one relaxed load on the contended/recursive
- * path and no atomic RMW on the lock line. The pre-existing
+ * reads: telemetry, never logic. 10106: OPT-IN
+ * (HP_CS_STATS=1 exactly); unset/0 silences the dump AND gates
+ * every per-lock counter increment below
+ * (contended/spin_acq/spin_iters/futex_waits/recursive), the
+ * 10104 behaviour -- instrumentation with atomics on the
+ * contended path and no proof of lower ms does not stay
+ * default. Off costs one relaxed load on the
+ * contended/recursive path and no atomic RMW on the lock line. The pre-existing
  * global g_spin_* counters (w64_spin_stats) are not gated:
  * they predate 10105 and other [sys] consumers read them. */
 static int cs_stats_on(void)
@@ -576,8 +581,7 @@ static int cs_stats_on(void)
     static _Atomic int on = -1;
     int v = atomic_load_explicit(&on, memory_order_relaxed);
     if (v < 0) {
-        const char *e = getenv("HP_CS_STATS");
-        v = !(e && *e && atoi(e) == 0);
+        v = hp_sched_env_on(getenv("HP_CS_STATS"));
         int expected = -1;
         if (!atomic_compare_exchange_strong_explicit(
                 &on, &expected, v, memory_order_relaxed,
@@ -1052,7 +1056,7 @@ void w64_cs_srw_stats_log(void)
                                           memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_lazy_mu);
-    w64_log("[cs-stats] cs locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu recursive=%llu | srw locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu | top cs: %#llx c=%llu b=%u, %#llx c=%llu b=%u, %#llx c=%llu b=%u (HP_CS_STATS=0 off)",
+    w64_log("[cs-stats] cs locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu recursive=%llu | srw locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu | top cs: %#llx c=%llu b=%u, %#llx c=%llu b=%u, %#llx c=%llu b=%u (HP_CS_STATS=1 opt-in)",
             ncs, g_cs_reg_overflow,
             (unsigned long long)cs_cont, (unsigned long long)cs_spin,
             (unsigned long long)cs_futex, (unsigned long long)cs_rec,

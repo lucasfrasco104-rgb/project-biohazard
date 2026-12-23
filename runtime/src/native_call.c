@@ -624,7 +624,10 @@ static void com_dedup_invalidate_obj(uint64_t obj)
     pthread_mutex_unlock(&g_com_dedup_mu);
 }
 
-/* ---- 10105 array-setter dedup (HP_COM_DEDUP_ARR=0 off) ----
+/* ---- 10105 array-setter dedup (10106: opt-in HP_COM_DEDUP_ARR=1;
+ * unset/0 forwards every array set, the 10104 behaviour. The
+ * 10105 log skipped 1,048,576 setters yet heavy p50 rose with
+ * no isolated proof of lower ms, so it does not stay default) ----
  * Tuple = array contents copied from guest memory (count
  * capped, zero-padded); see hp_boundary.h section 4 for the
  * directional hazard-generation rule: SRV entries carry
@@ -644,13 +647,12 @@ static int com_dedup_arr_enabled(void)
     if (!com_dedup_enabled()) return 0;
     int v = atomic_load_explicit(&g_com_dedup_arr_on, memory_order_relaxed);
     if (__builtin_expect(v < 0, 0)) {
-        const char *e = getenv("HP_COM_DEDUP_ARR");
-        v = !(e && *e && atoi(e) == 0);
+        v = hp_sched_env_on(getenv("HP_COM_DEDUP_ARR"));
         int expected = -1;
         if (atomic_compare_exchange_strong_explicit(
                 &g_com_dedup_arr_on, &expected, v,
                 memory_order_relaxed, memory_order_relaxed))
-            w64_log("[com-dedup] array setters %s (HP_COM_DEDUP_ARR=0 forwards every array set)",
+            w64_log("[com-dedup] array setters %s (default off; HP_COM_DEDUP_ARR=1 opts in)",
                     v ? "on" : "off");
         else
             v = expected;
@@ -811,7 +813,7 @@ static int com_arr_is_skip(int base, uint64_t fn, uint64_t self,
     uint64_t n = atomic_fetch_add_explicit(&g_com_arr_skipped, 1,
                                            memory_order_relaxed) + 1;
     if ((n & 0xFFFFFu) == 0)
-        w64_log("[com-dedup] array skipped %llu redundant setters, forwarded %llu (HP_COM_DEDUP_ARR=0 off)",
+        w64_log("[com-dedup] array skipped %llu redundant setters, forwarded %llu (HP_COM_DEDUP_ARR=1 opt-in)",
                 (unsigned long long)n,
                 (unsigned long long)atomic_load_explicit(
                     &g_com_arr_forwarded, memory_order_relaxed));

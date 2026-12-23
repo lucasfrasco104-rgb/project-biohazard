@@ -200,11 +200,12 @@ int main(void)
     test_pure();
 
     setenv("HP_SUPERLOG", "1", 1);
-    /* 10105 producer batching lags dump totals by <1024/thread;
-     * exact-count assertions below run with HP_SL_BATCH=0, and
-     * the batch flush itself is proven at the end on a fresh
-     * thread (new TLS reads the env again). */
-    setenv("HP_SL_BATCH", "0", 1);
+    /* 10106: producer batching is opt-in (HP_SL_BATCH=1);
+     * unset = per-call atomics, the 10104 default, which is
+     * what the exact-count assertions below prove. The batch
+     * flush itself is proven at the end on a fresh thread
+     * (new TLS reads the env again). */
+    unsetenv("HP_SL_BATCH");
     setenv("HP_APP_VERSION", "1.0.31-aot.1/10103", 1);
     setenv("SE64_JIT_TSO", "4", 1);
     atomic_store_explicit(&g_jit_compiles, 1000, memory_order_relaxed);
@@ -262,7 +263,8 @@ int main(void)
     assert(log_contains("[superlog] thermal status=2"));
     assert(log_contains("[superlog] role main n=1"));
     assert(log_contains("[superlog] session windows=1 frames=150"));
-    /* 10105 batch flush proof: fresh thread, batch on, 2048
+    /* 10105/10106 batch flush proof (opt-in): fresh thread,
+     * HP_SL_BATCH=1, 2048
      * notes must land exactly (two 1024 flushes) in the global
      * boundary + slot counters. */
     {

@@ -88,7 +88,8 @@ pub struct SeCpu {
     /// 10105: dispatcher ThreadL1 pointer owned by this SeCpu's
     /// thread (arena.rs). Appended last: every pre-existing offset
     /// and the re2jit-v8 code cache are unchanged. Null = not yet
-    /// allocated (or HP_JIT_L1_SECPU=0: TLS L1 fallback).
+    /// allocated (10106: opt-in HP_JIT_L1_SECPU=1 only;
+    /// unset/0 = TLS L1, the 10104 default).
     pub l1_cache: *mut c_void,
 }
 

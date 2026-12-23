@@ -55,8 +55,16 @@ android {
         // cache incl. unknown, COM redundant-setter dedup with
         // HP_COM_DEDUP=0; approximate math rejected with proof).
         // Local only until the owner orders the upload.
-        versionCode = 10105
-        versionName = "1.0.33-aot.1"
+        // 10105 = dispatcher L1 in SeCpu + array COM dedup +
+        // adaptive CS/SRW spin + CS stats + superlog batching +
+        // HP_WORKER_MASK A/B. Phone log regressed (heavy p50
+        // 77.9 -> 100.0 ms, arena::l1_for 13-30% of samples).
+        // 10106 = 10104 behaviour by default: every 10105 item
+        // above is opt-in only (=1), none proved lower ms in
+        // the 10105 log; HP_WORKER_MASK was already opt-in.
+        // Local only until the owner orders the upload.
+        versionCode = 10106
+        versionName = "1.0.34-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

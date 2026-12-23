@@ -120,18 +120,28 @@ impl ThreadL1 {
     }
 }
 
-/// 10105: resolve this thread's dispatcher L1 without
-/// pthread_getspecific on the hot path. `slot` points at
-/// SeCpu.l1_cache (null slot = caller has no SeCpu: TLS path).
-/// First use on a SeCpu allocates the ThreadL1 once and stores
-/// it in the slot; the SeCpu is per-guest-thread for its whole
-/// life (runtime/src/w64_jit.c t_secpu, nested callbacks share
-/// the pointer), so the L1 is only ever touched by its owning
-/// thread -- exactly the old TLS guarantee. The allocation is
-/// leaked like the SeCpu itself (calloc, never freed today).
-/// HP_JIT_L1_SECPU=0 never stores the pointer: every lookup
-/// takes the exact old TLS path. The env is only read while
-/// the slot is null, so the hot path is one load + null check.
+/// 10105: resolve this thread's dispatcher L1. `slot` points
+/// at SeCpu.l1_cache (null slot = caller has no SeCpu: TLS
+/// path). First use on a SeCpu allocates the ThreadL1 once and
+/// stores it in the slot; the SeCpu is per-guest-thread for
+/// its whole life (runtime/src/w64_jit.c t_secpu, nested
+/// callbacks share the pointer), so the L1 is only ever
+/// touched by its owning thread -- exactly the old TLS
+/// guarantee. The allocation is leaked like the SeCpu itself
+/// (calloc, never freed today).
+/// 10106: SeCpu L1 is OPT-IN (HP_JIT_L1_SECPU=1 exactly).
+/// The 10105 phone log showed arena::l1_for at 13-30% of
+/// sampler samples in every window and heavy-window p50 up
+/// (77.9 -> 100.0 ms, draws>700) vs 10104, so the default is
+/// back to the proven 10104 TLS L1: unset/0/anything else
+/// never stores the pointer and every lookup takes the exact
+/// old TLS path. The env is only read while the slot is null,
+/// so the opt-in hot path is one load + null check.
+fn l1_secpu_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim() == "1")
+}
+
+#[inline(always)]
 pub(crate) unsafe fn l1_for(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 {
     if !slot.is_null() {
         let cur = *slot;
@@ -140,11 +150,9 @@ pub(crate) unsafe fn l1_for(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
-            let on = std::env::var("HP_JIT_L1_SECPU")
-                .map(|v| v.trim() != "0")
-                .unwrap_or(true);
+            let on = l1_secpu_opt_in(std::env::var("HP_JIT_L1_SECPU").ok().as_deref());
             eprintln!(
-                "[jit] dispatcher L1 in SeCpu {} (HP_JIT_L1_SECPU=0 restores TLS L1)",
+                "[jit] dispatcher L1 in SeCpu {} (default TLS L1; HP_JIT_L1_SECPU=1 opts in)",
                 if on { "on" } else { "off" }
             );
             on
@@ -887,6 +895,16 @@ mod tests {
 
     #[test]
     fn secpu_l1_slot_allocates_once_and_hits() {
+        // 10106: SeCpu L1 is opt-in (default = 10104 TLS L1).
+        // Parse proof first, then opt in for the slot path.
+        assert!(!l1_secpu_opt_in(None));
+        assert!(!l1_secpu_opt_in(Some("0")));
+        assert!(!l1_secpu_opt_in(Some("2")));
+        assert!(l1_secpu_opt_in(Some("1")));
+        // The env is read once per process (OnceLock in l1_for)
+        // and this is the only test passing a non-null slot, so
+        // setting it here deterministically opts this process in.
+        std::env::set_var("HP_JIT_L1_SECPU", "1");
         // 10105: slot path (SeCpu.l1_cache) must allocate the
         // ThreadL1 once, reuse it, and serve hits from it --
         // independent of this thread's TLS L1.

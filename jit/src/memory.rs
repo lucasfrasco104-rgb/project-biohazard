@@ -18,8 +18,9 @@ static DIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// (SeCpu.l1_cache) instead of two std thread_locals -- on
 /// Android each thread_local .with() is a pthread_getspecific
 /// call, and this ran per tail hop / direct CALL. Same batch
-/// flush (8192) to the same globals; HP_JIT_L1_SECPU=0 keeps
-/// the TLS L1 (one getspecific, as before, never two).
+/// flush (8192) to the same globals; 10106 default (unset/0)
+/// keeps the TLS L1 (one getspecific, as in 10104, never two);
+/// HP_JIT_L1_SECPU=1 opts into the SeCpu slot.
 #[inline(always)]
 unsafe fn bump(c: *mut SeCpu, tail: bool) {
     let l1 = &mut *crate::arena::l1_for(crate::l1_slot(c));
