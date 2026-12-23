@@ -678,7 +678,7 @@ static int dll_eq(const char *a, const char *b)
     }
 }
 
-w64_fn w64_find(const char *dll, const char *name)
+static w64_fn w64_find_scan(const char *dll, const char *name)
 {
     for (int i = 0; i < g_nreg; i++)
         if (!strcmp(g_reg[i]->name, name) && (!dll || !g_reg[i]->dll || dll_eq(g_reg[i]->dll, dll)))
@@ -689,6 +689,161 @@ w64_fn w64_find(const char *dll, const char *name)
                 return g_reg[i]->fn;
     }
     return NULL;
+}
+
+/* 10104: symbol-resolution cache, positive AND negative.
+ * w64_find used to linear-scan the whole registry (~1500 strcmp)
+ * on every call, and w64_hostfn_named then linear-scanned every
+ * allocated slot with strcmp; a guest probing an unknown symbol
+ * (optional API checks, repeated GetProcAddress) paid both scans
+ * plus a log line per probe. Entries are keyed by normalised dll
+ * (lowercase, extension stripped -- dll_eq semantics; NULL dll is
+ * its own key) + exact name, and stamped with g_nreg: if the
+ * registry ever grows after an entry was stored, the entry is
+ * recomputed, so a late w64_register can never be hidden by a
+ * stale negative. The cache mutex is a leaf lock: it is never
+ * held across the registry/slot scans or any other lock
+ * acquisition (w64_import_slot holds g_slot_mu while calling
+ * w64_find, so cache-under-slot is the only nesting).
+ * HP_SYM_CACHE=0 restores the exact old scans. */
+#define SYM_CACHE_N 1024u
+typedef struct {
+    char *key;          /* "<tag>dll\0name" (see sym_key); NULL = empty */
+    size_t key_len;
+    w64_fn fn;          /* NULL = known-unknown */
+    uint64_t sentinel;  /* w64_hostfn_named result, 0 = unknown */
+    int sentinel_valid;
+    int nreg;           /* g_nreg when stored */
+} sym_ent_t;
+static sym_ent_t g_sym_cache[SYM_CACHE_N];
+static pthread_mutex_t g_sym_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_sym_cache_on = -1;
+static _Atomic uint64_t g_sym_hits, g_sym_misses, g_sym_neg_hits;
+
+static int sym_cache_enabled(void)
+{
+    int v = atomic_load_explicit(&g_sym_cache_on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("HP_SYM_CACHE");
+        v = !(e && *e && atoi(e) == 0);
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_sym_cache_on, &expected, v,
+                memory_order_relaxed, memory_order_relaxed))
+            w64_log("[sym] resolution cache %s (HP_SYM_CACHE=0 restores registry/slot scans)",
+                    v ? "on" : "off");
+        else
+            v = expected;
+    }
+    return v;
+}
+/* Build "<tag>dll\0name" with dll normalised like dll_eq
+ * (lowercase, cut at first '.'). The tag byte distinguishes a
+ * NULL dll (wildcard in w64_find_scan: matches any dll) from a
+ * present dll that normalises to empty ("" or ".dll": matches
+ * only empty/NULL-dll entries) -- without it both keyed as
+ * "\0name" and a cached positive/negative for one poisoned the
+ * other. Returns malloc'd key or NULL when the name is
+ * implausibly long (caller falls back to the scan). */
+static char *sym_key(const char *dll, const char *name, size_t *len_out)
+{
+    size_t nl = strlen(name);
+    if (nl > 256) return NULL;
+    char norm[128];
+    size_t dl = 0;
+    if (dll) {
+        for (; dll[dl] && dll[dl] != '.' && dl < sizeof norm - 1; dl++) {
+            char ch = dll[dl];
+            norm[dl] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+        }
+        if (dll[dl] && dll[dl] != '.') return NULL; /* overlong dll */
+    }
+    char *key = malloc(1 + dl + 1 + nl + 1);
+    if (!key) return NULL;
+    key[0] = dll ? 'D' : 'N';   /* present vs NULL (wildcard) */
+    memcpy(key + 1, norm, dl);
+    key[1 + dl] = 0;
+    memcpy(key + 1 + dl + 1, name, nl + 1);
+    *len_out = 1 + dl + 1 + nl;
+    return key;
+}
+static uint32_t sym_hash(const char *key, size_t len)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < len; i++) { h ^= (uint8_t)key[i]; h *= 1099511628211ull; }
+    return (uint32_t)(h >> 32) & (SYM_CACHE_N - 1);
+}
+/* Caller holds g_sym_mu. Returns entry or NULL; *slot_out is the
+ * insert position when NULL (first empty or stale entry). */
+static sym_ent_t *sym_lookup_locked(const char *key, size_t len,
+                                    uint32_t *slot_out)
+{
+    uint32_t h = sym_hash(key, len);
+    uint32_t first_stale = SYM_CACHE_N;
+    for (uint32_t k = 0; k < SYM_CACHE_N; k++) {
+        uint32_t i = (h + k) & (SYM_CACHE_N - 1);
+        sym_ent_t *e = &g_sym_cache[i];
+        if (!e->key) {
+            *slot_out = first_stale != SYM_CACHE_N ? first_stale : i;
+            return NULL;
+        }
+        if (e->key_len == len && !memcmp(e->key, key, len)) {
+            *slot_out = i;
+            if (e->nreg == g_nreg) return e;
+            *slot_out = i;      /* stale: recompute in place */
+            return NULL;
+        }
+        if (e->nreg != g_nreg && first_stale == SYM_CACHE_N)
+            first_stale = i;
+    }
+    *slot_out = first_stale != SYM_CACHE_N ? first_stale : h;
+    return NULL;                /* full: evict the home slot */
+}
+static void sym_store_locked(uint32_t slot, char *key, size_t len,
+                             w64_fn fn, uint64_t sentinel,
+                             int sentinel_valid)
+{
+    sym_ent_t *e = &g_sym_cache[slot];
+    free(e->key);
+    e->key = key;
+    e->key_len = len;
+    e->fn = fn;
+    e->sentinel = sentinel;
+    e->sentinel_valid = sentinel_valid;
+    e->nreg = g_nreg;
+}
+
+w64_fn w64_find(const char *dll, const char *name)
+{
+    if (!name || !sym_cache_enabled()) return w64_find_scan(dll, name);
+    size_t len;
+    char *key = sym_key(dll, name, &len);
+    if (!key) return w64_find_scan(dll, name);
+    pthread_mutex_lock(&g_sym_mu);
+    uint32_t slot;
+    sym_ent_t *e = sym_lookup_locked(key, len, &slot);
+    if (e) {
+        w64_fn fn = e->fn;
+        atomic_fetch_add_explicit(&g_sym_hits, 1, memory_order_relaxed);
+        if (!fn) atomic_fetch_add_explicit(&g_sym_neg_hits, 1, memory_order_relaxed);
+        pthread_mutex_unlock(&g_sym_mu);
+        free(key);
+        return fn;
+    }
+    pthread_mutex_unlock(&g_sym_mu);
+    atomic_fetch_add_explicit(&g_sym_misses, 1, memory_order_relaxed);
+    w64_fn fn = w64_find_scan(dll, name);
+    pthread_mutex_lock(&g_sym_mu);
+    e = sym_lookup_locked(key, len, &slot);
+    if (e) {                    /* raced insert wins; keep its key */
+        fn = e->fn;
+        pthread_mutex_unlock(&g_sym_mu);
+        free(key);
+        return fn;
+    }
+    sym_store_locked(slot, key, len, fn, 0, 0);
+    pthread_mutex_unlock(&g_sym_mu);
+    return fn;
 }
 
 typedef struct { w64_fn fn; const char *dll, *name; } slot_t;
@@ -824,6 +979,8 @@ static uint8_t classify_hle_fast(const char *name)
         if (!strcmp(name, "ReleaseSRWLockExclusive")) return W64_HLE_FAST_REL_SRW_X;
         if (hle_extra && !strcmp(name, "ResetEvent")) return W64_HLE_FAST_RESET_EVENT;
         if (hle_extra && !strcmp(name, "ReleaseSemaphore")) return W64_HLE_FAST_REL_SEM;
+        if (!strcmp(name, "RtlTryAcquireSRWLockExclusive")) return W64_HLE_FAST_TRY_ACQ_SRW_X;
+        if (!strcmp(name, "RtlTryAcquireSRWLockShared")) return W64_HLE_FAST_TRY_ACQ_SRW_S;
         break;
     case 'S':
         if (!strcmp(name, "SwitchToThread")) return W64_HLE_FAST_YIELD;
@@ -834,6 +991,8 @@ static uint8_t classify_hle_fast(const char *name)
         if (!strcmp(name, "TlsGetValue")) return W64_HLE_FAST_TLS_GET;
         if (!strcmp(name, "TlsSetValue")) return W64_HLE_FAST_TLS_SET;
         if (hle_extra && !strcmp(name, "TryEnterCriticalSection")) return W64_HLE_FAST_TRY_ENTER_CS;
+        if (!strcmp(name, "TryAcquireSRWLockExclusive")) return W64_HLE_FAST_TRY_ACQ_SRW_X;
+        if (!strcmp(name, "TryAcquireSRWLockShared")) return W64_HLE_FAST_TRY_ACQ_SRW_S;
         break;
     case 'F':
         if (hle_extra && !strcmp(name, "FlsGetValue")) return W64_HLE_FAST_FLS_GET;
@@ -864,6 +1023,48 @@ uint32_t w64_import_slot(const char *dll, const char *name)
 
 uint64_t w64_hostfn_named(const char *dll, const char *name)
 {
+    /* 10104: cached sentinel (incl. known-unknown = 0) skips both
+     * the registry scan and the slot scan on repeat probes. */
+    if (name && sym_cache_enabled()) {
+        size_t len;
+        char *key = sym_key(dll, name, &len);
+        if (key) {
+            pthread_mutex_lock(&g_sym_mu);
+            uint32_t slot;
+            sym_ent_t *e = sym_lookup_locked(key, len, &slot);
+            if (e && e->sentinel_valid) {
+                uint64_t r = e->sentinel;
+                atomic_fetch_add_explicit(&g_sym_hits, 1, memory_order_relaxed);
+                if (!r) atomic_fetch_add_explicit(&g_sym_neg_hits, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&g_sym_mu);
+                free(key);
+                return r;
+            }
+            pthread_mutex_unlock(&g_sym_mu);
+            w64_fn f = w64_find(dll, name);
+            uint64_t r = 0;
+            if (f) {
+                pthread_mutex_lock(&g_slot_mu);
+                for (uint32_t i = 0; i < g_nslots && !r; i++)
+                    if (g_slots[i].fn == f && g_slots[i].name &&
+                        !strcmp(g_slots[i].name, name))
+                        r = HLE_SENTINEL(i);
+                pthread_mutex_unlock(&g_slot_mu);
+                if (!r) r = w64_hostfn(strdup(name), f);
+            }
+            pthread_mutex_lock(&g_sym_mu);
+            e = sym_lookup_locked(key, len, &slot);
+            if (e && e->sentinel_valid) {
+                r = e->sentinel;
+                pthread_mutex_unlock(&g_sym_mu);
+                free(key);
+                return r;
+            }
+            sym_store_locked(slot, key, len, f, r, 1);
+            pthread_mutex_unlock(&g_sym_mu);
+            return r;
+        }
+    }
     w64_fn f = w64_find(dll, name);
     if (!f) return 0;
     pthread_mutex_lock(&g_slot_mu);

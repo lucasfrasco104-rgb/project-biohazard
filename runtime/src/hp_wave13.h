@@ -62,6 +62,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include "hp_boundary.h" /* 10104: small (<=16 B) inline copy/fill */
 
 /* C only (uses C11 _Atomic); included by C TUs. */
 
@@ -170,6 +171,9 @@ static inline int hp_w13_range_overlap(uintptr_t d, uintptr_t s, size_t n)
 /* Returns 1 when the NEON path ran (telemetry), 0 for libc. */
 static inline int hp_w13_memmove_ex(void *dst, const void *src, size_t n)
 {
+    /* 10104: <=16 B inline (load-all-first, exact memmove even on
+     * overlap); not NEON, so HP_NEON_COPY=0 does not disable it. */
+    if (hp_bnd_memmove_small(dst, src, n)) return 0;
 #if HP_W13_HAVE_NEON
     if (n >= HP_W13_NEON_MIN && n <= HP_W13_NEON_MAX && hp_w13_neon_enabled()) {
         uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
@@ -199,6 +203,7 @@ static inline void *hp_w13_memmove(void *dst, const void *src, size_t n)
  * memcpy would be UB there). Non-overlap is the fast path. */
 static inline int hp_w13_memcpy_ex(void *dst, const void *src, size_t n)
 {
+    if (hp_bnd_memcpy_small(dst, src, n)) return 0;
 #if HP_W13_HAVE_NEON
     if (n >= HP_W13_NEON_MIN && n <= HP_W13_NEON_MAX && hp_w13_neon_enabled() &&
         !hp_w13_range_overlap((uintptr_t)dst, (uintptr_t)src, n)) {
@@ -218,6 +223,7 @@ static inline void *hp_w13_memcpy(void *dst, const void *src, size_t n)
 }
 static inline int hp_w13_memset_ex(void *dst, int v, size_t n)
 {
+    if (hp_bnd_memset_small(dst, v, n)) return 0;
 #if HP_W13_HAVE_NEON
     if (n >= HP_W13_NEON_MIN && n <= HP_W13_NEON_MAX && hp_w13_neon_enabled()) {
         uint8_t *d = (uint8_t *)dst;

@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "hp_boundary.h" /* 10104 exact sqrt */
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -938,8 +939,8 @@ static void u_aligned_realloc_(CPU *c)
 }
 
 /* ---- UCRT math ---- */
-static void m_sqrt_(CPU *c) { RETD(sqrt(FD(0))); }
-static void m_sqrtf_(CPU *c) { RETF(sqrtf(FF(0))); }
+static void m_sqrt_(CPU *c) { RETD(hp_bnd_sqrt_exact(FD(0))); }
+static void m_sqrtf_(CPU *c) { RETF(hp_bnd_sqrtf_exact(FF(0))); }
 static void m_ceil_(CPU *c) { RETD(ceil(FD(0))); }
 static void m_ceilf_(CPU *c) { RETF(ceilf(FF(0))); }
 static void m_exp_(CPU *c) { RETD(exp(FD(0))); }

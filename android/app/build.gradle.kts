@@ -48,8 +48,15 @@ android {
         // "Fast TSO (LDAPR, experimental)", pref tso_fast, default
         // OFF; on exports SE64_JIT_TSO=4, off exports explicit 3).
         // Local only until the owner orders the upload.
-        versionCode = 10103
-        versionName = "1.0.31-aot.1"
+        // 10104 = safe boundary fast-paths in one build (small
+        // memcpy/memmove/memset inline, exact hardware sqrtf/sqrt,
+        // TID/TLS via cached TEB pointer, recursive CS mirror
+        // store dropped, TryAcquireSRWLock fast, symbol-resolution
+        // cache incl. unknown, COM redundant-setter dedup with
+        // HP_COM_DEDUP=0; approximate math rejected with proof).
+        // Local only until the owner orders the upload.
+        versionCode = 10104
+        versionName = "1.0.32-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

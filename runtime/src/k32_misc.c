@@ -159,14 +159,45 @@ static void GetModuleFileNameA_(CPU *c)
     RET(n + 1 > cap ? cap : n);
 }
 
+/* 10104: log an unknown GetProcAddress symbol once per
+ * (dll, name) instead of on every probe -- the resolution itself
+ * is cached in core.c, and a guest polling an optional API used
+ * to pay a log write (FUSE/logcat) per call. W64_TRACE still
+ * logs every call. Bounded table; overflow just logs again. */
+static int gpa_unknown_log_once(const char *dll, const char *name)
+{
+    static char *seen[512];
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    char buf[384];
+    snprintf(buf, sizeof buf, "%s!%s", dll ? dll : "?", name);
+    pthread_mutex_lock(&mu);
+    uint64_t h = 1469598103934665603ull;
+    for (const char *q = buf; *q; q++) { h ^= (uint8_t)*q; h *= 1099511628211ull; }
+    for (uint32_t k = 0; k < 512; k++) {
+        uint32_t i = (uint32_t)((h >> 32) + k) & 511;
+        if (!seen[i]) {
+            seen[i] = strdup(buf);
+            pthread_mutex_unlock(&mu);
+            return 1;
+        }
+        if (!strcmp(seen[i], buf)) {
+            pthread_mutex_unlock(&mu);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return 1;
+}
 static void GetProcAddress_(CPU *c)
 {
     uint64_t h = A(0), nm = A(1);
     w64_module_t *m = w64_module_by_base(h);
     if (m) {
         uint64_t r = w64_module_export(m, (const char *)(uintptr_t)nm);
-        if (w64_trace || !r) w64_log("[mod] GetProcAddress(%s, %s) -> %#llx", m->spec->name,
-                                     nm < 0x10000 ? "#ord" : (const char *)(uintptr_t)nm, (unsigned long long)r);
+        if (w64_trace || (!r && gpa_unknown_log_once(m->spec->name,
+                nm < 0x10000 ? "#ord" : (const char *)(uintptr_t)nm)))
+            w64_log("[mod] GetProcAddress(%s, %s) -> %#llx", m->spec->name,
+                    nm < 0x10000 ? "#ord" : (const char *)(uintptr_t)nm, (unsigned long long)r);
         if (!r) w64_set_last_error(127);
         RET(r);
     }
@@ -177,7 +208,8 @@ static void GetProcAddress_(CPU *c)
     const char *dll = host_dll(h);
     uint64_t r = w64_hostfn_named(dll, name);
     if (!r && dll && (!strcmp(dll, "kernelbase.dll") || !strcmp(dll, "ntdll.dll"))) r = w64_hostfn_named("KERNEL32.dll", name);
-    if (w64_trace || !r) w64_log("[mod] GetProcAddress(%s, %s) -> %s", dll ? dll : "?", name, r ? "ok" : "NULL");
+    if (w64_trace || (!r && gpa_unknown_log_once(dll, name)))
+        w64_log("[mod] GetProcAddress(%s, %s) -> %s", dll ? dll : "?", name, r ? "ok" : "NULL");
     if (!r) w64_set_last_error(127);
     RET(r);
 }

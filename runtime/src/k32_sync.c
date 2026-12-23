@@ -607,13 +607,19 @@ static inline void cs_leave(cs_lock_t *m)
 static void InitializeCriticalSection_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RETV(); }
 static void InitializeCriticalSectionAndSpinCount_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RET(1); }
 static void InitializeCriticalSectionEx_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RET(1); }
-void w64_cs_enter_fast(uint64_t cs)
+/* 10104: caller passes the guest tid (the SeCpu bridge reads it
+ * from gs_base+TEB_TID, no cross-TU call + __thread load; the
+ * slow entry point passes w64_thread_id()). Recursive enter
+ * (rec > 1) skips rewriting OwningThread: it already holds me
+ * from the first enter, matching RtlEnterCriticalSection, and
+ * saves a store to the guest CS cache line on the hottest
+ * recursive path. RecursionCount mirror is still written. */
+void w64_cs_enter_fast(uint64_t cs, uint64_t me)
 {
-    uint64_t me = w64_thread_id();
     cs_lock_t *m = cs_lock_of(cs);
     cs_enter(m, me);
     wr32(cs + 0xC, m->rec);
-    wr64(cs + 0x10, me);
+    if (m->rec <= 1) wr64(cs + 0x10, me);
 }
 void w64_cs_leave_fast(uint64_t cs)
 {
@@ -625,28 +631,22 @@ void w64_cs_leave_fast(uint64_t cs)
 }
 /* HLE extra fast path: mirrors TryEnterCriticalSection_ exactly
  * (guest-visible RecursionCount/OwningThread mirrors included). */
-int w64_cs_tryenter_fast(uint64_t cs)
+int w64_cs_tryenter_fast(uint64_t cs, uint64_t me)
 {
-    uint64_t me = w64_thread_id();
     cs_lock_t *m = cs_lock_of(cs);
     if (!cs_tryenter(m, me)) return 0;
     wr32(cs + 0xC, m->rec);
-    wr64(cs + 0x10, me);
+    if (m->rec <= 1) wr64(cs + 0x10, me);
     return 1;
 }
 static void EnterCriticalSection_(CPU *c)
 {
-    w64_cs_enter_fast(A(0));
+    w64_cs_enter_fast(A(0), w64_thread_id());
     RETV();
 }
 static void TryEnterCriticalSection_(CPU *c)
 {
-    uint64_t cs = A(0), me = w64_thread_id();
-    cs_lock_t *m = cs_lock_of(cs);
-    if (!cs_tryenter(m, me)) RET(0);
-    wr32(cs + 0xC, m->rec);
-    wr64(cs + 0x10, me);
-    RET(1);
+    RET(w64_cs_tryenter_fast(A(0), w64_thread_id()));
 }
 static void LeaveCriticalSection_(CPU *c)
 {
@@ -807,6 +807,30 @@ static void srw_unlock_s(srw_t *s)
         }
     }
 }
+/* 10104: shared TryAcquire helpers; slow and fast entry points
+ * call these, so semantics cannot drift. Writer-preference
+ * (wwait) check in the shared try mirrors srw_lock_s exactly. */
+int w64_srw_try_lock_x_fast(uint64_t p)
+{
+    srw_t *s = srw_of(p);
+    uint32_t z = 0;
+    return atomic_compare_exchange_strong_explicit(
+        &s->state, &z, SRW_WRITER, memory_order_acquire,
+        memory_order_relaxed);
+}
+int w64_srw_try_lock_s_fast(uint64_t p)
+{
+    srw_t *s = srw_of(p);
+    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+    while ((cur & SRW_WRITER) == 0 &&
+           atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &s->state, &cur, cur + 1, memory_order_acquire,
+                memory_order_relaxed))
+            return 1;
+    }
+    return 0;
+}
 void w64_srw_lock_x_fast(uint64_t p) { srw_lock_x(srw_of(p)); }
 void w64_srw_lock_s_fast(uint64_t p) { srw_lock_s(srw_of(p)); }
 void w64_srw_unlock_x_fast(uint64_t p) { srw_unlock_x(srw_of(p)); }
@@ -817,25 +841,11 @@ static void ReleaseSRWLockExclusive_(CPU *c) { srw_unlock_x(srw_of(A(0))); RETV(
 static void ReleaseSRWLockShared_(CPU *c) { srw_unlock_s(srw_of(A(0))); RETV(); }
 static void TryAcquireSRWLockExclusive_(CPU *c)
 {
-    srw_t *s = srw_of(A(0));
-    uint32_t z = 0;
-    int ok = atomic_compare_exchange_strong_explicit(
-        &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed);
-    RET(ok);
+    RET(w64_srw_try_lock_x_fast(A(0)));
 }
 static void TryAcquireSRWLockShared_(CPU *c)
 {
-    srw_t *s = srw_of(A(0));
-    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
-    int ok = 0;
-    while ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
-        if (atomic_compare_exchange_weak_explicit(
-                &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
-            ok = 1;
-            break;
-        }
-    }
-    RET(ok);
+    RET(w64_srw_try_lock_s_fast(A(0)));
 }
 
 static int timed_wait(pthread_cond_t *cv, pthread_mutex_t *m, uint32_t ms)

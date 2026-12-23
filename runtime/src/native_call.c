@@ -18,6 +18,7 @@
 #include "hp_superlog.h" /* COM kind counters (opt-in) */
 #include "hp_wave10.h" /* wave10 item 6: frame-pressure signal for worker batch sizing */
 #include "hp_sched.h" /* HP_ADPF_MULTI opt-in multi-thread hint session */
+#include "hp_boundary.h" /* 10104 COM redundant-setter dedup cache */
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -383,7 +384,19 @@ void hp_spike_set_memory(int trim_level, int low_memory);
 void hp_spike_set_prefetch(int active);
 #endif
 
-enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16 };
+/* NK_* base kinds; mirror in gfx/hp_d3d11.cpp (classify) and the
+ * bucket map in hp_superlog.h. 10104 dedup kinds 22..28 are
+ * reg4-shaped calls (this + <=3 args) whose forwarding may be
+ * skipped when the exact argument tuple repeats (see
+ * hp_boundary.h for the safety argument and exclusions). */
+enum { NK_UNKNOWN = 0, NK_GENERIC, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16,
+       NK_DEDUP_1 = 22,    /* (this, ptr/enum): IASetInputLayout, IASetPrimitiveTopology, RSSetState */
+       NK_DEDUP_2 = 23,    /* (this, ptr, value): OMSetDepthStencilState, SetPredication */
+       NK_DEDUP_3 = 24,    /* (this, ptr, fmt, offset): IASetIndexBuffer */
+       NK_DEDUP_SHADER = 25, /* (this, shader, instances, count): *SetShader, skip only count==0 */
+       NK_DEDUP_BLEND = 26,  /* (this, state, factor[4]*, mask): OMSetBlendState, factor compared by content */
+       NK_STATE_RESET = 27,  /* ClearState / ExecuteCommandList / FinishCommandList: forward + invalidate ctx */
+       NK_RELEASE = 28 };    /* IUnknown::Release: forward; result 0 invalidates entries naming the object */
 
 /* ---- the native image: code range (call targets) and whole range (vtables) ---- */
 static uint64_t g_code_lo, g_code_hi, g_img_lo, g_img_hi;
@@ -484,6 +497,123 @@ typedef uint64_t (*ncall8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 typedef uint64_t (*ncall_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                             uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
+/* ---- 10104 COM redundant-setter dedup (HP_COM_DEDUP=0 off) ----
+ * Only the scalar/pointer setters classified NK_DEDUP_* in
+ * gfx/hp_d3d11.cpp can skip; every other COM call forwards
+ * exactly as before. Array setters (SRV/CB/samplers/VB/RT/
+ * viewports/scissors) stay forwarded: their state lives behind
+ * the array pointer and can change without the pointer changing.
+ * Invalidation: NK_STATE_RESET drops the context's entries,
+ * NK_RELEASE to zero drops entries naming the destroyed object
+ * as context or bound argument (ABA guard). A bound object
+ * cannot be destroyed while it is still the last-set value
+ * without one of those events (DXVK holds a reference while
+ * bound; unbinding goes through another set / ClearState /
+ * context destruction), so a hit means DXVK already holds
+ * exactly this state. */
+static hp_bnd_com_cache_t g_com_dedup;
+static pthread_mutex_t g_com_dedup_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_com_dedup_on = -1;
+static _Atomic uint64_t g_com_dedup_skipped, g_com_dedup_forwarded;
+
+static int com_dedup_enabled(void)
+{
+    int v = atomic_load_explicit(&g_com_dedup_on, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("HP_COM_DEDUP");
+        v = !(e && *e && atoi(e) == 0);
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_com_dedup_on, &expected, v,
+                memory_order_relaxed, memory_order_relaxed))
+            w64_log("[com-dedup] redundant state setters %s (HP_COM_DEDUP=0 forwards every call)",
+                    v ? "on" : "off");
+        else
+            v = expected;
+    }
+    return v;
+}
+/* Normalise (x, y, z) = args 1..3 into the stored tuple. Returns
+ * 0 when this call shape must never skip (shader class instances
+ * present: contents behind the pointer can change). */
+static int com_dedup_tuple(int base, uint64_t x, uint64_t y, uint64_t z,
+                           uint64_t *a, uint64_t *b, uint64_t *c,
+                           uint32_t factor[4], const uint32_t **factor_out)
+{
+    *factor_out = NULL;
+    switch (base) {
+    case NK_DEDUP_1: *a = x; *b = 0; *c = 0; return 1;
+    case NK_DEDUP_2: *a = x; *b = y; *c = 0; return 1;
+    case NK_DEDUP_3: *a = x; *b = y; *c = z; return 1;
+    case NK_DEDUP_SHADER:
+        if (z != 0) return 0;   /* class instances: never skip */
+        *a = x; *b = 0; *c = 0; /* instances ptr ignored at count 0 */
+        return 1;
+    case NK_DEDUP_BLEND: {
+        *a = x; *b = z; *c = 0;
+        if (y) memcpy(factor, (const void *)(uintptr_t)y, 16);
+        else { uint32_t one = 0x3F800000u; /* NULL factor = {1,1,1,1} */
+               factor[0] = factor[1] = factor[2] = factor[3] = one; }
+        *factor_out = factor;
+        return 1;
+    }
+    default: return 0;
+    }
+}
+static int com_dedup_is_skip(int base, uint64_t fn, uint64_t self,
+                             uint64_t x, uint64_t y, uint64_t z)
+{
+    uint64_t a, b, c;
+    uint32_t factor[4];
+    const uint32_t *fp;
+    if (!com_dedup_tuple(base, x, y, z, &a, &b, &c, factor, &fp))
+        return 0;
+    if (!hp_bnd_com_hit(&g_com_dedup, self, fn, a, b, c, fp))
+        return 0;
+    uint64_t n = atomic_fetch_add_explicit(&g_com_dedup_skipped, 1,
+                                           memory_order_relaxed) + 1;
+    if ((n & 0xFFFFFu) == 0)
+        w64_log("[com-dedup] skipped %llu redundant setters, forwarded %llu (HP_COM_DEDUP=0 off)",
+                (unsigned long long)n,
+                (unsigned long long)atomic_load_explicit(
+                    &g_com_dedup_forwarded, memory_order_relaxed));
+    return 1;
+}
+static void com_dedup_record(int base, uint64_t fn, uint64_t self,
+                             uint64_t x, uint64_t y, uint64_t z)
+{
+    uint64_t a, b, c;
+    uint32_t factor[4];
+    const uint32_t *fp;
+    atomic_fetch_add_explicit(&g_com_dedup_forwarded, 1,
+                              memory_order_relaxed);
+    if (!com_dedup_tuple(base, x, y, z, &a, &b, &c, factor, &fp)) {
+        /* Unskippable shape (shader instances): poison the slot so
+         * a later count==0 call cannot hit the pre-instances state
+         * without forwarding once. */
+        a = x; b = ~0ull; c = z; fp = NULL;
+    }
+    pthread_mutex_lock(&g_com_dedup_mu);
+    hp_bnd_com_store(&g_com_dedup, self, fn, a, b, c, fp);
+    pthread_mutex_unlock(&g_com_dedup_mu);
+}
+static void com_dedup_invalidate_ctx(uint64_t self)
+{
+    pthread_mutex_lock(&g_com_dedup_mu);
+    hp_bnd_com_invalidate_ctx(&g_com_dedup, self);
+    pthread_mutex_unlock(&g_com_dedup_mu);
+}
+static void com_dedup_invalidate_obj(uint64_t obj)
+{
+    pthread_mutex_lock(&g_com_dedup_mu);
+    hp_bnd_com_invalidate_obj(&g_com_dedup, obj);
+    pthread_mutex_unlock(&g_com_dedup_mu);
+}
+static int com_dedup_base(int base)
+{
+    return base >= NK_DEDUP_1 && base <= NK_DEDUP_BLEND;
+}
+
 /* Zero-copy fast path for hot DXVK COM calls directly on SeCpu.r[16]/xmm[16]
  * (NK_REG4, NK_REG8, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD),
  * avoiding 768-byte SeCpu<->CPU + XMM copy on thousands of per-frame D3D11 calls. */
@@ -519,12 +649,27 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
     int base = HP_SL_KIND_BASE(kind);
     if (__builtin_expect(g_hp_superlog_enabled, 0) &&
         (base == NK_REG4 || base == NK_REG8 || base == NK_CLEAR_DSV ||
-         base == NK_SET_MINLOD || base == NK_GET_MINLOD))
+         base == NK_SET_MINLOD || base == NK_GET_MINLOD ||
+         (base >= NK_DEDUP_1 && base <= NK_RELEASE)))
         hp_sl_com_note(kind);
-    if (__builtin_expect(base == NK_REG4, 1)) {
+    if (__builtin_expect(base == NK_REG4 ||
+                         (base >= NK_DEDUP_1 && base <= NK_RELEASE), 1)) {
         if (__builtin_expect(g_w64_prof_enabled, 0))
             __atomic_fetch_add(&g_w64_com_calls, 1, __ATOMIC_RELAXED);
+        int dedup = com_dedup_base(base) && com_dedup_enabled();
+        if (dedup && com_dedup_is_skip(base, fn, r[1], r[2], r[8], r[9])) {
+            r[0] = 0;   /* void setter: rax is undefined for the guest */
+            r[4] += 8;
+            return 1;
+        }
         r[0] = ((ncall4_t)(uintptr_t)fn)(r[1], r[2], r[8], r[9]);
+        if (dedup)
+            com_dedup_record(base, fn, r[1], r[2], r[8], r[9]);
+        else if (base == NK_STATE_RESET && com_dedup_enabled())
+            com_dedup_invalidate_ctx(r[1]);
+        else if (base == NK_RELEASE && (uint32_t)r[0] == 0 &&
+                 com_dedup_enabled())
+            com_dedup_invalidate_obj(r[1]);
         r[4] += 8;
         return 1;
     }
@@ -579,8 +724,23 @@ void w64_native_call(CPU *c, uint64_t fn)
     if (__builtin_expect(g_hp_superlog_enabled, 0))
         hp_sl_com_note(kind);
     int base = HP_SL_KIND_BASE(kind);
-    if (__builtin_expect(base == NK_REG4, 1)) {
+    if (__builtin_expect(base == NK_REG4 ||
+                         (base >= NK_DEDUP_1 && base <= NK_RELEASE), 1)) {
+        int dedup = com_dedup_base(base) && com_dedup_enabled();
+        if (dedup && com_dedup_is_skip(base, fn, c->rcx, c->rdx,
+                                       c->r8, c->r9)) {
+            c->rax = 0;
+            c->rsp += 8;
+            return;
+        }
         c->rax = ((ncall4_t)(uintptr_t)fn)(c->rcx, c->rdx, c->r8, c->r9);
+        if (dedup)
+            com_dedup_record(base, fn, c->rcx, c->rdx, c->r8, c->r9);
+        else if (base == NK_STATE_RESET && com_dedup_enabled())
+            com_dedup_invalidate_ctx(c->rcx);
+        else if (base == NK_RELEASE && (uint32_t)c->rax == 0 &&
+                 com_dedup_enabled())
+            com_dedup_invalidate_obj(c->rcx);
         c->rsp += 8;
         return;
     }

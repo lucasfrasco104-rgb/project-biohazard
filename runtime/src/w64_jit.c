@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "w64.h"
 #include "hp_wave13.h"   /* wave13 item 6: NEON medium copy/fill */
+#include "hp_boundary.h" /* 10104: small copy/fill, exact sqrt */
 #include "hp_superlog.h" /* boundary counters (opt-in, perf_log) */
 #include "eh64.h"
 #include <math.h>
@@ -92,9 +93,11 @@ extern volatile int g_w64_paused __attribute__((weak));
 extern int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn);
 extern uint64_t w64_qpc(void);
 extern uint32_t w64_ucrt_rand_fast(void);
-extern void w64_cs_enter_fast(uint64_t cs);
+extern void w64_cs_enter_fast(uint64_t cs, uint64_t me);
 extern int w64_user32_peek_empty_fast(void);
-extern int w64_cs_tryenter_fast(uint64_t cs);
+extern int w64_cs_tryenter_fast(uint64_t cs, uint64_t me);
+extern int w64_srw_try_lock_x_fast(uint64_t p);
+extern int w64_srw_try_lock_s_fast(uint64_t p);
 extern uint64_t w64_fls_get_fast(uint32_t i);
 extern int w64_fls_set_fast(uint32_t i, uint64_t v);
 extern void w64_cs_leave_fast(uint64_t cs);
@@ -193,6 +196,26 @@ static inline void hp_w13_neon_note(uint64_t len)
                 (unsigned long long)ops, (unsigned long long)bytes);
 }
 
+/* 10104: TEB pointer cached in SeCpu.gs_base by sync_w64_to_se
+ * (set from w64_teb on every dispatch entry, nested callbacks
+ * included; nothing in the JIT writes gs_base). Reading the tid /
+ * TLS slots / last-error through it drops the cross-TU
+ * w64_thread_id()/w64_set_last_error() calls and the __thread
+ * w64_teb load from the hottest leaf imports. gs_base == 0 (never
+ * attached) falls back to the exact old helpers. The values are
+ * still read from the TEB itself, so guest gs: writes to TLS
+ * slots / last-error stay visible -- only the pointer is cached,
+ * never the contents. */
+static inline uint64_t se_teb(const SeCpu *sc)
+{
+    return sc->gs_base ? sc->gs_base : (uint64_t)(uintptr_t)w64_teb;
+}
+static inline uint64_t se_tid(const SeCpu *sc)
+{
+    uint64_t teb = se_teb(sc);
+    return teb ? rd64(teb + TEB_TID) : 0;
+}
+
 /* Zero-copy HLE fast path directly on SeCpu (skips ~800-byte SeCpu<->CPU sync for hot
  * CRT, libm, and lock-free sync calls that together represent ~40% of active CPU time). */
 static inline int se_hle_fast(SeCpu *sc, uint64_t target)
@@ -216,17 +239,13 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         uint64_t dst = sc->r[1], src = sc->r[2], len = sc->r[8];
         if (__builtin_expect(g_hp_superlog_enabled, 0))
             hp_sl_fast_mem_note(len);
+        /* 10104: <=16 B inlined inside hp_w13_memcpy_ex for every
+         * size (was: only 4/8/16 inlined here, other small sizes
+         * fell to a libc memcpy call); medium/large unchanged. */
         if (__builtin_expect(dst && src && len, 1)) {
-            uint8_t *d = (uint8_t *)(uintptr_t)dst;
-            const uint8_t *s = (const uint8_t *)(uintptr_t)src;
-            if (len <= 16) {
-                if (len == 16) { uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + 8, 8); memcpy(d, &a, 8); memcpy(d + 8, &b, 8); }
-                else if (len == 8) { uint64_t a; memcpy(&a, s, 8); memcpy(d, &a, 8); }
-                else if (len == 4) { uint32_t a; memcpy(&a, s, 4); memcpy(d, &a, 4); }
-                else memcpy(d, s, (size_t)len);
-            } else {
-                if (hp_w13_memcpy_ex(d, s, (size_t)len)) hp_w13_neon_note(len);
-            }
+            if (hp_w13_memcpy_ex((void *)(uintptr_t)dst,
+                                 (const void *)(uintptr_t)src, (size_t)len))
+                hp_w13_neon_note(len);
         }
         sc->r[0] = dst;
         break;
@@ -235,17 +254,14 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         uint64_t dst = sc->r[1], src = sc->r[2], len = sc->r[8];
         if (__builtin_expect(g_hp_superlog_enabled, 0))
             hp_sl_fast_mem_note(len);
+        /* 10104: small sizes inlined inside hp_w13_memmove_ex
+         * with load-all-first overlap semantics (the old
+         * dst-src>=len test also admitted dst<src overlap into a
+         * libc memcpy for sizes other than 4/8/16). */
         if (__builtin_expect(dst && src && len, 1)) {
-            uint8_t *d = (uint8_t *)(uintptr_t)dst;
-            const uint8_t *s = (const uint8_t *)(uintptr_t)src;
-            if (len <= 16 && (dst - src >= len)) {
-                if (len == 16) { uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + 8, 8); memcpy(d, &a, 8); memcpy(d + 8, &b, 8); }
-                else if (len == 8) { uint64_t a; memcpy(&a, s, 8); memcpy(d, &a, 8); }
-                else if (len == 4) { uint32_t a; memcpy(&a, s, 4); memcpy(d, &a, 4); }
-                else memcpy(d, s, (size_t)len);
-            } else {
-                if (hp_w13_memmove_ex(d, s, (size_t)len)) hp_w13_neon_note(len);
-            }
+            if (hp_w13_memmove_ex((void *)(uintptr_t)dst,
+                                  (const void *)(uintptr_t)src, (size_t)len))
+                hp_w13_neon_note(len);
         }
         sc->r[0] = dst;
         break;
@@ -254,9 +270,16 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         sc->r[0] = (uint32_t)(sc->r[8] ? memcmp((const void *)(uintptr_t)sc->r[1], (const void *)(uintptr_t)sc->r[2], (size_t)sc->r[8]) : 0);
         break;
     case W64_HLE_FAST_SQRTF: {
+        /* 10104: hardware fsqrt, IEEE correctly rounded, bit
+         * identical to libm sqrtf; drops the PLT call + errno
+         * branch. Guest errno/MXCSR were never written by the
+         * old path either (see hp_boundary.h). */
         float x; memcpy(&x, sc->xmm[0], 4);
-        float r = sqrtf(x);
-        memset(sc->xmm[0], 0, 16); memcpy(sc->xmm[0], &r, 4);
+        float r = hp_bnd_sqrtf_exact(x);
+        uint32_t bits; memcpy(&bits, &r, 4);
+        uint64_t lo = bits;
+        memcpy(sc->xmm[0], &lo, 8);
+        memset(sc->xmm[0] + 8, 0, 8);
         break;
     }
     case W64_HLE_FAST_POWF: {
@@ -313,7 +336,7 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         memset(sc->xmm[0], 0, 16); memcpy(sc->xmm[0], &r, 4);
         break;
     }
-    case W64_HLE_FAST_ENTER_CS:    w64_cs_enter_fast(sc->r[1]); break;
+    case W64_HLE_FAST_ENTER_CS:    w64_cs_enter_fast(sc->r[1], se_tid(sc)); break;
     case W64_HLE_FAST_LEAVE_CS:    w64_cs_leave_fast(sc->r[1]); break;
     case W64_HLE_FAST_ACQ_SRW_S:   w64_srw_lock_s_fast(sc->r[1]); break;
     case W64_HLE_FAST_REL_SRW_S:   w64_srw_unlock_s_fast(sc->r[1]); break;
@@ -342,13 +365,15 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         if (__builtin_expect(g_hp_superlog_enabled, 0))
             hp_sl_event_fast_note(HP_SL_EV_RELSEM);
         break;
-    case W64_HLE_FAST_GET_TID:     sc->r[0] = (uint32_t)w64_thread_id(); break;
+    case W64_HLE_FAST_GET_TID:     sc->r[0] = (uint32_t)se_tid(sc); break;
     case W64_HLE_FAST_GET_PID:     sc->r[0] = 0x100; break;
     case W64_HLE_FAST_GET_PROCESS: sc->r[0] = (uint64_t)-1; break;
     case W64_HLE_FAST_GET_THREAD:  sc->r[0] = (uint64_t)-2; break;
     case W64_HLE_FAST_FLS_GET:     sc->r[0] = w64_fls_get_fast((uint32_t)sc->r[1]); break;
     case W64_HLE_FAST_FLS_SET:     sc->r[0] = (uint64_t)w64_fls_set_fast((uint32_t)sc->r[1], sc->r[2]); break;
-    case W64_HLE_FAST_TRY_ENTER_CS: sc->r[0] = (uint64_t)w64_cs_tryenter_fast(sc->r[1]); break;
+    case W64_HLE_FAST_TRY_ENTER_CS: sc->r[0] = (uint64_t)w64_cs_tryenter_fast(sc->r[1], se_tid(sc)); break;
+    case W64_HLE_FAST_TRY_ACQ_SRW_X: sc->r[0] = (uint64_t)w64_srw_try_lock_x_fast(sc->r[1]); break;
+    case W64_HLE_FAST_TRY_ACQ_SRW_S: sc->r[0] = (uint64_t)w64_srw_try_lock_s_fast(sc->r[1]); break;
     case W64_HLE_FAST_PEEK_MSG:
         /* Empty queue only: any message/quit/timer/host-pump doubt
          * falls through to the full HLE dispatch (return 0). */
@@ -402,8 +427,9 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     }
     case W64_HLE_FAST_SQRT: {
         double x; memcpy(&x, sc->xmm[0], 8);
-        double r = sqrt(x);
-        memset(sc->xmm[0], 0, 16); memcpy(sc->xmm[0], &r, 8);
+        double r = hp_bnd_sqrt_exact(x);
+        memcpy(sc->xmm[0], &r, 8);
+        memset(sc->xmm[0] + 8, 0, 8);
         break;
     }
     case W64_HLE_FAST_SIN: {
@@ -420,8 +446,8 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     }
     case W64_HLE_FAST_TLS_GET: {
         uint32_t idx = (uint32_t)sc->r[1];
-        uint64_t teb = (uint64_t)(uintptr_t)w64_teb;
-        w64_set_last_error(0);
+        uint64_t teb = se_teb(sc);
+        if (teb) wr32(teb + TEB_LAST_ERROR, 0);
         if (idx < 64u) {
             sc->r[0] = rd64(teb + TEB_TLS_SLOTS + 8ull * idx);
         } else if (idx < 1088u) {
@@ -515,7 +541,7 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
     case W64_HLE_FAST_TLS_SET: {
         uint32_t idx = (uint32_t)sc->r[1];
         if (idx >= 1088u) { sc->r[0] = 0; break; }
-        uint64_t teb = (uint64_t)(uintptr_t)w64_teb;
+        uint64_t teb = se_teb(sc);
         if (idx < 64u) {
             wr64(teb + TEB_TLS_SLOTS + 8ull * idx, sc->r[2]);
         } else {
@@ -526,12 +552,16 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
         sc->r[0] = 1;
         break;
     }
-    case W64_HLE_FAST_GET_LAST_ERROR:
-        sc->r[0] = w64_teb ? rd32((uint64_t)(uintptr_t)w64_teb + TEB_LAST_ERROR) : 0;
+    case W64_HLE_FAST_GET_LAST_ERROR: {
+        uint64_t teb = se_teb(sc);
+        sc->r[0] = teb ? rd32(teb + TEB_LAST_ERROR) : 0;
         break;
-    case W64_HLE_FAST_SET_LAST_ERROR:
-        if (w64_teb) wr32((uint64_t)(uintptr_t)w64_teb + TEB_LAST_ERROR, (uint32_t)sc->r[1]);
+    }
+    case W64_HLE_FAST_SET_LAST_ERROR: {
+        uint64_t teb = se_teb(sc);
+        if (teb) wr32(teb + TEB_LAST_ERROR, (uint32_t)sc->r[1]);
         break;
+    }
     default: return 0;
     }
     sc->r[4] += 8;

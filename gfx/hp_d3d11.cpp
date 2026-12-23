@@ -110,6 +110,12 @@ extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID, void**);
 
 namespace {
 enum { NK_GENERIC = 1, NK_CLEAR_DSV, NK_SET_MINLOD, NK_GET_MINLOD, NK_PRESENT, NK_PRESENT1, NK_CREATE_SC, NK_CREATE_SC_HWND, NK_RESIZE_BUFFERS, NK_REG4, NK_REG8, NK_RESIZE_TARGET, NK_SET_FULLSCREEN, NK_DESC_FIRST = 16,
+       /* 10104 COM dedup kinds; mirror runtime/src/native_call.c.
+        * Only scalar/pointer setters whose whole state is the
+        * argument tuple; array setters stay NK_REG4/NK_REG8. */
+       NK_DEDUP_1 = 22, NK_DEDUP_2 = 23, NK_DEDUP_3 = 24,
+       NK_DEDUP_SHADER = 25, NK_DEDUP_BLEND = 26,
+       NK_STATE_RESET = 27, NK_RELEASE = 28,
        NK_TR_MAP = 40, NK_TR_UPD, NK_TR_UPD1, NK_TR_DI, NK_TR_D, NK_TR_DII, NK_TR_DIN, NK_TEX2D, NK_TEX1D, NK_TEX3D, NK_BUF };
 enum { D_ADAPTER, D_ADAPTER1, D_ADAPTER2, D_ADAPTER3, D_OUTPUT, D_OUTPUT1 };
 
@@ -625,53 +631,63 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         };
         if ((k = probe<ID3D11DeviceContext1>(self, fn, sl, (int)(sizeof sl / sizeof sl[0])))) return k;
     }
+    // 10104: redundant-setter dedup (native_call.c, HP_COM_DEDUP=0
+    // forwards everything). Scalar/pointer state only; shader
+    // setters skip only with zero class instances, blend factor
+    // is compared by content. ClearState/Execute/Finish forward
+    // and invalidate the context's dedup entries.
+    static const Slot ctx_dedup[] = {
+        { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_DEDUP_1 },
+        { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_DEDUP_1 },
+        { vidx(&ID3D11DeviceContext::RSSetState), NK_DEDUP_1 },
+        { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_DEDUP_2 },
+        { vidx(&ID3D11DeviceContext::SetPredication), NK_DEDUP_2 },
+        { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_DEDUP_3 },
+        { vidx(&ID3D11DeviceContext::VSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::PSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::GSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::HSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::DSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::CSSetShader), NK_DEDUP_SHADER },
+        { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_DEDUP_BLEND },
+        { vidx(&ID3D11DeviceContext::ClearState), NK_STATE_RESET },
+        { vidx(&ID3D11DeviceContext::ExecuteCommandList), NK_STATE_RESET },
+        { vidx(&ID3D11DeviceContext::FinishCommandList), NK_STATE_RESET },
+    };
+    if ((k = probe<ID3D11DeviceContext1>(self, fn, ctx_dedup, (int)(sizeof ctx_dedup / sizeof ctx_dedup[0])))) return k;
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)
     static const Slot ctx_fast[] = {
         { vidx(&ID3D11DeviceContext::VSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetShaderResources), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::PSSetShader), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetSamplers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::VSSetShader), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DrawIndexed), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Draw), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Unmap), NK_REG4 },
         { vidx(&ID3D11DeviceContext::PSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetInputLayout), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetIndexBuffer), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::GSSetShader), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::IASetPrimitiveTopology), NK_REG4 },
         { vidx(&ID3D11DeviceContext::VSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::VSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::OMSetRenderTargets), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::OMSetBlendState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::OMSetDepthStencilState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::RSSetState), NK_REG4 },
         { vidx(&ID3D11DeviceContext::RSSetViewports), NK_REG4 },
         { vidx(&ID3D11DeviceContext::RSSetScissorRects), NK_REG4 },
         { vidx(&ID3D11DeviceContext::ClearRenderTargetView), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyResource), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Dispatch), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Flush), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::CSSetShader), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GSSetSamplers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::HSSetShader), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::HSSetConstantBuffers), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::DSSetShader), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DSSetShaderResources), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DSSetSamplers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DSSetConstantBuffers), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DrawIndexedInstancedIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DrawInstancedIndirect), NK_REG4 },
         { vidx(&ID3D11DeviceContext::DispatchIndirect), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::FinishCommandList), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::ExecuteCommandList), NK_REG4 },
         { vidx(&ID3D11DeviceContext1::DiscardView), NK_REG4 },
         { vidx(&ID3D11DeviceContext1::DiscardResource), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Begin), NK_REG4 },
@@ -679,8 +695,6 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext::ClearUnorderedAccessViewUint), NK_REG4 },
         { vidx(&ID3D11DeviceContext::ClearUnorderedAccessViewFloat), NK_REG4 },
         { vidx(&ID3D11DeviceContext::GenerateMips), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::ClearState), NK_REG4 },
-        { vidx(&ID3D11DeviceContext::SetPredication), NK_REG4 },
         { vidx(&ID3D11DeviceContext::SOSetTargets), NK_REG4 },
         { vidx(&ID3D11DeviceContext::CopyStructureCount), NK_REG4 },
         { vidx(&ID3D11DeviceContext::Map), NK_REG8 },
@@ -702,11 +716,15 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext1::ClearView), NK_REG8 },
     };
     if ((k = probe<ID3D11DeviceContext1>(self, fn, ctx_fast, (int)(sizeof ctx_fast / sizeof ctx_fast[0])))) return k;
-    /* IUnknown methods (QueryInterface, AddRef, Release) on any D3D11/DXGI COM object: <=3 args */
+    /* IUnknown methods on any D3D11/DXGI COM object: <=3 args.
+     * Release (vt[2]) gets its own kind so native_call.c can
+     * invalidate COM dedup entries when the refcount reaches 0
+     * (ABA guard); QueryInterface/AddRef stay NK_REG4. */
     void** vt = *reinterpret_cast<void***>(self);
+    if (vt && reinterpret_cast<uint64_t>(vt[2]) == fn)
+        return NK_RELEASE;
     if (vt && (reinterpret_cast<uint64_t>(vt[0]) == fn ||
-               reinterpret_cast<uint64_t>(vt[1]) == fn ||
-               reinterpret_cast<uint64_t>(vt[2]) == fn))
+               reinterpret_cast<uint64_t>(vt[1]) == fn))
         return NK_REG4;
     return NK_GENERIC;
 }

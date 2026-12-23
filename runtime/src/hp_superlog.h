@@ -145,7 +145,7 @@ static inline int hp_sl_com_bucket(int kind)
     if (base >= 47 && base <= 49) return HP_SL_COM_SPECIAL;
     if (base == 5 || base == 6) return HP_SL_COM_PRESENT;
     if (base >= 16 && base <= 21) return HP_SL_COM_DESC;
-    if (base == 10) return HP_SL_COM_REG4;
+    if (base == 10 || (base >= 22 && base <= 28)) return HP_SL_COM_REG4; /* 22..28: 10104 dedup/reset/release, reg4-shaped */
     if (base == 11) return HP_SL_COM_REG8;
     if (base == 1) return HP_SL_COM_GENERIC;
     return HP_SL_COM_SPECIAL;

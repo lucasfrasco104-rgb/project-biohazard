@@ -1,0 +1,437 @@
+/*
+ * test_boundary.c - host harness for the 10104 safe boundary
+ * fast-paths: small memcpy/memmove/memset inline, exact hardware
+ * sqrtf/sqrt, TID/TLS classify + TEB contents, recursive
+ * CriticalSection, TryAcquireSRWLock fast kinds, symbol
+ * resolution cache (positive + negative + late registration),
+ * COM redundant-setter dedup cache, and the approximate-math
+ * rejection proof (bit-mismatch rate of an rsqrt approximation).
+ *
+ * Build & run (from repo root):
+ *   gcc -g -fsanitize=address,undefined -Iruntime/src \
+ *       -Iruntime/include tools/test_boundary.c \
+ *       -o /tmp/test_boundary -lpthread -lm
+ *   /tmp/test_boundary
+ *   HP_NEON_COPY=0 HP_SYM_CACHE=0 /tmp/test_boundary
+ * Both runs must pass (small copies are not NEON and must work
+ * with HP_NEON_COPY=0; HP_SYM_CACHE=0 restores the old scans
+ * with identical results).
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "w64.h"
+#include "hp_boundary.h"
+#include "hp_wave13.h"
+
+/* ---- host stubs for core.c/k32_sync.c externs ---- */
+uint64_t es3_eh_image_base;
+w64_module_t g_mods[W64_MAX_MODULES];
+int g_nmods;
+const w64_modspec_t w64_modspecs[1] = { { 0 } };
+const int w64_nmodspecs = 0;
+char w64_gamedir[1024] = ".";
+char w64_userdir[1024] = "./user";
+void w64_fonts_init(void) {}
+void w64_memreport_start(void) {}
+int w64_module_attach(w64_module_t *m) { (void)m; return 0; }
+w64_module_t *w64_module_by_va(uint64_t va) { (void)va; return NULL; }
+w64_module_t *w64_module_find(const char *name) { (void)name; return NULL; }
+w64_module_t *w64_module_by_base(uint64_t base) { (void)base; return NULL; }
+uint64_t w64_module_export(w64_module_t *m, const char *name)
+{ (void)m; (void)name; return 0; }
+int w64_modules_init(const char *gamedir) { (void)gamedir; return 0; }
+void w64_modules_thread_attach(CPU *c) { (void)c; }
+int w64_native_code(uint64_t va) { (void)va; return 0; }
+void w64_native_call(CPU *c, uint64_t fn) { (void)c; (void)fn; }
+int w64_reported_cpus(void) { return 8; }
+uint64_t w64_tls_array_new(void)
+{ return (uint64_t)(uintptr_t)calloc(1, 4096); }
+void w64_tls_array_free(uint64_t arr) { free((void *)(uintptr_t)arr); }
+void hp_guest_sample_start(void) {}
+void hp_guest_sample_unblock_self(void) {}
+void hp_superlog_start(void) {}
+void hp_cheats_init(void) {}
+void hp_scan_init(void) {}
+int hp_w9_telem_mult(void) { return 1; }
+int hp_wave4_frame_pressure(void) { return 0; }
+
+#include "../runtime/src/core.c"
+#include "../runtime/src/k32_sync.c"
+
+static uint64_t call_hle(void (*fn)(CPU *), uint64_t a0, uint64_t a1,
+                         uint64_t a2, uint64_t a3)
+{
+    static uint64_t stack[64];
+    CPU c;
+    memset(&c, 0, sizeof c);
+    stack[8] = 0xDEAD0000ull;
+    c.rsp = (uint64_t)(uintptr_t)&stack[8];
+    c.rcx = a0; c.rdx = a1; c.r8 = a2; c.r9 = a3;
+    fn(&c);
+    assert(c.rsp == (uint64_t)(uintptr_t)&stack[9]);
+    return c.rax;
+}
+
+/* ---------------- small copies/fills ---------------- */
+static void test_small_mem(void)
+{
+    uint8_t src[128], dst[128], ref[128];
+    for (int i = 0; i < 128; i++) src[i] = (uint8_t)(i * 37 + 11);
+    for (size_t n = 0; n <= 64; n++) {
+        for (int off = 0; off < 8; off++) {
+            memset(dst, 0xA5, sizeof dst);
+            memset(ref, 0xA5, sizeof ref);
+            memcpy(ref + off, src + off, n);
+            hp_w13_memcpy(dst + off, src + off, n);
+            assert(!memcmp(dst, ref, sizeof dst));
+            memset(dst, 0xA5, sizeof dst);
+            memset(ref, 0xA5, sizeof ref);
+            memset(ref + off, 0x3C, n);
+            hp_w13_memset(dst + off, 0x13C, n); /* value masked to byte */
+            assert(!memcmp(dst, ref, sizeof dst));
+        }
+    }
+    /* overlap: every shift, small and medium, vs memmove */
+    for (int shift = -32; shift <= 32; shift++) {
+        for (size_t n = 1; n <= 48; n++) {
+            uint8_t a[128], b[128];
+            for (int i = 0; i < 128; i++) a[i] = b[i] = (uint8_t)(i * 13 + 7);
+            memmove(b + 48 + shift, b + 48, n);
+            hp_w13_memmove(a + 48 + shift, a + 48, n);
+            assert(!memcmp(a, b, sizeof a));
+            for (int i = 0; i < 128; i++) a[i] = b[i] = (uint8_t)(i * 13 + 7);
+            memmove(b + 48 + shift, b + 48, n);
+            hp_w13_memcpy(a + 48 + shift, a + 48, n); /* overlap = memmove */
+            assert(!memcmp(a, b, sizeof a));
+        }
+    }
+    /* guard bytes: nothing outside [dst, dst+n) is touched */
+    for (size_t n = 1; n <= 16; n++) {
+        uint8_t buf[64];
+        memset(buf, 0xEE, sizeof buf);
+        hp_bnd_memset_small(buf + 24, 0x11, n);
+        for (int i = 0; i < 64; i++)
+            assert(buf[i] == (i >= 24 && i < 24 + (int)n ? 0x11 : 0xEE));
+        memset(buf, 0xEE, sizeof buf);
+        uint8_t s2[16];
+        memset(s2, 0x22, sizeof s2);
+        hp_bnd_memcpy_small(buf + 24, s2, n);
+        for (int i = 0; i < 64; i++)
+            assert(buf[i] == (i >= 24 && i < 24 + (int)n ? 0x22 : 0xEE));
+    }
+    assert(hp_bnd_memcpy_small(dst, src, 17) == 0);
+    assert(hp_bnd_memset_small(dst, 0, 17) == 0);
+    printf("small mem ok\n");
+}
+
+/* ---------------- exact sqrt + approx proof ---------------- */
+static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static uint64_t dbits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static uint64_t rng_state = 0x123456789abcdef0ull;
+static uint64_t rng(void)
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+static void test_sqrt_exact(void)
+{
+    const float specials[] = { 0.0f, -0.0f, 1.0f, 2.0f, 4.0f, 0.25f,
+        1e-45f, 1e-40f, 1e-30f, 1e30f, 3.4028235e38f, INFINITY,
+        -1.0f, -INFINITY, NAN };
+    for (size_t i = 0; i < sizeof specials / sizeof specials[0]; i++) {
+        float x = specials[i];
+        float a = hp_bnd_sqrtf_exact(x), b = sqrtf(x);
+        if (isnan(a) || isnan(b)) {
+            assert(isnan(a) && isnan(b));
+            assert(signbit(a) == signbit(b));
+        } else {
+            assert(fbits(a) == fbits(b));
+        }
+    }
+    long nan_payload_diff = 0;
+    for (int i = 0; i < 2000000; i++) {
+        uint32_t u = (uint32_t)rng();
+        float x; memcpy(&x, &u, 4);
+        float a = hp_bnd_sqrtf_exact(x), b = sqrtf(x);
+        if (isnan(a) || isnan(b)) {
+            assert(isnan(a) && isnan(b));
+            if (fbits(a) != fbits(b)) nan_payload_diff++;
+        } else {
+            assert(fbits(a) == fbits(b));
+        }
+        double xd; uint64_t ud = rng(); memcpy(&xd, &ud, 8);
+        double da = hp_bnd_sqrt_exact(xd), db = sqrt(xd);
+        if (isnan(da) || isnan(db)) assert(isnan(da) && isnan(db));
+        else assert(dbits(da) == dbits(db));
+    }
+    printf("sqrt exact ok (nan payload diffs vs libm: %ld)\n",
+           nan_payload_diff);
+
+    /* Approximate-math rejection proof: classic rsqrt bit hack +
+     * one Newton iteration, sqrt(x) ~= x * rsqrt(x). Count how
+     * often the result differs in bits from the exact sqrtf over
+     * positive finite floats. Anything but ~0 mismatches means
+     * guest-visible results change, so it stays out. */
+    long total = 0, mismatch = 0;
+    uint32_t max_ulp = 0;
+    for (int i = 0; i < 1000000; i++) {
+        uint32_t u = (uint32_t)rng() & 0x7F7FFFFFu; /* positive finite */
+        if (!u || ((u >> 23) & 0xFFu) == 0) continue; /* normals only: fair to the approx */
+        float x; memcpy(&x, &u, 4);
+        uint32_t iu = 0x5f3759dfu - (u >> 1);
+        float y; memcpy(&y, &iu, 4);
+        y = y * (1.5f - 0.5f * x * y * y);
+        float approx = x * y;
+        float exact = hp_bnd_sqrtf_exact(x);
+        total++;
+        if (fbits(approx) != fbits(exact)) {
+            mismatch++;
+            uint32_t d = fbits(approx) > fbits(exact)
+                       ? fbits(approx) - fbits(exact)
+                       : fbits(exact) - fbits(approx);
+            if (d > max_ulp) max_ulp = d;
+        }
+    }
+    printf("approx rsqrt sqrtf: %ld/%ld bit mismatches (%.1f%%), "
+           "max %u ulp -- rejected\n",
+           mismatch, total, 100.0 * (double)mismatch / (double)total,
+           max_ulp);
+    assert(mismatch > total / 2);
+}
+
+/* ---------------- CS recursive + SRW try ---------------- */
+static uint8_t g_cs[64];
+static void *cs_try_main(void *arg)
+{
+    (void)arg;
+    CPU *c = calloc(1, sizeof *c); /* detach frees it */
+    w64_thread_attach(c);
+    int ok = w64_cs_tryenter_fast((uint64_t)(uintptr_t)g_cs,
+                                  w64_thread_id());
+    if (ok) w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs);
+    w64_thread_detach();
+    return (void *)(uintptr_t)ok;
+}
+static void test_cs_srw(void)
+{
+    CPU *c = calloc(1, sizeof *c); /* detach frees it */
+    w64_thread_attach(c);
+    uint64_t me = w64_thread_id();
+    assert(me != 0);
+    assert(classify_hle_fast("GetCurrentThreadId") == W64_HLE_FAST_GET_TID);
+    assert(classify_hle_fast("TlsGetValue") == W64_HLE_FAST_TLS_GET);
+    assert(classify_hle_fast("TlsSetValue") == W64_HLE_FAST_TLS_SET);
+    /* TEB contents the bridge reads through gs_base */
+    assert(rd64((uint64_t)(uintptr_t)w64_teb + TEB_TID) == me);
+    uint32_t tls_idx = (uint32_t)call_hle(TlsAlloc_, 0, 0, 0, 0);
+    assert(tls_idx < 1088);
+    assert(call_hle(TlsSetValue_, tls_idx, 0x1122334455667788ull, 0, 0) == 1);
+    assert(call_hle(TlsGetValue_, tls_idx, 0, 0, 0) ==
+           0x1122334455667788ull);
+    assert(rd64((uint64_t)(uintptr_t)w64_teb + TEB_LAST_ERROR) == 0);
+
+    memset(g_cs, 0, sizeof g_cs);
+    call_hle(InitializeCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    for (int i = 1; i <= 3; i++) {
+        w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs, me);
+        assert(rd32((uint64_t)(uintptr_t)g_cs + 0xC) == (uint32_t)i);
+        assert(rd64((uint64_t)(uintptr_t)g_cs + 0x10) == me);
+    }
+    assert(w64_cs_tryenter_fast((uint64_t)(uintptr_t)g_cs, me) == 1);
+    assert(rd32((uint64_t)(uintptr_t)g_cs + 0xC) == 4);
+    /* another thread cannot try-enter while held */
+    pthread_t th;
+    assert(pthread_create(&th, NULL, cs_try_main, NULL) == 0);
+    void *res = NULL;
+    assert(pthread_join(th, &res) == 0);
+    assert((uintptr_t)res == 0);
+    for (int i = 0; i < 4; i++)
+        w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs);
+    assert(rd32((uint64_t)(uintptr_t)g_cs + 0xC) == 0);
+    assert(rd64((uint64_t)(uintptr_t)g_cs + 0x10) == 0);
+    /* now the other thread can take it */
+    assert(pthread_create(&th, NULL, cs_try_main, NULL) == 0);
+    assert(pthread_join(th, &res) == 0);
+    assert((uintptr_t)res == 1);
+    /* slow entry points agree */
+    call_hle(EnterCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    call_hle(EnterCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    assert(rd32((uint64_t)(uintptr_t)g_cs + 0xC) == 2);
+    call_hle(LeaveCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    call_hle(LeaveCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    assert(call_hle(TryEnterCriticalSection_,
+                    (uint64_t)(uintptr_t)g_cs, 0, 0, 0) == 1);
+    call_hle(LeaveCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    call_hle(DeleteCriticalSection_, (uint64_t)(uintptr_t)g_cs, 0, 0, 0);
+    printf("cs recursive ok\n");
+
+    /* SRW try fast kinds + semantics */
+    assert(classify_hle_fast("TryAcquireSRWLockExclusive") ==
+           W64_HLE_FAST_TRY_ACQ_SRW_X);
+    assert(classify_hle_fast("TryAcquireSRWLockShared") ==
+           W64_HLE_FAST_TRY_ACQ_SRW_S);
+    assert(classify_hle_fast("RtlTryAcquireSRWLockExclusive") ==
+           W64_HLE_FAST_TRY_ACQ_SRW_X);
+    assert(classify_hle_fast("RtlTryAcquireSRWLockShared") ==
+           W64_HLE_FAST_TRY_ACQ_SRW_S);
+    assert(classify_hle_fast("TryAcquireSRWLockExclusiveEx") ==
+           W64_HLE_FAST_NONE);
+    static uint64_t srw_slot;
+    srw_slot = 0;
+    uint64_t p = (uint64_t)(uintptr_t)&srw_slot;
+    assert(w64_srw_try_lock_x_fast(p) == 1);
+    assert(w64_srw_try_lock_x_fast(p) == 0); /* not recursive */
+    assert(w64_srw_try_lock_s_fast(p) == 0); /* writer held */
+    w64_srw_unlock_x_fast(p);
+    assert(w64_srw_try_lock_s_fast(p) == 1);
+    assert(w64_srw_try_lock_s_fast(p) == 1);
+    assert(w64_srw_try_lock_x_fast(p) == 0); /* readers held */
+    w64_srw_unlock_s_fast(p);
+    assert(w64_srw_try_lock_x_fast(p) == 0);
+    w64_srw_unlock_s_fast(p);
+    /* slow entry points share the helpers */
+    assert(call_hle(TryAcquireSRWLockExclusive_, p, 0, 0, 0) == 1);
+    assert(call_hle(TryAcquireSRWLockShared_, p, 0, 0, 0) == 0);
+    call_hle(ReleaseSRWLockExclusive_, p, 0, 0, 0);
+    assert(call_hle(TryAcquireSRWLockShared_, p, 0, 0, 0) == 1);
+    call_hle(ReleaseSRWLockShared_, p, 0, 0, 0);
+    printf("srw try ok\n");
+    w64_thread_detach();
+}
+
+/* ---------------- symbol cache ---------------- */
+static void fake_fn_a(CPU *c) { (void)c; }
+static void fake_fn_b(CPU *c) { (void)c; }
+static const w64_export_t fake_tab_a[] = {
+    { "KERNEL32.dll", "BoundaryFakeA", fake_fn_a },
+    { "api-ms-win-core-synch-l1-2-0.dll", "BoundaryFakeApi", fake_fn_b },
+    { 0 }
+};
+static const w64_export_t fake_tab_b[] = {
+    { "KERNEL32.dll", "BoundaryLateSymbol", fake_fn_b },
+    { 0 }
+};
+static void test_sym_cache(void)
+{
+    const char *e = getenv("HP_SYM_CACHE");
+    int cache_on = !(e && *e && atoi(e) == 0);
+    w64_register(fake_tab_a);
+    assert(w64_find("kernel32", "BoundaryFakeA") == fake_fn_a);
+    assert(w64_find("KERNEL32.DLL", "BoundaryFakeA") == fake_fn_a);
+    /* NULL dll (wildcard) vs present-but-empty dll ("" / ".dll",
+     * normalises to empty, matches no named dll): distinct cache
+     * keys, neither direction may poison the other. Empty first,
+     * then NULL must still find it... */
+    assert(w64_find("", "BoundaryFakeA") == NULL);
+    assert(w64_find(".dll", "BoundaryFakeA") == NULL);
+    assert(w64_find(NULL, "BoundaryFakeA") == fake_fn_a);
+    assert(w64_find("", "BoundaryFakeA") == NULL);
+    /* ...and NULL first, then empty must still miss. */
+    assert(w64_find(NULL, "BoundaryFakeApi") == fake_fn_b);
+    assert(w64_find("", "BoundaryFakeApi") == NULL);
+    assert(w64_find(".dll", "BoundaryFakeApi") == NULL);
+    assert(w64_hostfn_named(NULL, "BoundaryFakeApi") != 0);
+    assert(w64_hostfn_named("", "BoundaryFakeApi") == 0);
+    assert(w64_hostfn_named(".dll", "BoundaryFakeApi") == 0);
+    assert(w64_find("user32.dll", "BoundaryFakeA") == NULL);
+    assert(w64_find("api-ms-win-core-synch-l1-2-0.dll",
+                    "BoundaryFakeApi") == fake_fn_b);
+    /* api-ms fallback to kernel32 entries */
+    assert(w64_find("api-ms-win-core-file-l1-1-0.dll",
+                    "BoundaryFakeA") == fake_fn_a);
+    /* unknown: repeat probes, negative cache hits */
+    uint64_t neg0 = atomic_load(&g_sym_neg_hits);
+    for (int i = 0; i < 100; i++)
+        assert(w64_find("kernel32.dll", "BoundaryNoSuchSymbol") == NULL);
+    if (cache_on)
+        assert(atomic_load(&g_sym_neg_hits) > neg0);
+    /* hostfn_named: stable sentinel, unknown = 0 */
+    uint64_t s1 = w64_hostfn_named("kernel32.dll", "BoundaryFakeA");
+    uint64_t s2 = w64_hostfn_named("KERNEL32", "BoundaryFakeA");
+    assert(s1 != 0 && s1 == s2);
+    assert(W64_IS_SENTINEL(s1));
+    for (int i = 0; i < 100; i++)
+        assert(w64_hostfn_named("kernel32.dll",
+                                "BoundaryNoSuchSymbol") == 0);
+    /* late registration must defeat a cached negative */
+    assert(w64_find("kernel32.dll", "BoundaryLateSymbol") == NULL);
+    assert(w64_hostfn_named("kernel32.dll", "BoundaryLateSymbol") == 0);
+    w64_register(fake_tab_b);
+    assert(w64_find("kernel32.dll", "BoundaryLateSymbol") == fake_fn_b);
+    assert(w64_hostfn_named("kernel32.dll", "BoundaryLateSymbol") != 0);
+    printf("sym cache ok (cache %s, hits %llu neg %llu miss %llu)\n",
+           cache_on ? "on" : "off",
+           (unsigned long long)atomic_load(&g_sym_hits),
+           (unsigned long long)atomic_load(&g_sym_neg_hits),
+           (unsigned long long)atomic_load(&g_sym_misses));
+}
+
+/* ---------------- COM dedup cache ---------------- */
+static hp_bnd_com_cache_t g_test_cache;
+static pthread_mutex_t g_test_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *com_writer_main(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 200000; i++) {
+        uint64_t v = (i & 1) ? 2 : 1;
+        pthread_mutex_lock(&g_test_mu);
+        hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, v, v, 0, NULL);
+        pthread_mutex_unlock(&g_test_mu);
+    }
+    return NULL;
+}
+static void test_com_dedup(void)
+{
+    static hp_bnd_com_cache_t cache;
+    uint32_t factor[4] = { 0x3F800000u, 0x3F000000u, 0, 0 };
+    uint32_t factor2[4] = { 0x3F800000u, 0x3F000001u, 0, 0 };
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
+    hp_bnd_com_store(&cache, 0x1000, 0x2000, 7, 0, 0, NULL);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 8, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2008, 7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1008, 0x2000, 7, 0, 0, NULL));
+    /* blend factor compared by content */
+    hp_bnd_com_store(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor2));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFE, 0, factor));
+    /* invalidate by bound object (Release to zero / ABA) */
+    hp_bnd_com_invalidate_obj(&cache, 7);
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
+    /* invalidate by context (ClearState) */
+    hp_bnd_com_invalidate_ctx(&cache, 0x1000);
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
+    /* seqlock: readers never see a torn (1,2)/(2,1) tuple */
+    hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, 1, 1, 0, NULL);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, com_writer_main, NULL) == 0);
+    for (int i = 0; i < 200000; i++) {
+        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 1, 2, 0, NULL));
+        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 2, 1, 0, NULL));
+    }
+    assert(pthread_join(th, NULL) == 0);
+    printf("com dedup cache ok\n");
+}
+
+int main(void)
+{
+    test_small_mem();
+    test_sqrt_exact();
+    test_cs_srw();
+    test_sym_cache();
+    test_com_dedup();
+    printf("test_boundary PASS\n");
+    return 0;
+}

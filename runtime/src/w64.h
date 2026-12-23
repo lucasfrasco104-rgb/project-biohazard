@@ -134,6 +134,11 @@ enum {
     W64_HLE_FAST_SET_EVENT,     /* SetEvent / WSASetEvent */
     W64_HLE_FAST_RESET_EVENT,   /* ResetEvent / WSAResetEvent */
     W64_HLE_FAST_REL_SEM,       /* ReleaseSemaphore */
+    /* 10104: TryAcquireSRWLock* (+ Rtl* aliases), exact mirrors of
+     * the slow entry points via shared helpers in k32_sync.c;
+     * same always-on class as Acquire/ReleaseSRWLock* above. */
+    W64_HLE_FAST_TRY_ACQ_SRW_X,
+    W64_HLE_FAST_TRY_ACQ_SRW_S,
 };
 extern uint8_t g_w64_hle_fast[W64_SENT_SLOTS];
 void w64_reset_prof_slot(void);
