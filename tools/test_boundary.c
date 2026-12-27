@@ -753,6 +753,81 @@ static void test_cs_srw_contention(void)
     printf("cs/srw contention stress ok\n");
 }
 
+/* Mapa do peso (10112): wait-by-type counters. Run twice:
+ *   /tmp/test_boundary                    (telemetry OFF: all zero)
+ *   HP_SUPERLOG=1 /tmp/test_boundary      (ON: exact call counts,
+ *                                          1-in-64 sampled timing)
+ * Guest-visible returns must be identical in both modes. */
+static void test_waitmap(void)
+{
+    const char *e = getenv("HP_SUPERLOG");
+    int on = e && atoi(e) != 0;
+    hp_waitmap_t before, after;
+    hp_waitmap_snapshot(&before);
+
+    uint64_t ev = call_hle(CreateEventW_, 0, 1, 1, 0);
+    assert(ev);
+    for (int i = 0; i < 128; i++)
+        assert(call_hle(WaitForSingleObject_, ev, 0, 0, 0) == 0);
+    for (int i = 0; i < 64; i++)
+        call_hle(Sleep_, 1, 0, 0, 0);
+    static uint32_t woa_val = 7, woa_cmp = 9;
+    for (int i = 0; i < 64; i++)
+        assert(call_hle(WaitOnAddress_,
+                        (uint64_t)(uintptr_t)&woa_val,
+                        (uint64_t)(uintptr_t)&woa_cmp, 4, 0) == 1);
+    static uint8_t cv_mem[64] __attribute__((aligned(8)));
+    static uint8_t cs_mem[64] __attribute__((aligned(8)));
+    memset(cv_mem, 0, sizeof cv_mem);
+    memset(cs_mem, 0, sizeof cs_mem);
+    call_hle(InitializeConditionVariable_,
+             (uint64_t)(uintptr_t)cv_mem, 0, 0, 0);
+    call_hle(InitializeCriticalSection_,
+             (uint64_t)(uintptr_t)cs_mem, 0, 0, 0);
+    for (int i = 0; i < 64; i++) {
+        call_hle(EnterCriticalSection_,
+                 (uint64_t)(uintptr_t)cs_mem, 0, 0, 0);
+        assert(call_hle(SleepConditionVariableCS_,
+                        (uint64_t)(uintptr_t)cv_mem,
+                        (uint64_t)(uintptr_t)cs_mem, 1, 0) == 0);
+        call_hle(LeaveCriticalSection_,
+                 (uint64_t)(uintptr_t)cs_mem, 0, 0, 0);
+    }
+
+    hp_waitmap_snapshot(&after);
+    if (on) {
+        assert(after.calls[HP_WM_OBJ] - before.calls[HP_WM_OBJ] ==
+               128);
+        assert(after.sampled_n[HP_WM_OBJ] -
+                   before.sampled_n[HP_WM_OBJ] == 2);
+        assert(after.calls[HP_WM_SLEEP] -
+                   before.calls[HP_WM_SLEEP] == 64);
+        assert(after.sleep_req_ms - before.sleep_req_ms == 64);
+        assert(after.sampled_n[HP_WM_SLEEP] -
+                   before.sampled_n[HP_WM_SLEEP] == 1);
+        assert(after.sampled_ns[HP_WM_SLEEP] >
+               before.sampled_ns[HP_WM_SLEEP]);
+        assert(after.calls[HP_WM_WOA] - before.calls[HP_WM_WOA] ==
+               64);
+        assert(after.sampled_n[HP_WM_WOA] -
+                   before.sampled_n[HP_WM_WOA] == 1);
+        assert(after.calls[HP_WM_CONDVAR] -
+                   before.calls[HP_WM_CONDVAR] == 64);
+        assert(after.sampled_n[HP_WM_CONDVAR] -
+                   before.sampled_n[HP_WM_CONDVAR] == 1);
+        assert(after.sampled_ns[HP_WM_CONDVAR] >
+               before.sampled_ns[HP_WM_CONDVAR]);
+    } else {
+        for (int i = 0; i < HP_WM_N; i++) {
+            assert(after.calls[i] == before.calls[i]);
+            assert(after.sampled_n[i] == before.sampled_n[i]);
+            assert(after.sampled_ns[i] == before.sampled_ns[i]);
+        }
+        assert(after.sleep_req_ms == before.sleep_req_ms);
+    }
+    printf("waitmap ok (HP_SUPERLOG %s)\n", on ? "on" : "off");
+}
+
 int main(void)
 {
     test_small_mem();
@@ -763,6 +838,7 @@ int main(void)
     test_com_arr_dedup();
     test_com_dedup_integration();
     test_cs_srw_contention();
+    test_waitmap();
     printf("test_boundary PASS\n");
     return 0;
 }

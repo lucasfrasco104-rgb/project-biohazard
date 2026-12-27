@@ -815,6 +815,57 @@ int w64_guest_sample_tids(long *out, int cap);
  * them for the next window. Sampler thread only. */
 int w64_guest_sample_thread_stats(hp_gs_thread_stat_t *out, int cap);
 
+/* ---- mapa do peso (10112): last-window snapshot for the
+ * superlog summary block. The sampler thread publishes this at
+ * each window dump (plain struct copy under a mutex, once per
+ * 150 presents; the signal handler never touches it); the
+ * superlog thread reads it for the copyable MAPA_DO_PESO block.
+ * est_thread_ms = samples * period (one hit ~ one period of one
+ * thread; idle-skip/delivery loss make it approximate, labelled
+ * est_ in every dump). Session category totals are exact sample
+ * sums; per-function session totals are NOT kept (tables clear
+ * each window), so top[] is last-window only and labelled so. */
+#define HP_GS_MAP_TOP 10
+#define HP_GS_MAP_HOSTTOP 5
+typedef struct {
+    uint64_t addr;
+    uint32_t size;
+    uint64_t n;
+    uint64_t main_n;
+    double pct;       /* of all samples in the window */
+    double pct_guest; /* of guest-bucket samples */
+    double est_thread_ms;
+} hp_gs_map_top_t;
+typedef struct {
+    char sym[64];
+    char mod[48];
+    int cat; /* HP_GS2_* */
+    uint64_t n;
+    uint64_t main_n;
+    double pct;
+    double est_thread_ms;
+} hp_gs_map_hosttop_t;
+typedef struct {
+    int valid; /* 0 until the first window dump publishes */
+    uint64_t windows;
+    unsigned long frames;
+    double dt_ms;
+    double period_ms;
+    uint64_t samples;
+    uint64_t sent;
+    uint64_t skipped_idle;
+    double cat_pct[HP_GS2_NCAT]; /* v2 categories, last window */
+    uint64_t sess_samples;
+    uint64_t sess_bucket[HP_GS_NKIND]; /* v1 buckets, session sum */
+    int ntop;
+    hp_gs_map_top_t top[HP_GS_MAP_TOP];
+    int nhosttop;
+    hp_gs_map_hosttop_t hosttop[HP_GS_MAP_HOSTTOP];
+} hp_gs_map_t;
+
+/* Copy the last published snapshot. Returns 1 when valid. */
+int hp_gs_map_snapshot(hp_gs_map_t *out);
+
 /* hp_guest_sample.c entry: call once from w64_run_entry before the
  * guest entry runs. No-op unless HP_GUEST_SAMPLE=1 exactly. */
 void hp_guest_sample_start(void);

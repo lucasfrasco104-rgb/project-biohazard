@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "hp_superlog.h"
+#include "hp_guest_sample.h" /* hp_gs_map_t for the fake snapshot */
 
 /* ---- stubs for hp_superlog.c externs ---- */
 char w64_userdir[1024] = "/tmp";
@@ -108,6 +109,74 @@ void w64_jit_deep_stats(uint64_t out[9])
     out[8] = 900000;  /* direct calls */
 }
 
+/* Mapa do peso fake providers (weak in hp_superlog.c): known
+ * cumulative wait/memory/guest values so the waitmap/memcat
+ * lines and the MAPA_DO_PESO block have exact expected fields. */
+int hp_waitmap_snapshot(hp_waitmap_t *out)
+{
+    /* First call is the superlog thread's baseline snapshot:
+     * zeros there, full cumulative values at the window dump, so
+     * the asserted waitmap fields prove the window delta. */
+    static _Atomic int calls;
+    memset(out, 0, sizeof *out);
+    if (atomic_fetch_add_explicit(&calls, 1,
+                                  memory_order_relaxed) == 0)
+        return 1;
+    out->calls[HP_WM_OBJ] = 1500;
+    out->sampled_n[HP_WM_OBJ] = 10;
+    out->sampled_ns[HP_WM_OBJ] = 2000000; /* avg 200 us -> est 300 ms */
+    out->calls[HP_WM_CONDVAR] = 30;
+    out->calls[HP_WM_WOA] = 60;
+    out->calls[HP_WM_SLEEP] = 150;
+    out->sampled_n[HP_WM_SLEEP] = 3;
+    out->sampled_ns[HP_WM_SLEEP] = 3000000; /* avg 1 ms -> est 150 ms */
+    out->sleep_req_ms = 150;
+    out->lock_valid = 1;
+    out->lock_entries = 100000;
+    out->lock_contended = 1000;
+    out->lock_wait_ns = 45000000;  /* 45 ms */
+    out->lock_futex_ns = 30000000; /* 30 ms */
+    out->yield_paused = 3000;
+    out->yield_yielded = 1000;
+    out->yield_napped = 10;
+    return 1;
+}
+void hp_memmap_totals(hp_memmap_t *out)
+{
+    out->arena_bytes = 500ull << 20;
+    out->vmem_bytes = 700ull << 20;
+}
+int hp_gs_map_snapshot(hp_gs_map_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->valid = 1;
+    out->windows = 1;
+    out->frames = 150;
+    out->dt_ms = 15000;
+    out->period_ms = 1;
+    out->samples = 10000;
+    out->cat_pct[HP_GS2_GUEST] = 41.0;
+    out->cat_pct[HP_GS2_WAIT] = 28.0;
+    out->cat_pct[HP_GS2_RUNTIME] = 20.0;
+    out->ntop = 1;
+    out->top[0].addr = 0x1421b6a38ull;
+    out->top[0].size = 151;
+    out->top[0].n = 1000;
+    out->top[0].pct = 10.0;
+    out->top[0].pct_guest = 24.4;
+    out->top[0].est_thread_ms = 1000;
+    out->nhosttop = 1;
+    snprintf(out->hosttop[0].sym, sizeof out->hosttop[0].sym,
+             "sched_yield");
+    snprintf(out->hosttop[0].mod, sizeof out->hosttop[0].mod,
+             "libc.so");
+    out->hosttop[0].cat = HP_GS2_LIBC_OTHER;
+    out->hosttop[0].n = 2500;
+    out->hosttop[0].pct = 25.0;
+    out->hosttop[0].est_thread_ms = 2500;
+    return 1;
+}
+
 #include "../runtime/src/hp_superlog.c"
 
 static int log_contains(const char *needle)
@@ -184,6 +253,18 @@ static void test_pure(void)
     assert(hp_sl_parse_schedstat_slices("1000000 2000000 77", &slices) &&
            slices == 77);
     assert(!hp_sl_parse_schedstat_slices("1000000", &slices));
+    /* mapa do peso pure helpers */
+    assert(hp_sl_est_thread_ms(1000, 1.0) == 1000.0);
+    assert(hp_sl_est_thread_ms(0, 1.0) == 0.0);
+    assert(hp_sl_est_total_ms(1500, 10, 2000000) == 300.0);
+    assert(hp_sl_est_total_ms(1500, 0, 0) == -1.0);
+    assert(hp_sl_per_frame(300.0, 150) == 2.0);
+    assert(hp_sl_per_frame(-1.0, 150) == -1.0);
+    assert(hp_sl_per_frame(300.0, 0) == 0.0);
+    assert(hp_sl_growth_mb(100, 250) == 150);
+    assert(hp_sl_growth_mb(250, 100) == -150);
+    assert(hp_sl_growth_mb(-1, 100) == -999999);
+    assert(hp_sl_growth_mb(100, -1) == -999999);
     printf("pure ok\n");
 }
 
@@ -263,6 +344,29 @@ int main(void)
     assert(log_contains("[superlog] thermal status=2"));
     assert(log_contains("[superlog] role main n=1"));
     assert(log_contains("[superlog] session windows=1 frames=150"));
+    /* mapa do peso: per-frame/est fields + waitmap/memcat + block */
+    assert(log_contains("per_frame hle_fast=7 hle_slow=1"));
+    assert(log_contains("[superlog] com_per_frame draw=2.0"));
+    assert(log_contains("[superlog] memcat arena_mb=500 "
+                        "vmem_mb=700 d3d_live_mb=300"));
+    assert(log_contains("[superlog] waitmap lock_valid=1 "
+                        "lock_entries=100000 lock_contended=1000 "
+                        "lock_wait_ms=45.0"));
+    assert(log_contains("obj calls=1500 per_frame=10.00 "
+                        "est_wait_ms=300.0"));
+    assert(log_contains("[MAPA_DO_PESO_INICIO]"));
+    assert(log_contains("mapa fronteira_top_sessao1 SetEvent"));
+    assert(log_contains("mapa espera_lock janela entries=100000"));
+    assert(log_contains("mapa espera_janela obj(evento/sem/mutex/"
+                        "multi) calls=1500"));
+    assert(log_contains("mapa guest_ultima_janela frames=150"));
+    assert(log_contains("guest=41.0"));
+    assert(log_contains("mapa guest_top1 0x1421b6a38 size=151"));
+    assert(log_contains("est_thread_ms=1000"));
+    assert(log_contains("mapa host_top1 sched_yield"));
+    assert(log_contains("mapa memoria_crescimento_sessao_"
+                        "desde_1a_janela"));
+    assert(log_contains("[MAPA_DO_PESO_FIM]"));
     /* 10105/10106 batch flush proof (opt-in): fresh thread,
      * HP_SL_BATCH=1, 2048
      * notes must land exactly (two 1024 flushes) in the global

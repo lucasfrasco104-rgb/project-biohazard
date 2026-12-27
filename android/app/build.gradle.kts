@@ -84,8 +84,16 @@ android {
         // OFF; every 32nd tight sched_yield naps 100 us, isolated
         // yields never sleep). No default perf change. Local only
         // until the owner orders the upload. See PLANO_SEMANAS.md.
-        versionCode = 10111
-        versionName = "1.0.39-aot.1"
+        // 10112 = mapa do peso: wait-by-type measurement
+        // (obj/condvar/WaitOnAddress/sleep, 1-in-64 sampled;
+        // lock/yield reuse cs-stats/wave12 counters), boundary/
+        // COM/guest estimated thread-time per frame, memory
+        // growth by category, copyable MAPA_DO_PESO block per
+        // window. All behind the perf_log telemetry toggle,
+        // default OFF. No default perf change. Local only until
+        // the owner orders the upload. See MAPA_DO_PESO.md.
+        versionCode = 10112
+        versionName = "1.0.40-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

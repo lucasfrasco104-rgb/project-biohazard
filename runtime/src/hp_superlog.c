@@ -62,6 +62,16 @@ extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out,
 extern void w64_jit_deep_stats(uint64_t out[9]) __attribute__((weak));
 /* vk_driver.cpp (Android libmain only). */
 extern const char *re2GetDetectedGpu(void) __attribute__((weak));
+/* Mapa do peso (10112): cumulative wait/memory snapshots from
+ * k32_sync.c and the guest sampler's last-window snapshot. Weak
+ * so host harnesses without those TUs link and the block prints
+ * "indisponivel" instead of fake zeros. */
+extern int hp_waitmap_snapshot(hp_waitmap_t *out)
+    __attribute__((weak));
+extern void hp_memmap_totals(hp_memmap_t *out)
+    __attribute__((weak));
+extern int hp_gs_map_snapshot(hp_gs_map_t *out)
+    __attribute__((weak));
 
 #define SL_WINDOW_FRAMES 150ul
 #define SL_WINDOW_MAX_NS 30000000000ull
@@ -73,6 +83,31 @@ static uint64_t g_win_index;
 static uint64_t g_sess_frames, g_sess_dt_ns, g_sess_boundary,
     g_sess_com, g_sess_jit_compiles;
 static double g_worst_full_fps = -1.0;
+static uint64_t g_worst_full_win;
+
+/* Mapa do peso session accumulators (dump thread only, touched
+ * only while the superlog is on; BSS stays untouched when off).
+ * Per-slot session totals make the session top-import list exact
+ * instead of merged from window tops. */
+static uint64_t g_sess_bcat[HP_SL_B_N], g_sess_bcat_sn[HP_SL_B_N],
+    g_sess_bcat_sns[HP_SL_B_N];
+static uint64_t g_sess_com_bucket[HP_SL_COM_N];
+static uint64_t g_sess_slot[HP_SL_HLE_SLOTS];
+static uint64_t g_sess_slot_sn[HP_SL_HLE_SLOTS];
+static uint64_t g_sess_slot_sns[HP_SL_HLE_SLOTS];
+static uint64_t g_sess_fast_mem_bytes;
+/* Wait snapshot diffing: previous window + validity. */
+static hp_waitmap_t g_prev_wait;
+static int g_prev_wait_valid;
+/* Memory gauges: previous window, first window (growth base) and
+ * peaks. -1 = invalid/not yet seen. */
+typedef struct {
+    int64_t rss_mb, swap_mb, avail_mb, d3d_live_mb, arena_mb,
+        vmem_mb, jit_cache_mb;
+} sl_mem_t;
+static sl_mem_t g_prev_mem = { -1, -1, -1, -1, -1, -1, -1 };
+static sl_mem_t g_first_mem = { -1, -1, -1, -1, -1, -1, -1 };
+static int64_t g_peak_rss_mb = -1, g_peak_d3d_mb = -1;
 
 /* Previous cumulative snapshots (dump thread only). */
 static int g_prev_valid;
@@ -412,6 +447,308 @@ static double sampled_avg_us(uint64_t ns, uint64_t n)
     return n ? (double)ns / (double)n / 1000.0 : -1.0;
 }
 
+/* ---- mapa do peso: copyable summary block (10112) ----
+ * One delimited plain-text block per window (plus once at clean
+ * exit), so the last block in an exported log is the whole map:
+ * session + last window, boundary by category/import with
+ * estimated thread-time, COM per frame, wait by type, guest/host
+ * hot functions with estimated time, memory growth by category.
+ * Emitted every window because a killed phone session never runs
+ * atexit; copy the block of the heavy stretch (lowest fps). All
+ * est_ values are estimates (sampled averages / sampler hits),
+ * thread-ms sums parallel waits and is NOT wall frame ms. */
+typedef struct {
+    uint64_t win, frames;
+    double dt_ms, fps;
+    uint64_t bcat[HP_SL_B_N], bcat_sn[HP_SL_B_N],
+        bcat_sns[HP_SL_B_N];
+    uint64_t com_bucket[HP_SL_COM_N];
+    int wait_ok;          /* snapshot provider present */
+    int wait_delta_valid; /* previous snapshot exists */
+    hp_waitmap_t wait_now, wait_delta;
+    sl_mem_t mem;
+    int64_t jit_compiles; /* window delta, -1 invalid */
+    double jit_compile_ms;
+    int64_t l1_hit, l1_miss, l1_slow;
+} sl_map_block_t;
+static sl_map_block_t g_last_block;
+static int g_last_block_valid;
+
+static uint64_t clamp_delta(uint64_t prev, uint64_t now)
+{
+    return now >= prev ? now - prev : 0;
+}
+
+static void dump_map_block(const sl_map_block_t *b, int final)
+{
+    static const char *const bcat_names[HP_SL_B_N] = {
+        "hle_fast", "hle_slow", "com_fast", "slow"
+    };
+    static const char *const com_names[HP_SL_COM_N] = {
+        "generic", "reg4", "reg8", "draw", "dispatch", "map",
+        "unmap", "update", "copy", "flush", "present", "desc",
+        "special"
+    };
+    static const char *const wm_names[HP_WM_N] = {
+        "obj(evento/sem/mutex/multi)", "condvar", "waitonaddress",
+        "sleep"
+    };
+    static const char *const gs2_names[HP_GS2_NCAT] = {
+        "guest", "dxvk", "driver", "runtime", "wait", "libc_work",
+        "libc_lock", "libc_other", "other", "no_index"
+    };
+    w64_log("[MAPA_DO_PESO_INICIO] copie daqui ate "
+            "MAPA_DO_PESO_FIM e cole para a Pipa/outra IA "
+            "(bloco da janela pesada = menor fps)%s",
+            final ? " [final: ultima janela completa]" : "");
+    w64_log("mapa app=%s janela=%llu frames=%llu dt_ms=%.0f "
+            "fps=%.1f ms_por_frame_medio=%.1f "
+            "pior_janela_cheia_fps=%.1f (janela %llu) "
+            "p50_ms=ver_[stutter]",
+            env_or("HP_APP_VERSION", "?"),
+            (unsigned long long)b->win,
+            (unsigned long long)b->frames, b->dt_ms, b->fps,
+            b->frames ? b->dt_ms / (double)b->frames : 0.0,
+            g_worst_full_fps,
+            (unsigned long long)g_worst_full_win);
+    w64_log("mapa sessao janelas=%llu frames=%llu fps_medio=%.1f "
+            "fronteira_total=%llu fronteira_por_frame=%.0f "
+            "com_total=%llu draws_por_frame_sessao=%.1f "
+            "jit_compiles_total=%llu",
+            (unsigned long long)g_win_index,
+            (unsigned long long)g_sess_frames,
+            g_sess_dt_ns ? (double)g_sess_frames * 1e9 /
+                               (double)g_sess_dt_ns
+                         : 0.0,
+            (unsigned long long)g_sess_boundary,
+            hp_sl_per_frame((double)g_sess_boundary, g_sess_frames),
+            (unsigned long long)g_sess_com,
+            hp_sl_per_frame(
+                (double)g_sess_com_bucket[HP_SL_COM_DRAW],
+                g_sess_frames),
+            (unsigned long long)g_sess_jit_compiles);
+    for (int i = 0; i < HP_SL_B_N; i++) {
+        double est = hp_sl_est_total_ms(b->bcat[i], b->bcat_sn[i],
+                                        b->bcat_sns[i]);
+        double sess_est = hp_sl_est_total_ms(
+            g_sess_bcat[i], g_sess_bcat_sn[i], g_sess_bcat_sns[i]);
+        w64_log("mapa fronteira_janela %s n=%llu por_frame=%.0f "
+                "amostrado_avg_us=%.2f est_thread_ms=%.0f "
+                "est_thread_ms_por_frame=%.3f | sessao n=%llu "
+                "est_thread_ms=%.0f",
+                bcat_names[i], (unsigned long long)b->bcat[i],
+                hp_sl_per_frame((double)b->bcat[i], b->frames),
+                sampled_avg_us(b->bcat_sns[i], b->bcat_sn[i]), est,
+                hp_sl_per_frame(est, b->frames),
+                (unsigned long long)g_sess_bcat[i], sess_est);
+    }
+    /* Session top-5 imports, exact from g_sess_slot (window
+     * top-12 with per-frame/est is in the [superlog] hletop
+     * lines of the same window). */
+    {
+        uint32_t top_slot[5] = { 0 };
+        uint64_t top_n[5] = { 0 };
+        for (uint32_t s = 0; s < HP_SL_HLE_SLOTS; s++) {
+            uint64_t n = g_sess_slot[s];
+            if (!n)
+                continue;
+            for (int k = 0; k < 5; k++)
+                if (n > top_n[k]) {
+                    memmove(&top_slot[k + 1], &top_slot[k],
+                            (size_t)(4 - k) * sizeof top_slot[0]);
+                    memmove(&top_n[k + 1], &top_n[k],
+                            (size_t)(4 - k) * sizeof top_n[0]);
+                    top_slot[k] = s;
+                    top_n[k] = n;
+                    break;
+                }
+        }
+        for (int k = 0; k < 5 && top_n[k]; k++) {
+            const char *name =
+                w64_hostfn_name(HLE_SENTINEL(top_slot[k]));
+            double est = hp_sl_est_total_ms(
+                top_n[k], g_sess_slot_sn[top_slot[k]],
+                g_sess_slot_sns[top_slot[k]]);
+            w64_log("mapa fronteira_top_sessao%d %s n=%llu "
+                    "por_frame_sessao=%.0f amostrado_avg_us=%.2f "
+                    "est_thread_ms=%.0f est_ms_por_frame=%.3f",
+                    k + 1, name ? name : "?",
+                    (unsigned long long)top_n[k],
+                    hp_sl_per_frame((double)top_n[k], g_sess_frames),
+                    sampled_avg_us(g_sess_slot_sns[top_slot[k]],
+                                   g_sess_slot_sn[top_slot[k]]),
+                    est, hp_sl_per_frame(est, g_sess_frames));
+        }
+    }
+    {
+        char buf[1024];
+        size_t off = 0;
+        off += (size_t)snprintf(buf + off, sizeof buf - off,
+                                "mapa com_janela_por_frame");
+        for (int i = 0; i < HP_SL_COM_N && off < sizeof buf - 64; i++)
+            off += (size_t)snprintf(
+                buf + off, sizeof buf - off, " %s=%.1f",
+                com_names[i],
+                hp_sl_per_frame((double)b->com_bucket[i], b->frames));
+        w64_log("%s", buf);
+    }
+    if (!b->wait_ok) {
+        w64_log("mapa espera=indisponivel_neste_build");
+    } else {
+        const hp_waitmap_t *d = &b->wait_delta;
+        const hp_waitmap_t *w = &b->wait_now;
+        if (w->lock_valid)
+            w64_log("mapa espera_lock janela entries=%llu "
+                    "contended=%llu wait_thread_ms=%.1f "
+                    "wait_ms_por_frame=%.3f futex_ms=%.1f | "
+                    "sessao entries=%llu contended=%llu "
+                    "wait_thread_ms=%.1f futex_ms=%.1f "
+                    "(cs-stats; thread-ms soma esperas paralelas)",
+                    (unsigned long long)d->lock_entries,
+                    (unsigned long long)d->lock_contended,
+                    (double)d->lock_wait_ns / 1e6,
+                    hp_sl_per_frame((double)d->lock_wait_ns / 1e6,
+                                    b->frames),
+                    (double)d->lock_futex_ns / 1e6,
+                    (unsigned long long)w->lock_entries,
+                    (unsigned long long)w->lock_contended,
+                    (double)w->lock_wait_ns / 1e6,
+                    (double)w->lock_futex_ns / 1e6);
+        else
+            w64_log("mapa espera_lock=sem_cs_stats "
+                    "(HP_CS_STATS desligado; ligue Log de "
+                    "telemetria)");
+        for (int i = 0; i < HP_WM_N; i++) {
+            double est = hp_sl_est_total_ms(d->calls[i],
+                                            d->sampled_n[i],
+                                            d->sampled_ns[i]);
+            double sess_est = hp_sl_est_total_ms(
+                w->calls[i], w->sampled_n[i], w->sampled_ns[i]);
+            w64_log("mapa espera_janela %s calls=%llu "
+                    "por_frame=%.2f amostrado_avg_us=%.1f "
+                    "est_wait_thread_ms=%.1f "
+                    "est_wait_ms_por_frame=%.3f | sessao calls=%llu "
+                    "est_wait_thread_ms=%.1f%s",
+                    wm_names[i], (unsigned long long)d->calls[i],
+                    hp_sl_per_frame((double)d->calls[i], b->frames),
+                    sampled_avg_us(d->sampled_ns[i],
+                                   d->sampled_n[i]),
+                    est, hp_sl_per_frame(est, b->frames),
+                    (unsigned long long)w->calls[i], sess_est,
+                    i == HP_WM_SLEEP ? " (req_ms na linha abaixo)"
+                                     : "");
+        }
+        w64_log("mapa espera_sono_yield janela sleep_req_ms=%llu "
+                "sleep_inf_calls_sessao=%llu yield_paused=%llu "
+                "yield_yielded=%llu yield_napped=%llu | sessao "
+                "sleep_req_ms=%llu yield_paused=%llu "
+                "yield_yielded=%llu yield_napped=%llu",
+                (unsigned long long)d->sleep_req_ms,
+                (unsigned long long)w->sleep_inf_calls,
+                (unsigned long long)d->yield_paused,
+                (unsigned long long)d->yield_yielded,
+                (unsigned long long)d->yield_napped,
+                (unsigned long long)w->sleep_req_ms,
+                (unsigned long long)w->yield_paused,
+                (unsigned long long)w->yield_yielded,
+                (unsigned long long)w->yield_napped);
+    }
+    {
+        hp_gs_map_t gs;
+        if (hp_gs_map_snapshot && hp_gs_map_snapshot(&gs)) {
+            char buf[1024];
+            size_t off = 0;
+            off += (size_t)snprintf(
+                buf + off, sizeof buf - off,
+                "mapa guest_ultima_janela frames=%lu dt_ms=%.0f "
+                "samples=%llu periodo_ms=%.0f categorias_pct",
+                gs.frames, gs.dt_ms,
+                (unsigned long long)gs.samples, gs.period_ms);
+            for (int i = 0; i < HP_GS2_NCAT && off < sizeof buf - 64;
+                 i++)
+                off += (size_t)snprintf(buf + off, sizeof buf - off,
+                                        " %s=%.1f", gs2_names[i],
+                                        gs.cat_pct[i]);
+            w64_log("%s", buf);
+            for (int k = 0; k < gs.ntop && k < 5; k++) {
+                const hp_gs_map_top_t *t = &gs.top[k];
+                w64_log("mapa guest_top%d %#llx size=%u n=%llu "
+                        "pct=%.2f pct_guest=%.2f main_n=%llu "
+                        "est_thread_ms=%.0f "
+                        "est_ms_por_frame=%.3f",
+                        k + 1, (unsigned long long)t->addr, t->size,
+                        (unsigned long long)t->n, t->pct,
+                        t->pct_guest, (unsigned long long)t->main_n,
+                        t->est_thread_ms,
+                        gs.frames ? t->est_thread_ms /
+                                        (double)gs.frames
+                                  : 0.0);
+            }
+            for (int k = 0; k < gs.nhosttop && k < HP_GS_MAP_HOSTTOP;
+                 k++) {
+                const hp_gs_map_hosttop_t *h = &gs.hosttop[k];
+                w64_log("mapa host_top%d %s mod=%s cat=%s n=%llu "
+                        "pct=%.2f main_n=%llu est_thread_ms=%.0f "
+                        "est_ms_por_frame=%.3f",
+                        k + 1, h->sym, h->mod,
+                        (h->cat >= 0 && h->cat < HP_GS2_NCAT)
+                            ? gs2_names[h->cat]
+                            : "?",
+                        (unsigned long long)h->n, h->pct,
+                        (unsigned long long)h->main_n,
+                        h->est_thread_ms,
+                        gs.frames ? h->est_thread_ms /
+                                        (double)gs.frames
+                                  : 0.0);
+            }
+        } else {
+            w64_log("mapa guest=sem_janela_do_sampler_ainda "
+                    "(HP_GUEST_SAMPLE; detalhe em [guest-sample])");
+        }
+    }
+    w64_log("mapa memoria rss_mb=%lld swap_mb=%lld "
+            "mem_avail_mb=%lld d3d_live_mb=%lld arena_mb=%lld "
+            "vmem_mb=%lld jit_cache_mb=%lld pico_rss_mb=%lld "
+            "pico_d3d_mb=%lld (categorias se sobrepoem, nao somar)",
+            (long long)b->mem.rss_mb, (long long)b->mem.swap_mb,
+            (long long)b->mem.avail_mb,
+            (long long)b->mem.d3d_live_mb,
+            (long long)b->mem.arena_mb, (long long)b->mem.vmem_mb,
+            (long long)b->mem.jit_cache_mb,
+            (long long)g_peak_rss_mb, (long long)g_peak_d3d_mb);
+    w64_log("mapa memoria_crescimento_sessao_desde_1a_janela "
+            "d_rss_mb=%lld d_swap_mb=%lld d_avail_mb=%lld "
+            "d_d3d_live_mb=%lld d_arena_mb=%lld d_vmem_mb=%lld "
+            "d_jit_cache_mb=%lld",
+            (long long)hp_sl_growth_mb(g_first_mem.rss_mb,
+                                       b->mem.rss_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.swap_mb,
+                                       b->mem.swap_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.avail_mb,
+                                       b->mem.avail_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.d3d_live_mb,
+                                       b->mem.d3d_live_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.arena_mb,
+                                       b->mem.arena_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.vmem_mb,
+                                       b->mem.vmem_mb),
+            (long long)hp_sl_growth_mb(g_first_mem.jit_cache_mb,
+                                       b->mem.jit_cache_mb));
+    w64_log("mapa jit_janela compiles=%lld compile_ms=%.1f "
+            "l1_hit=%lld l1_miss=%lld l1_slow=%lld",
+            (long long)b->jit_compiles, b->jit_compile_ms,
+            (long long)b->l1_hit, (long long)b->l1_miss,
+            (long long)b->l1_slow);
+    w64_log("mapa leitura: est_=estimativa por amostragem "
+            "(fronteira/espera 1/1024 ou 1/64; guest 1 amostra "
+            "~1 periodo de 1 thread); thread-ms soma threads em "
+            "paralelo, nao e ms de parede do frame; fps com "
+            "telemetria ligada nao compara com desligada; "
+            "detalhe em [superlog]/[guest-sample]/[cs-stats]/"
+            "[stutter] da mesma janela");
+    w64_log("[MAPA_DO_PESO_FIM]");
+}
+
 static void dump_window(unsigned long presents_from,
                         unsigned long presents_to, uint64_t dt_ns)
 {
@@ -423,8 +760,10 @@ static void dump_window(unsigned long presents_from,
     g_sess_frames += frames;
     g_sess_dt_ns += dt_ns;
     if (frames >= SL_WINDOW_FRAMES &&
-        (g_worst_full_fps < 0 || fps < g_worst_full_fps))
+        (g_worst_full_fps < 0 || fps < g_worst_full_fps)) {
         g_worst_full_fps = fps;
+        g_worst_full_win = g_win_index;
+    }
     w64_log("[superlog] win=%llu presents=%lu..%lu frames=%llu "
             "dt_ms=%.0f fps=%.1f (p50/hist=[stutter] shares="
             "[spike-prof] cats=[guest-sample] frame=[superlog] "
@@ -446,6 +785,11 @@ static void dump_window(unsigned long presents_from,
         btot += b[i];
     }
     g_sess_boundary += btot;
+    for (int i = 0; i < HP_SL_B_N; i++) {
+        g_sess_bcat[i] += b[i];
+        g_sess_bcat_sn[i] += bn[i];
+        g_sess_bcat_sns[i] += bns[i];
+    }
     uint64_t mem_bytes = atomic_exchange_explicit(
         &g_hp_sl_fast_mem_bytes, 0, memory_order_relaxed);
     uint64_t ev_fast[HP_SL_EV_N];
@@ -457,7 +801,11 @@ static void dump_window(unsigned long presents_from,
             "per_frame=%.0f sampled_avg_us hle_fast=%.2f "
             "hle_slow=%.2f com_fast=%.2f slow=%.2f "
             "(1/1024 sampled, incl nested+waits) fast_mem_mb=%.2f "
-            "(fast memcpy/memmove/memset only)",
+            "(fast memcpy/memmove/memset only) "
+            "per_frame hle_fast=%.0f hle_slow=%.0f com_fast=%.0f "
+            "slow=%.0f est_thread_ms_per_frame hle_fast=%.3f "
+            "hle_slow=%.3f com_fast=%.3f slow=%.3f "
+            "(est from sampled avg, incl nested+waits)",
             (unsigned long long)btot,
             (unsigned long long)b[HP_SL_B_HLE_FAST],
             (unsigned long long)b[HP_SL_B_HLE_SLOW],
@@ -475,7 +823,31 @@ static void dump_window(unsigned long presents_from,
             sampled_avg_us(bns[HP_SL_B_COM_FAST],
                            bn[HP_SL_B_COM_FAST]),
             sampled_avg_us(bns[HP_SL_B_SLOW], bn[HP_SL_B_SLOW]),
-            (double)mem_bytes / 1048576.0);
+            (double)mem_bytes / 1048576.0,
+            hp_sl_per_frame((double)b[HP_SL_B_HLE_FAST], frames),
+            hp_sl_per_frame((double)b[HP_SL_B_HLE_SLOW], frames),
+            hp_sl_per_frame((double)b[HP_SL_B_COM_FAST], frames),
+            hp_sl_per_frame((double)b[HP_SL_B_SLOW], frames),
+            hp_sl_per_frame(hp_sl_est_total_ms(
+                                b[HP_SL_B_HLE_FAST],
+                                bn[HP_SL_B_HLE_FAST],
+                                bns[HP_SL_B_HLE_FAST]),
+                            frames),
+            hp_sl_per_frame(hp_sl_est_total_ms(
+                                b[HP_SL_B_HLE_SLOW],
+                                bn[HP_SL_B_HLE_SLOW],
+                                bns[HP_SL_B_HLE_SLOW]),
+                            frames),
+            hp_sl_per_frame(hp_sl_est_total_ms(
+                                b[HP_SL_B_COM_FAST],
+                                bn[HP_SL_B_COM_FAST],
+                                bns[HP_SL_B_COM_FAST]),
+                            frames),
+            hp_sl_per_frame(hp_sl_est_total_ms(b[HP_SL_B_SLOW],
+                                               bn[HP_SL_B_SLOW],
+                                               bns[HP_SL_B_SLOW]),
+                            frames));
+    g_sess_fast_mem_bytes += mem_bytes;
 
     enum { TOP = 12 };
     uint32_t top_slot[TOP] = { 0 };
@@ -491,6 +863,9 @@ static void dump_window(unsigned long presents_from,
             &g_hp_sl_hle_slot_sampled_ns[s], 0, memory_order_relaxed);
         if (!n)
             continue;
+        g_sess_slot[s] += n;
+        g_sess_slot_sn[s] += sn;
+        g_sess_slot_sns[s] += sns;
         const char *name = w64_hostfn_name(HLE_SENTINEL(s));
         if (name) {
             if (!strcmp(name, "SetEvent") ||
@@ -522,13 +897,18 @@ static void dump_window(unsigned long presents_from,
     }
     for (int k = 0; k < TOP && top_n[k]; k++) {
         const char *name = w64_hostfn_name(HLE_SENTINEL(top_slot[k]));
+        double est_ms = hp_sl_est_total_ms(top_n[k], top_sn[k],
+                                           top_sns[k]);
         w64_log("[superlog] hletop%02d name=%s n=%llu "
                 "pct_boundary=%.2f sampled_n=%llu "
-                "sampled_avg_us=%.2f",
+                "sampled_avg_us=%.2f per_frame=%.1f "
+                "est_thread_ms=%.1f est_ms_per_frame=%.3f",
                 k + 1, name ? name : "?", (unsigned long long)top_n[k],
                 btot ? 100.0 * (double)top_n[k] / (double)btot : 0.0,
                 (unsigned long long)top_sn[k],
-                sampled_avg_us(top_sns[k], top_sn[k]));
+                sampled_avg_us(top_sns[k], top_sn[k]),
+                hp_sl_per_frame((double)top_n[k], frames), est_ms,
+                hp_sl_per_frame(est_ms, frames));
     }
     /* Fast vs slow proof for the HLE-extra event/semaphore paths:
      * slow is derived (slot total - fast), never counted on the
@@ -562,6 +942,8 @@ static void dump_window(unsigned long presents_from,
         comtot += com[i];
     }
     g_sess_com += comtot;
+    for (int i = 0; i < HP_SL_COM_N; i++)
+        g_sess_com_bucket[i] += com[i];
     w64_log("[superlog] com total=%llu draw=%llu dispatch=%llu "
             "map=%llu unmap=%llu update=%llu copy=%llu flush=%llu "
             "reg4=%llu reg8=%llu generic=%llu present=%llu desc=%llu "
@@ -583,6 +965,23 @@ static void dump_window(unsigned long presents_from,
             frames ? (double)com[HP_SL_COM_DRAW] / (double)frames
                    : 0.0,
             frames ? (double)comtot / (double)frames : 0.0);
+    w64_log("[superlog] com_per_frame draw=%.1f dispatch=%.1f "
+            "map=%.1f unmap=%.1f update=%.1f copy=%.1f flush=%.1f "
+            "reg4=%.1f reg8=%.1f generic=%.1f present=%.1f "
+            "desc=%.1f special=%.1f",
+            hp_sl_per_frame((double)com[HP_SL_COM_DRAW], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_DISPATCH], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_MAP], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_UNMAP], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_UPDATE], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_COPY], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_FLUSH], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_REG4], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_REG8], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_GENERIC], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_PRESENT], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_DESC], frames),
+            hp_sl_per_frame((double)com[HP_SL_COM_SPECIAL], frames));
 
     /* JIT: deltas of the cumulative counters lib.rs already keeps
      * (deep[6]/deep[7] = compiles/compile_us all paths). */
@@ -604,6 +1003,13 @@ static void dump_window(unsigned long presents_from,
     uint64_t cache_bytes = 0;
     int cache_files = 0;
     jit_cache_size(&cache_bytes, &cache_files);
+    /* Captured for the mapa block (g_prev_* update below). */
+    int64_t blk_l1_hit = hp_sl_delta(g_prev_l1_hit, l1h,
+                                     jit_ok && g_prev_valid);
+    int64_t blk_l1_miss = hp_sl_delta(g_prev_l1_miss, l1m,
+                                      jit_ok && g_prev_valid);
+    int64_t blk_l1_slow = hp_sl_delta(g_prev_l1_slow, l1s,
+                                      jit_ok && g_prev_valid);
     w64_log("[superlog] jit compiles=%lld compile_ms=%.1f "
             "compile_avg_us=%lld demand_compiled_total=%llu "
             "cache_loaded_total=%llu l1_hit=%lld l1_miss=%lld "
@@ -641,6 +1047,7 @@ static void dump_window(unsigned long presents_from,
     }
 
     /* Memory + faults + reported-vs-live VRAM. */
+    sl_mem_t cur_mem = { -1, -1, -1, -1, -1, -1, -1 };
     char status_buf[4096];
     int64_t rss_kb = -1, swap_kb = -1;
     long threads = -1;
@@ -682,6 +1089,75 @@ static void dump_window(unsigned long presents_from,
         g_prev_minflt = minflt;
         g_prev_majflt = majflt;
     }
+    /* Mapa memory categories + growth (10112): gauges that
+     * already existed (RSS/swap/avail/D3D live above, JIT cache
+     * in the jit line) plus arena/VirtualAlloc live from
+     * k32_sync. Categories overlap RSS and each other -- growth
+     * per category is the signal, never their sum. Window delta
+     * and growth since the first window; -999999 = invalid. */
+    {
+        hp_memmap_t mm = { 0, 0 };
+        int mm_ok = hp_memmap_totals != NULL;
+        if (mm_ok)
+            hp_memmap_totals(&mm);
+        cur_mem.rss_mb = rss_kb >= 0 ? rss_kb >> 10 : -1;
+        cur_mem.swap_mb = swap_kb >= 0 ? swap_kb >> 10 : -1;
+        int64_t avail_kb = meminfo_kb("MemAvailable");
+        cur_mem.avail_mb = avail_kb >= 0 ? avail_kb >> 10 : -1;
+        cur_mem.d3d_live_mb = res_live >= 0 ? res_live >> 20 : -1;
+        cur_mem.arena_mb = mm_ok ? (int64_t)(mm.arena_bytes >> 20) : -1;
+        cur_mem.vmem_mb = mm_ok ? (int64_t)(mm.vmem_bytes >> 20) : -1;
+        cur_mem.jit_cache_mb = (int64_t)(cache_bytes >> 20);
+        if (g_first_mem.rss_mb < 0)
+            g_first_mem = cur_mem;
+        if (cur_mem.rss_mb > g_peak_rss_mb)
+            g_peak_rss_mb = cur_mem.rss_mb;
+        if (cur_mem.d3d_live_mb > g_peak_d3d_mb)
+            g_peak_d3d_mb = cur_mem.d3d_live_mb;
+        w64_log("[superlog] memcat arena_mb=%lld vmem_mb=%lld "
+                "d3d_live_mb=%lld jit_cache_mb=%lld | "
+                "crescimento_janela d_rss_mb=%lld d_swap_mb=%lld "
+                "d_avail_mb=%lld d_d3d_mb=%lld d_arena_mb=%lld "
+                "d_vmem_mb=%lld d_jit_cache_mb=%lld | "
+                "crescimento_sessao d_rss_mb=%lld d_swap_mb=%lld "
+                "d_avail_mb=%lld d_d3d_mb=%lld d_arena_mb=%lld "
+                "d_vmem_mb=%lld d_jit_cache_mb=%lld "
+                "(categorias se sobrepoem, nao somar; "
+                "sessao=desde a 1a janela)",
+                (long long)cur_mem.arena_mb,
+                (long long)cur_mem.vmem_mb,
+                (long long)cur_mem.d3d_live_mb,
+                (long long)cur_mem.jit_cache_mb,
+                (long long)hp_sl_growth_mb(g_prev_mem.rss_mb,
+                                           cur_mem.rss_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.swap_mb,
+                                           cur_mem.swap_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.avail_mb,
+                                           cur_mem.avail_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.d3d_live_mb,
+                                           cur_mem.d3d_live_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.arena_mb,
+                                           cur_mem.arena_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.vmem_mb,
+                                           cur_mem.vmem_mb),
+                (long long)hp_sl_growth_mb(g_prev_mem.jit_cache_mb,
+                                           cur_mem.jit_cache_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.rss_mb,
+                                           cur_mem.rss_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.swap_mb,
+                                           cur_mem.swap_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.avail_mb,
+                                           cur_mem.avail_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.d3d_live_mb,
+                                           cur_mem.d3d_live_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.arena_mb,
+                                           cur_mem.arena_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.vmem_mb,
+                                           cur_mem.vmem_mb),
+                (long long)hp_sl_growth_mb(g_first_mem.jit_cache_mb,
+                                           cur_mem.jit_cache_mb));
+        g_prev_mem = cur_mem;
+    }
 
     /* Thermal/freq per window ([sys] keeps its 30 s snapshot;
      * [spike-prof] th= is the same Android status). */
@@ -714,6 +1190,136 @@ static void dump_window(unsigned long presents_from,
             (unsigned long long)g_sess_boundary,
             (unsigned long long)g_sess_com,
             (unsigned long long)g_sess_jit_compiles);
+
+    /* Mapa do peso: wait-by-type window line + copyable block. */
+    {
+        sl_map_block_t blk;
+        memset(&blk, 0, sizeof blk);
+        blk.win = g_win_index;
+        blk.frames = frames;
+        blk.dt_ms = (double)dt_ns / 1e6;
+        blk.fps = fps;
+        for (int i = 0; i < HP_SL_B_N; i++) {
+            blk.bcat[i] = b[i];
+            blk.bcat_sn[i] = bn[i];
+            blk.bcat_sns[i] = bns[i];
+        }
+        for (int i = 0; i < HP_SL_COM_N; i++)
+            blk.com_bucket[i] = com[i];
+        blk.mem = cur_mem;
+        blk.jit_compiles = d_compiles;
+        blk.jit_compile_ms =
+            d_compile_us >= 0 ? (double)d_compile_us / 1000.0 : -1.0;
+        blk.l1_hit = blk_l1_hit;
+        blk.l1_miss = blk_l1_miss;
+        blk.l1_slow = blk_l1_slow;
+        if (hp_waitmap_snapshot) {
+            blk.wait_ok = 1;
+            hp_waitmap_snapshot(&blk.wait_now);
+            hp_waitmap_t *d = &blk.wait_delta;
+            const hp_waitmap_t *w = &blk.wait_now;
+            const hp_waitmap_t *q = &g_prev_wait;
+            blk.wait_delta_valid = g_prev_wait_valid;
+            for (int i = 0; i < HP_WM_N; i++) {
+                d->calls[i] = g_prev_wait_valid
+                                  ? clamp_delta(q->calls[i],
+                                                w->calls[i])
+                                  : w->calls[i];
+                d->sampled_n[i] = g_prev_wait_valid
+                                      ? clamp_delta(q->sampled_n[i],
+                                                    w->sampled_n[i])
+                                      : w->sampled_n[i];
+                d->sampled_ns[i] = g_prev_wait_valid
+                                       ? clamp_delta(q->sampled_ns[i],
+                                                     w->sampled_ns[i])
+                                       : w->sampled_ns[i];
+            }
+            d->sleep_req_ms = g_prev_wait_valid
+                                  ? clamp_delta(q->sleep_req_ms,
+                                                w->sleep_req_ms)
+                                  : w->sleep_req_ms;
+            d->lock_valid = w->lock_valid;
+            d->lock_entries = g_prev_wait_valid
+                                  ? clamp_delta(q->lock_entries,
+                                                w->lock_entries)
+                                  : w->lock_entries;
+            d->lock_contended = g_prev_wait_valid
+                                    ? clamp_delta(q->lock_contended,
+                                                  w->lock_contended)
+                                    : w->lock_contended;
+            d->lock_wait_ns = g_prev_wait_valid
+                                  ? clamp_delta(q->lock_wait_ns,
+                                                w->lock_wait_ns)
+                                  : w->lock_wait_ns;
+            d->lock_futex_ns = g_prev_wait_valid
+                                   ? clamp_delta(q->lock_futex_ns,
+                                                 w->lock_futex_ns)
+                                   : w->lock_futex_ns;
+            d->yield_paused = g_prev_wait_valid
+                                  ? clamp_delta(q->yield_paused,
+                                                w->yield_paused)
+                                  : w->yield_paused;
+            d->yield_yielded = g_prev_wait_valid
+                                   ? clamp_delta(q->yield_yielded,
+                                                 w->yield_yielded)
+                                   : w->yield_yielded;
+            d->yield_napped = g_prev_wait_valid
+                                  ? clamp_delta(q->yield_napped,
+                                                w->yield_napped)
+                                  : w->yield_napped;
+            g_prev_wait = blk.wait_now;
+            g_prev_wait_valid = 1;
+            w64_log("[superlog] waitmap lock_valid=%d "
+                    "lock_entries=%llu lock_contended=%llu "
+                    "lock_wait_ms=%.1f lock_wait_ms_per_frame=%.3f "
+                    "lock_futex_ms=%.1f | obj calls=%llu "
+                    "per_frame=%.2f est_wait_ms=%.1f "
+                    "est_wait_ms_per_frame=%.3f | condvar "
+                    "calls=%llu est_wait_ms=%.1f | woa calls=%llu "
+                    "est_wait_ms=%.1f | sleep calls=%llu "
+                    "req_ms=%llu est_actual_ms=%.1f | yield "
+                    "paused=%llu yielded=%llu napped=%llu "
+                    "(janela; est=1/64 amostrado; lock=cs-stats; "
+                    "obj inclui fatias MsgWait)",
+                    w->lock_valid,
+                    (unsigned long long)d->lock_entries,
+                    (unsigned long long)d->lock_contended,
+                    (double)d->lock_wait_ns / 1e6,
+                    hp_sl_per_frame((double)d->lock_wait_ns / 1e6,
+                                    frames),
+                    (double)d->lock_futex_ns / 1e6,
+                    (unsigned long long)d->calls[HP_WM_OBJ],
+                    hp_sl_per_frame((double)d->calls[HP_WM_OBJ],
+                                    frames),
+                    hp_sl_est_total_ms(d->calls[HP_WM_OBJ],
+                                       d->sampled_n[HP_WM_OBJ],
+                                       d->sampled_ns[HP_WM_OBJ]),
+                    hp_sl_per_frame(
+                        hp_sl_est_total_ms(d->calls[HP_WM_OBJ],
+                                           d->sampled_n[HP_WM_OBJ],
+                                           d->sampled_ns[HP_WM_OBJ]),
+                        frames),
+                    (unsigned long long)d->calls[HP_WM_CONDVAR],
+                    hp_sl_est_total_ms(d->calls[HP_WM_CONDVAR],
+                                       d->sampled_n[HP_WM_CONDVAR],
+                                       d->sampled_ns[HP_WM_CONDVAR]),
+                    (unsigned long long)d->calls[HP_WM_WOA],
+                    hp_sl_est_total_ms(d->calls[HP_WM_WOA],
+                                       d->sampled_n[HP_WM_WOA],
+                                       d->sampled_ns[HP_WM_WOA]),
+                    (unsigned long long)d->calls[HP_WM_SLEEP],
+                    (unsigned long long)d->sleep_req_ms,
+                    hp_sl_est_total_ms(d->calls[HP_WM_SLEEP],
+                                       d->sampled_n[HP_WM_SLEEP],
+                                       d->sampled_ns[HP_WM_SLEEP]),
+                    (unsigned long long)d->yield_paused,
+                    (unsigned long long)d->yield_yielded,
+                    (unsigned long long)d->yield_napped);
+        }
+        g_last_block = blk;
+        g_last_block_valid = 1;
+        dump_map_block(&blk, 0);
+    }
 }
 
 static void dump_final(void)
@@ -741,6 +1347,11 @@ static void dump_final(void)
             (unsigned long long)(g_sess_boundary + btot),
             (unsigned long long)(g_sess_com + comtot),
             (unsigned long long)g_sess_jit_compiles);
+    /* Mapa final block: last complete window + session totals
+     * (pending partial-window counters stay in the session-final
+     * line above; the block never mixes a partial window in). */
+    if (g_last_block_valid)
+        dump_map_block(&g_last_block, 1);
     pthread_mutex_unlock(&g_dump_mu);
 }
 
@@ -750,6 +1361,15 @@ static void *superlog_thread(void *arg)
     w64_thread_affinity_pref(0, "superlog");
     dump_header();
     snapshot_prev();
+    /* Baseline wait snapshot so the first window's wait delta is
+     * the window itself, not cumulative-since-process-start
+     * (lock/yield counters run from boot; same baseline pattern
+     * as the JIT/thread deltas above). Session totals in the
+     * block stay cumulative from process start. */
+    if (hp_waitmap_snapshot) {
+        hp_waitmap_snapshot(&g_prev_wait);
+        g_prev_wait_valid = 1;
+    }
     /* Baseline thread scan so the first window has real deltas. */
     {
         static sl_thr_t cur[SL_THR_CAP];

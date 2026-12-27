@@ -9,6 +9,7 @@
 #include "hp_wave12.h"
 #include "hp_worker_yield.h"
 #include "hp_sched.h"
+#include "hp_superlog.h" /* mapa do peso: wait-by-type categories */
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -688,6 +689,56 @@ static inline void lock_stats_note_wait(_Atomic uint64_t *wait_ns,
         atomic_fetch_add_explicit(futex_ns, now - t_futex,
                                   memory_order_relaxed);
 }
+/* ---- mapa do peso (10112): wait-by-type measurement ----
+ * Behind the existing perf_log telemetry gate: the launcher
+ * exports HP_SUPERLOG=1/0 from the "Log de telemetria" toggle
+ * (default OFF; debug.re7recomp.env wins natively, same contract
+ * as HP_CS_STATS). OFF cost at each wait entry point below: one
+ * __thread load + predictable branch, no atomic RMW, no clock
+ * read, guest semantics bit-identical. ON cost by design: one
+ * relaxed atomic increment per wait call (shared line per
+ * category) plus, on 1-in-64 calls per thread/category, two
+ * monotonic clock reads -- never a clock per call on a polling
+ * path. Lock wait and yield are NOT re-counted here: the snapshot
+ * (hp_waitmap_snapshot, after w64_yield_backoff) reads the
+ * existing [cs-stats] registries and wave12/worker-yield counters,
+ * so the mapa can never disagree with those dumps. Categories and
+ * the snapshot struct live in hp_superlog.h. */
+static _Atomic uint64_t g_wm_calls[HP_WM_N];
+static _Atomic uint64_t g_wm_sampled_n[HP_WM_N];
+static _Atomic uint64_t g_wm_sampled_ns[HP_WM_N];
+static _Atomic uint64_t g_wm_sleep_req_ms;
+static _Atomic uint64_t g_wm_sleep_inf_calls;
+static inline int wm_on_fast(void)
+{
+    static __thread int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) cached = hp_sl_env_on();
+    return cached;
+}
+/* Begin one wait call: counts it and returns the sample start
+ * timestamp when this call is the 1-in-64 timed sample, else 0.
+ * Returns 0 immediately when telemetry is off. */
+static inline uint64_t wm_begin(int cat)
+{
+    if (!wm_on_fast())
+        return 0;
+    atomic_fetch_add_explicit(&g_wm_calls[cat], 1,
+                              memory_order_relaxed);
+    static __thread uint32_t seq[HP_WM_N];
+    return ((++seq[cat] & 63u) == 0) ? lock_now_ns() : 0;
+}
+static inline void wm_end(int cat, uint64_t t0)
+{
+    if (!t0)
+        return;
+    uint64_t now = lock_now_ns();
+    atomic_fetch_add_explicit(&g_wm_sampled_n[cat], 1,
+                              memory_order_relaxed);
+    if (now > t0)
+        atomic_fetch_add_explicit(&g_wm_sampled_ns[cat], now - t0,
+                                  memory_order_relaxed);
+}
+
 /* Lock-free 3-state atomic + Linux futex recursive CRITICAL_SECTION (Ulrich Drepper protocol:
  * 0 = unlocked, 1 = locked uncontended, 2 = locked with waiters). Uncontended Enter/Leave costs
  * 1 atomic op with zero pthread_mutex_lock overhead, plus a short 64-yield spin on contention.
@@ -1342,6 +1393,7 @@ static int timed_wait(pthread_cond_t *cv, pthread_mutex_t *m, uint32_t ms)
 
 static void SleepConditionVariableSRW_(CPU *c)
 {
+    uint64_t wm_t0 = wm_begin(HP_WM_CONDVAR);
     cond_t *cv = cond_of(A(0));
     srw_t *s = srw_of(A(1));
     uint32_t ms = AU(2), shared = AU(3) & 1;
@@ -1352,6 +1404,7 @@ static void SleepConditionVariableSRW_(CPU *c)
     while (cv->seq == seq && !to) to = timed_wait(&cv->cv, &cv->m, ms) == ETIMEDOUT;
     pthread_mutex_unlock(&cv->m);
     if (shared) srw_lock_s(s); else srw_lock_x(s);
+    wm_end(HP_WM_CONDVAR, wm_t0);
     if (to) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
     RET(1);
 }
@@ -1380,6 +1433,7 @@ static void WakeAllConditionVariable_(CPU *c)
  * completely while waiting and restore the count. */
 static void SleepConditionVariableCS_(CPU *c)
 {
+    uint64_t wm_t0 = wm_begin(HP_WM_CONDVAR);
     cond_t *cv = cond_of(A(0));
     uint64_t cs = A(1);
     uint32_t ms = AU(2);
@@ -1397,6 +1451,7 @@ static void SleepConditionVariableCS_(CPU *c)
     cs_enter(m, me);
     m->rec = rec;
     wr32(cs + 0xC, rec); wr64(cs + 0x10, me);
+    wm_end(HP_WM_CONDVAR, wm_t0);
     if (to) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
     RET(1);
 }
@@ -1929,7 +1984,7 @@ static int w_try_take(wobj_t *o, uint64_t me)
     return 1;
 }
 
-uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
+static uint32_t w64_wait_objs_inner(int n, const uint64_t *hs, int all, uint32_t ms)
 {
     wobj_t *o[64];
     if (n <= 0 || n > 64) return WAIT_FAILED;
@@ -2023,6 +2078,17 @@ uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
     }
     pthread_mutex_unlock(&g_multi_mu);
     return res;
+}
+/* Mapa do peso wrapper: counts every object wait (event/sem/
+ * mutex/thread/multi, including MsgWait slices and the
+ * RegisterWait host thread, which call w64_wait_objs too) and
+ * times 1-in-64. Semantics are the inner function's, untouched. */
+uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
+{
+    uint64_t wm_t0 = wm_begin(HP_WM_OBJ);
+    uint32_t r = w64_wait_objs_inner(n, hs, all, ms);
+    wm_end(HP_WM_OBJ, wm_t0);
+    return r;
 }
 static void WaitForSingleObject_(CPU *c) { uint64_t h = A(0); RET(w64_wait_objs(1, &h, 0, AU(1))); }
 static void WaitForSingleObjectEx_(CPU *c) { uint64_t h = A(0); RET(w64_wait_objs(1, &h, 0, AU(1))); }
@@ -2873,14 +2939,14 @@ static long futex_op(void *addr, int op, uint32_t val, const struct timespec *ts
 {
     return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
 }
-static void WaitOnAddress_(CPU *c)
+static uint32_t wait_on_address_inner(CPU *c)
 {
     const void *addr = AP(0), *cmp = AP(1);
     size_t n = (size_t)A(2);
     uint32_t ms = AU(3);
     if (n > 8) n = 8;
     if ((n == 4 || n == 8) && !((uintptr_t)addr & (n - 1))) {
-        if (memcmp(addr, cmp, n)) RET(1);
+        if (memcmp(addr, cmp, n)) return 1;
         uint32_t expect; memcpy(&expect, cmp, 4);
         struct timespec ts, *tp = NULL;
         if (ms != 0xFFFFFFFFu) { ts.tv_sec = ms / 1000; ts.tv_nsec = (long)(ms % 1000) * 1000000; tp = &ts; }
@@ -2888,15 +2954,15 @@ static void WaitOnAddress_(CPU *c)
         atomic_fetch_add_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_seq_cst);
         if (memcmp(addr, cmp, n)) {
             atomic_fetch_sub_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_relaxed);
-            RET(1);
+            return 1;
         }
         long r = futex_op((void *)addr, FUTEX_WAIT, expect, tp);
         atomic_fetch_sub_explicit(&g_woa_fast_waiters[b].v, 1, memory_order_relaxed);
-        if (r < 0 && errno == ETIMEDOUT) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
-        RET(1);                                   /* woken, value changed (EAGAIN) or signal */
+        if (r < 0 && errno == ETIMEDOUT) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); return 0; }
+        return 1;                                   /* woken, value changed (EAGAIN) or signal */
     }
     pthread_mutex_lock(&g_woa_mu);
-    if (memcmp(addr, cmp, n)) { pthread_mutex_unlock(&g_woa_mu); RET(1); }
+    if (memcmp(addr, cmp, n)) { pthread_mutex_unlock(&g_woa_mu); return 1; }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     uint64_t add = ms == 0xFFFFFFFFu ? 50ull * 1000000 : (uint64_t)ms * 1000000;   /* re-check at least every 50 ms */
     ts.tv_sec += (time_t)(add / 1000000000); ts.tv_nsec += (long)(add % 1000000000);
@@ -2905,8 +2971,15 @@ static void WaitOnAddress_(CPU *c)
     int r = pthread_cond_timedwait(&g_woa_cv, &g_woa_mu, &ts);
     g_woa_slow_waiters--;
     pthread_mutex_unlock(&g_woa_mu);
-    if (r && ms != 0xFFFFFFFFu) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); RET(0); }
-    RET(1);
+    if (r && ms != 0xFFFFFFFFu) { w64_set_last_error(1460 /* ERROR_TIMEOUT */); return 0; }
+    return 1;
+}
+static void WaitOnAddress_(CPU *c)
+{
+    uint64_t wm_t0 = wm_begin(HP_WM_WOA);
+    uint32_t r = wait_on_address_inner(c);
+    wm_end(HP_WM_WOA, wm_t0);
+    RET(r);
 }
 static void wake_by_address(const void *addr, int all)
 {
@@ -3168,10 +3241,99 @@ void w64_yield_backoff(void)
         }
     }
 }
+/* Mapa do peso snapshot for the superlog thread (once per
+ * 150-present window, never per frame): cumulative wait counters
+ * above + lock totals from the [cs-stats] registries (same scan
+ * and mutexes as w64_cs_srw_stats_log; valid only with
+ * HP_CS_STATS=1) + the pre-existing yield counters. Deleted CS
+ * locks take their counters with them, so lock totals can shrink
+ * between snapshots; the superlog clamps deltas at 0 and labels
+ * them. Returns 1 when telemetry counting is on. */
+int hp_waitmap_snapshot(hp_waitmap_t *out)
+{
+    if (!out)
+        return 0;
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < HP_WM_N; i++) {
+        out->calls[i] = atomic_load_explicit(&g_wm_calls[i],
+                                             memory_order_relaxed);
+        out->sampled_n[i] = atomic_load_explicit(&g_wm_sampled_n[i],
+                                                 memory_order_relaxed);
+        out->sampled_ns[i] = atomic_load_explicit(&g_wm_sampled_ns[i],
+                                                  memory_order_relaxed);
+    }
+    out->sleep_req_ms = atomic_load_explicit(&g_wm_sleep_req_ms,
+                                             memory_order_relaxed);
+    out->sleep_inf_calls = atomic_load_explicit(&g_wm_sleep_inf_calls,
+                                                memory_order_relaxed);
+    out->yield_paused = atomic_load_explicit(&g_yield_stats.paused,
+                                             memory_order_relaxed);
+    out->yield_yielded = atomic_load_explicit(&g_yield_stats.yielded,
+                                              memory_order_relaxed);
+    out->yield_napped = atomic_load_explicit(&g_worker_yield_stats.slept,
+                                             memory_order_relaxed);
+    if (cs_stats_on()) {
+        out->lock_valid = 1;
+        pthread_mutex_lock(&g_cs_init_mu);
+        for (int i = 0; i < g_cs_reg_n; i++) {
+            cs_lock_t *m = g_cs_reg[i];
+            out->lock_entries +=
+                atomic_load_explicit(&m->entries, memory_order_relaxed);
+            out->lock_contended +=
+                atomic_load_explicit(&m->contended, memory_order_relaxed);
+            out->lock_wait_ns +=
+                atomic_load_explicit(&m->wait_ns, memory_order_relaxed);
+            out->lock_futex_ns +=
+                atomic_load_explicit(&m->futex_ns, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&g_cs_init_mu);
+        pthread_mutex_lock(&g_lazy_mu);
+        for (int i = 0; i < g_srw_reg_n; i++) {
+            srw_t *m = g_srw_reg[i];
+            out->lock_entries +=
+                atomic_load_explicit(&m->entries_x, memory_order_relaxed) +
+                atomic_load_explicit(&m->entries_s, memory_order_relaxed);
+            out->lock_contended +=
+                atomic_load_explicit(&m->contended, memory_order_relaxed);
+            out->lock_wait_ns +=
+                atomic_load_explicit(&m->wait_ns, memory_order_relaxed);
+            out->lock_futex_ns +=
+                atomic_load_explicit(&m->futex_ns, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&g_lazy_mu);
+    }
+    return hp_sl_env_on();
+}
+
+/* Mapa memory categories: live gauges that already exist (memfd
+ * big-block arena + VirtualAlloc). Read once per window by the
+ * superlog thread; plain relaxed reads, telemetry only. */
+void hp_memmap_totals(hp_memmap_t *out)
+{
+    if (!out)
+        return;
+    out->arena_bytes = g_arena_live;
+    out->vmem_bytes = w64_vmem_live;
+}
+
 static void Sleep_(CPU *c)
 {
     uint32_t ms = AU(0);
-    if (ms == 0) w64_yield_backoff(); else usleep((useconds_t)ms * 1000);
+    if (ms == 0) { w64_yield_backoff(); RETV(); }
+    /* Mapa: finite sleep counts + requested ms + 1-in-64 actual
+     * duration (Sleep(0) is yield, counted by the yield counters).
+     * Sleep(INFINITE) is not a finite sleep: count it with the
+     * SleepEx(INFINITE) calls so req_ms/est stay finite-sleep
+     * only; the usleep below is unchanged. */
+    if (ms == INFINITE_ && wm_on_fast())
+        atomic_fetch_add_explicit(&g_wm_sleep_inf_calls, 1,
+                                  memory_order_relaxed);
+    uint64_t wm_t0 = ms == INFINITE_ ? 0 : wm_begin(HP_WM_SLEEP);
+    if (ms != INFINITE_ && wm_on_fast())
+        atomic_fetch_add_explicit(&g_wm_sleep_req_ms, ms,
+                                  memory_order_relaxed);
+    usleep((useconds_t)ms * 1000);
+    wm_end(HP_WM_SLEEP, wm_t0);
     RETV();
 }
 
@@ -3251,7 +3413,25 @@ static void InterlockedFlushSList_(CPU *c)
 static void QueryDepthSList_(CPU *c) { RET(rd16(A(0) + 8)); }
 
 /* ------------------------------------------------------------------ more waiting */
-static void SleepEx_(CPU *c) { uint32_t ms = AU(0); if (ms == INFINITE_) for (;;) sleep(1000); if (ms) usleep(ms * 1000u); else w64_yield_backoff(); RET(0); }
+static void SleepEx_(CPU *c)
+{
+    uint32_t ms = AU(0);
+    if (ms == INFINITE_) {
+        /* Counted, never timed: it does not return. */
+        if (wm_on_fast())
+            atomic_fetch_add_explicit(&g_wm_sleep_inf_calls, 1,
+                                      memory_order_relaxed);
+        for (;;) sleep(1000);
+    }
+    if (!ms) { w64_yield_backoff(); RET(0); }
+    uint64_t wm_t0 = wm_begin(HP_WM_SLEEP);
+    if (wm_on_fast())
+        atomic_fetch_add_explicit(&g_wm_sleep_req_ms, ms,
+                                  memory_order_relaxed);
+    usleep(ms * 1000u);
+    wm_end(HP_WM_SLEEP, wm_t0);
+    RET(0);
+}
 /* RET(1) kept on both paths: the old code always claimed a switch;
  * returning 0 for a paused call would change caller-visible
  * behaviour for no proven benefit. */

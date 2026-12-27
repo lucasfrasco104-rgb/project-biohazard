@@ -85,6 +85,23 @@ static _Atomic uint32_t g_pdata_n;
 
 static int g_period_ms = 1;
 
+/* Mapa do peso (10112): last-window snapshot for the superlog
+ * MAPA_DO_PESO block. Written only by the sampler thread at dump
+ * time, read by the superlog thread; mutex held for one struct
+ * copy per window, never in the signal handler. */
+static pthread_mutex_t g_map_mu = PTHREAD_MUTEX_INITIALIZER;
+static hp_gs_map_t g_map;
+
+int hp_gs_map_snapshot(hp_gs_map_t *out)
+{
+    if (!out)
+        return 0;
+    pthread_mutex_lock(&g_map_mu);
+    *out = g_map;
+    pthread_mutex_unlock(&g_map_mu);
+    return out->valid;
+}
+
 /* Armed only after the SIGUSR1 handler is installed. Guest
  * threads unblock SIGUSR1 in w64_thread_attach only while armed,
  * so the default-off path never touches any signal mask. */
@@ -693,6 +710,18 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                                                      memory_order_relaxed));
 
 
+    /* Mapa do peso snapshot pieces filled below (cat_pct +
+     * hosttop from the v2 block, top[] after the top-30 scan);
+     * published once at the end of the dump. */
+    hp_gs_map_t map;
+    memset(&map, 0, sizeof map);
+    map.frames = frames;
+    map.dt_ms = (double)dt_ns / 1e6;
+    map.period_ms = (double)g_period_ms;
+    map.samples = total;
+    map.sent = sent;
+    map.skipped_idle = skipped_idle;
+
     /* ---- v2: symbol split of host_libc + CPU-time cores ----
      * dladdr runs here, in the sampler thread, never in the
      * handler. Distinct libc PCs per window are normally far
@@ -836,6 +865,21 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                 cpu_now ? cpu_now->missing : 0,
                 (unsigned long long)atomic_load_explicit(
                     &t->host_dropped, memory_order_relaxed));
+        /* Mapa snapshot categories: same numbers as the v2 line
+         * (guest/dxvk/driver/runtime/other/no_index from v1
+         * buckets, wait/libc split from cat_n, unresolved as its
+         * own slice so the percentages sum to ~100). */
+        map.cat_pct[HP_GS2_GUEST] = bucket[HP_GS_GUEST] * inv;
+        map.cat_pct[HP_GS2_DXVK] = bucket[HP_GS_DXVK] * inv;
+        map.cat_pct[HP_GS2_DRIVER] = bucket[HP_GS_DRIVER] * inv;
+        map.cat_pct[HP_GS2_RUNTIME] = bucket[HP_GS_MAIN] * inv;
+        map.cat_pct[HP_GS2_WAIT] = cat_n[HP_GS2_WAIT] * inv;
+        map.cat_pct[HP_GS2_LIBC_WORK] = cat_n[HP_GS2_LIBC_WORK] * inv;
+        map.cat_pct[HP_GS2_LIBC_LOCK] = cat_n[HP_GS2_LIBC_LOCK] * inv;
+        map.cat_pct[HP_GS2_LIBC_OTHER] =
+            (cat_n[HP_GS2_LIBC_OTHER] + unresolved) * inv;
+        map.cat_pct[HP_GS2_OTHER] = bucket[HP_GS_OTHER] * inv;
+        map.cat_pct[HP_GS2_NO_INDEX] = bucket[HP_GS_NO_INDEX] * inv;
         if (ents && nents) {
             /* Merge same symbol+module, then top-12 by count.
              * Symbol names are the evidence for the split: if
@@ -872,11 +916,27 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             }
             for (int k = 0; k < 12 && shown[k] >= 0; k++) {
                 gs_host_ent_t *e = &ents[shown[k]];
+                double est_ms = (double)e->n * (double)g_period_ms;
                 w64_log("[guest-sample] hosttop%02d cat=%s n=%llu "
-                        "pct=%.2f main_n=%llu sym=%s mod=%s",
+                        "pct=%.2f main_n=%llu sym=%s mod=%s "
+                        "est_thread_ms=%.0f est_ms_per_frame=%.3f "
+                        "(est: 1 sample ~ %dms of 1 thread)",
                         k + 1, cat_names[e->cat],
                         (unsigned long long)e->n, e->n * inv,
-                        (unsigned long long)e->n_main, e->sym, e->mod);
+                        (unsigned long long)e->n_main, e->sym, e->mod,
+                        est_ms,
+                        frames ? est_ms / (double)frames : 0.0,
+                        g_period_ms);
+                if (k < HP_GS_MAP_HOSTTOP) {
+                    hp_gs_map_hosttop_t *h = &map.hosttop[map.nhosttop++];
+                    snprintf(h->sym, sizeof h->sym, "%s", e->sym);
+                    snprintf(h->mod, sizeof h->mod, "%s", e->mod);
+                    h->cat = e->cat;
+                    h->n = e->n;
+                    h->main_n = e->n_main;
+                    h->pct = e->n * inv;
+                    h->est_thread_ms = est_ms;
+                }
             }
         }
         /* Per-syscall-number lines (top 8 by stub samples). */
@@ -1014,12 +1074,39 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                 base + begin == top_key[k])
                 size = end - begin;
         }
+        double est_ms = (double)top_n[k] * (double)g_period_ms;
         w64_log("[guest-sample] top%02d %#llx size=%u n=%llu "
-                "pct=%.2f pct_guest=%.2f main_n=%llu",
+                "pct=%.2f pct_guest=%.2f main_n=%llu "
+                "est_thread_ms=%.0f est_ms_per_frame=%.3f "
+                "main_est_thread_ms=%.0f "
+                "(est: 1 sample ~ %dms of 1 thread)",
                 k + 1, (unsigned long long)top_key[k], size,
                 (unsigned long long)top_n[k], top_n[k] * inv,
-                top_n[k] * inv_guest, (unsigned long long)top_main[k]);
+                top_n[k] * inv_guest, (unsigned long long)top_main[k],
+                est_ms, frames ? est_ms / (double)frames : 0.0,
+                (double)top_main[k] * (double)g_period_ms,
+                g_period_ms);
+        if (k < HP_GS_MAP_TOP) {
+            hp_gs_map_top_t *tp = &map.top[map.ntop++];
+            tp->addr = top_key[k];
+            tp->size = size;
+            tp->n = top_n[k];
+            tp->main_n = top_main[k];
+            tp->pct = top_n[k] * inv;
+            tp->pct_guest = top_n[k] * inv_guest;
+            tp->est_thread_ms = est_ms;
+        }
     }
+    /* Publish the mapa snapshot (session sums accumulate here,
+     * sampler thread only, so no atomics needed for them). */
+    pthread_mutex_lock(&g_map_mu);
+    map.windows = g_map.windows + 1;
+    map.sess_samples = g_map.sess_samples + total;
+    for (int k = 0; k < HP_GS_NKIND; k++)
+        map.sess_bucket[k] = g_map.sess_bucket[k] + bucket[k];
+    map.valid = 1;
+    g_map = map;
+    pthread_mutex_unlock(&g_map_mu);
     gs_dump_threads();
     gs_dump_sigstat();
     return total;

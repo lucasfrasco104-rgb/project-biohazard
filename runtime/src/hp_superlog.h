@@ -362,6 +362,107 @@ static inline void hp_sl_event_fast_note(int which)
 }
 #endif /* !__cplusplus */
 
+/* ---- mapa do peso (10112): wait-by-type + memory categories ----
+ * Wait categories measured in k32_sync.c behind the same perf_log
+ * telemetry gate (HP_SUPERLOG env, hp_sl_env_on above; the launcher
+ * exports it from the "Log de telemetria" toggle, default OFF).
+ * Lock wait is NOT re-measured here: it reuses the [cs-stats]
+ * per-lock counters (10110) through the snapshot below, so the two
+ * dumps can never disagree about lock wait. Yield reuses the
+ * existing wave12/worker-yield counters. The new producers are
+ * obj (WaitForSingle/MultipleObjects incl. MsgWait slices and the
+ * RegisterWait host thread), condvar (SleepConditionVariableCS/SRW),
+ * woa (WaitOnAddress) and sleep (Sleep/SleepEx >= 1 ms): one relaxed
+ * atomic increment per call while ON, timing sampled 1-in-64 per
+ * thread/category (two monotonic clock reads on the sampled call
+ * only). OFF = one __thread load + predictable branch at those
+ * entry points, no RMW, no clock. Values are log-format contract;
+ * append, never renumber. */
+enum {
+    HP_WM_OBJ = 0,     /* event/sem/mutex/thread/multi waits */
+    HP_WM_CONDVAR = 1, /* SleepConditionVariableCS/SRW */
+    HP_WM_WOA = 2,     /* WaitOnAddress */
+    HP_WM_SLEEP = 3,   /* Sleep/SleepEx >= 1 ms (finite) */
+    HP_WM_N = 4
+};
+
+/* Cumulative snapshot filled by hp_waitmap_snapshot (k32_sync.c,
+ * weak in hp_superlog.c so host harnesses without k32_sync link).
+ * calls/sampled_* are cumulative since process start; the superlog
+ * thread diffs consecutive snapshots per window. lock_* come from
+ * the [cs-stats] registries and are valid only when lock_valid
+ * (HP_CS_STATS=1); yield_* are the pre-existing cumulative
+ * paused/yielded/nap counters (counted whether or not telemetry
+ * is on, so their window delta is exact either way). */
+typedef struct {
+    uint64_t calls[HP_WM_N];
+    uint64_t sampled_n[HP_WM_N];
+    uint64_t sampled_ns[HP_WM_N];
+    uint64_t sleep_req_ms;   /* sum of finite Sleep/SleepEx requests */
+    uint64_t sleep_inf_calls;/* SleepEx(INFINITE): counted, never timed */
+    int lock_valid;
+    uint64_t lock_entries;   /* CS entries + SRW entries_x+entries_s */
+    uint64_t lock_contended;
+    uint64_t lock_wait_ns;   /* contended spin+futex thread-wait */
+    uint64_t lock_futex_ns;  /* slept subset of lock_wait_ns */
+    uint64_t yield_paused;
+    uint64_t yield_yielded;
+    uint64_t yield_napped;   /* worker-yield naps (opt-in item 2) */
+} hp_waitmap_t;
+
+/* Memory categories (bytes, cumulative-live gauges, not counters).
+ * arena = memfd big-block arena live (heap >= 64 KB), vmem =
+ * VirtualAlloc live. These overlap RSS and each other (arena pages
+ * are part of RSS; D3D resources may sit in vmem/RSS): the dump
+ * labels them "do not sum". Small-heap live-by-caller exists only
+ * under W64_ALLOCLOG (mutex per alloc) and is deliberately not
+ * enabled by telemetry. */
+typedef struct {
+    uint64_t arena_bytes;
+    uint64_t vmem_bytes;
+} hp_memmap_t;
+
+/* Estimated thread-ms from sampler hits: the guest sampler signals
+ * each non-idle guest thread once per period, so one hit stands
+ * for roughly one period of one thread. Approximate by design
+ * (idle-skip + delivery loss); dumps label it est_. */
+static inline double hp_sl_est_thread_ms(uint64_t samples,
+                                         double period_ms)
+{
+    return (double)samples * period_ms;
+}
+
+/* Estimated total thread-ms for a counted call family from its
+ * sampled average: calls * (sampled_ns/sampled_n). -1 when there
+ * is no sample yet (never a fake 0). Includes nested calls and
+ * real waits inside the sampled call, same caveat as the boundary
+ * sampled_avg_us it derives from. */
+static inline double hp_sl_est_total_ms(uint64_t calls,
+                                        uint64_t sampled_n,
+                                        uint64_t sampled_ns)
+{
+    if (!sampled_n)
+        return -1.0;
+    return (double)calls * ((double)sampled_ns / (double)sampled_n) /
+           1e6;
+}
+
+static inline double hp_sl_per_frame(double v, uint64_t frames)
+{
+    if (v < 0)
+        return -1.0; /* preserve the no-sample sentinel */
+    return frames ? v / (double)frames : 0.0;
+}
+
+/* Signed growth between two gauges (MB): now-prev, or -999999
+ * sentinel when either side is invalid (-1). */
+static inline int64_t hp_sl_growth_mb(int64_t prev_mb, int64_t now_mb)
+{
+    if (prev_mb < 0 || now_mb < 0)
+        return -999999;
+    return now_mb - prev_mb;
+}
+
 /* ---- pure parsers / classifiers (superlog thread + host tests) -- */
 
 /* Thread roles for the per-window role summary. Registry facts
