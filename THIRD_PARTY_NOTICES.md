@@ -129,6 +129,11 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT License (Mesa + FristOneRR changes; the package ships `LICENSE-Mesa.txt`, which is extracted next to the library)
 - **Usage**: Bundled OPTIONAL test Vulkan driver for Mali GPUs (`libvulkan_panfrost.so`, sha256 `a2ac19c6e57bcafb2b7b4c879ccf5cadebc9249249515d2c5fd111823423caf0`; package ZIP sha256 `d047e424f2a12662e35e74d8c6c680756b6dafe163107ab9485e303be743f4a5`), stored as base64 asset parts (`assets/panvk_frist401.adpkg.zip.b64.part01..07`) and extracted only when explicitly selected in the launcher. It never participates in the auto chain (user-imported > bundled faux123 rc17 > System) and is not the default; earlier FristOneRR builds did not work on the owner's phone, so this is a test option with no promise.
 
+## Mesa PanVK (FristOneRR v3.7.0 build, bundled TEST driver, added 2026-12-27)
+- **Project**: Mesa 3D PanVK driver, FristOneRR build `PanVK-FristOneRR-V.3.7.0` per its `meta.json` (author FristOneRR, vendor Mesa, minApi 28, Mesa 27), official release <https://github.com/FristOneRR/FristOneRR-Panvk-Driver/releases/tag/v3.7.0>; source per its bundled `LICENSE-Mesa.txt`: <https://github.com/FristOneRR-Admin/FristOneRR-Panvk-Source>
+- **License**: MIT License (Mesa + FristOneRR changes; the package ships `LICENSE-Mesa.txt`, which is extracted next to the library)
+- **Usage**: Bundled OPTIONAL TEST Vulkan driver for Mali GPUs (`libvulkan_panfrost.so`, sha256 `e6e92930cc70f3fae6d7157c5de71598f27b4b1fdfce89504f6c8b6aeda12801`; package ZIP sha256 `6e9129a3b9db5204c315df2ba5836fb88dea063686a0d11426de992e9e2409c5`, verified against the hash published in the release notes before embedding), stored as base64 asset parts (`assets/panvk_frist370.adpkg.zip.b64.part01..05`) and extracted only when explicitly selected in the launcher. It predates the Kraid shader compiler (introduced in FristOneRR v4.0.0) and exists to A/B the kfail470 Kraid panic class; it is never the Auto default (v4.0.1 stays default, faux123 rc17 fallback) and carries no performance promise.
+
 ## `stb_vorbis` / `stb`
 - **Project**: <https://github.com/nothings/stb>
 - **License**: MIT / Public Domain (Unlicense)

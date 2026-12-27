@@ -19,6 +19,8 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">画质: %1$s</string>
+    <string name="setting_light_profile">游戏轻量配置：%1$s</string>
+    <string name="setting_shader_light">轻量着色器替换（测试）：%1$s</string>
     <string name="preset_low">低 (最快 · 普通)</string>
     <string name="preset_balanced">均衡 (推荐 · 纹理 1–3 GB)</string>
     <string name="preset_high">高 (PC 画质 · 纹理 2–4 GB)</string>
@@ -47,6 +49,7 @@
     <string name="drv_import_needed_suffix">[请先导入驱动 zip]</string>
     <string name="drv_system">系统 Vulkan</string>
     <string name="drv_frist401">PanVK FristOneRR v4.0.1（Mesa 27.0.0）</string>
+    <string name="drv_frist370">PanVK FristOneRR v3.7.0（测试，无 Kraid 编译器）</string>
     <string name="drv_rc17">PanVK faux123 rc17（内置，备选）</string>
     <string name="drv_turnip_gen8">Turnip Gen8 V39（内置，仅 Adreno 8xx/Gen8）</string>
     <string name="drv_panvk_jim">PanVK JimVulkan r11（内置，Mali，Mesa 27.0.0-devel）</string>
@@ -422,6 +425,8 @@
     <string name="settings_summary_title">当前配置</string>
     <string name="settings_summary_note">随下方选项的更改实时更新。 点按卡片可展开或收起。</string>
     <string name="caption_preset">整体画质与纹理等级。低最省资源；高占用更多内存。</string>
+    <string name="caption_light_profile">此测试版本默认开启：应用会把游戏配置写成关闭昂贵且不明显的特效（AO、泛光、镜头光晕、景深、SSR/SSSS 关闭；阴影/纹理/网格为低）。分辨率不变。下次启动游戏时生效；关闭会重新写入预设配置（游戏内图形修改不会保留，与切换预设相同）。</string>
+    <string name="caption_shader_light">默认关闭。目前只是基础设施：尚无有证据认定的昂贵着色器，开启不会替换任何东西，只会记录日志。它存在是为了让日后证实的候选能挂在这个开关后面，而不改变默认画面。</string>
     <string name="caption_res">越低 GPU 负担越小、通常越流畅；越高画面越清晰。</string>
     <string name="caption_aspect">画面如何填满屏幕。全屏使用整个显示屏。</string>
     <string name="caption_interlaced">每帧只渲染一半行数：负担小很多，画面略柔和。自动由预设决定。</string>
@@ -446,7 +451,7 @@
     <string name="caption_jit_precompile_wait">进入游戏前等待全部预编译完成；也可从等待界面提前进入。</string>
     <string name="caption_res_idx_fix">使游戏内部分辨率索引与你的选择一致。请保持开启。</string>
     <string name="caption_fps_hud">在游戏画面上显示 FPS 和帧时间。</string>
-    <string name="caption_driver">游戏使用的 Vulkan 驱动。自动在 Mali 上选择内置 PanVK FristOneRR v4.0.1，faux123 rc17 为自动备选；两者均可手动选择。</string>
+    <string name="caption_driver">游戏使用的 Vulkan 驱动。自动在 Mali 上选择内置 PanVK FristOneRR v4.0.1，faux123 rc17 为自动备选；两者均可手动选择。FristOneRR v3.7.0（测试，Kraid 之前的编译器）仅为手动测试选项，绝非默认。</string>
     <string name="caption_import_driver">添加自定义 Vulkan 驱动（.zip/.so）并立即选中。Mali 上已验证的是 PanVK；驱动不对可能导致游戏无法打开。</string>
     <string name="caption_touch">屏幕触控按钮。自动在连接手柄时隐藏。</string>
     <string name="caption_rumble">振动输出到哪里：手柄、手机、两者或关闭。</string>

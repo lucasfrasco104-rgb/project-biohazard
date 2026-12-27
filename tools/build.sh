@@ -271,7 +271,7 @@ if [ -z "${RE2_KEYSTORE:-}" ]; then
 fi
 export RE2_LAZY_JIT=1
 echo "sdk.dir=$SDK" > android/local.properties
-(cd android && sh ./gradlew -q --no-daemon assembleRelease)
+(cd android && sh ./gradlew -q --no-daemon --build-cache assembleRelease)
 VER=$(grep -o 'versionName = "[^"]*"' android/app/build.gradle.kts | cut -d'"' -f2)
 CODE=$(grep -o 'versionCode = [0-9]*' android/app/build.gradle.kts | grep -o '[0-9]*')
 HASH=$(printf '%s' "${GITHUB_SHA:-}" | cut -c1-7)

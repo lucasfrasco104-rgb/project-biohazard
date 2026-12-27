@@ -312,6 +312,8 @@ public class Re7Activity extends SDLActivity {
         // fallback (direct/autostart launches). Exported as
         // HP_CHEAT_* below; the runtime records the request and
         // writes nothing without a verified memory profile.
+        boolean lightProfile = (in != null && in.hasExtra("light_profile")) ? in.getBooleanExtra("light_profile", true) : prefs.getBoolean(Launcher.PREF_LIGHT_PROFILE, true);
+        boolean shaderLight = (in != null && in.hasExtra("shader_light_swap")) ? in.getBooleanExtra("shader_light_swap", false) : prefs.getBoolean(Launcher.PREF_SHADER_LIGHT, false);
         boolean cheatHealth = (in != null && in.hasExtra("cheat_health")) ? in.getBooleanExtra("cheat_health", false) : prefs.getBoolean(Launcher.PREF_CHEAT_HEALTH, false);
         boolean cheatAmmo = (in != null && in.hasExtra("cheat_ammo")) ? in.getBooleanExtra("cheat_ammo", false) : prefs.getBoolean(Launcher.PREF_CHEAT_AMMO, false);
         boolean cheatNoReload = (in != null && in.hasExtra("cheat_no_reload")) ? in.getBooleanExtra("cheat_no_reload", false) : prefs.getBoolean(Launcher.PREF_CHEAT_NO_RELOAD, false);
@@ -380,6 +382,8 @@ public class Re7Activity extends SDLActivity {
         // debug.re7recomp.env SE64_JIT_TSO=... still wins natively
         // (env_from_property runs after this). Applies next start.
         nativeSetenv("SE64_JIT_TSO", tsoFast ? "4" : "3");
+        nativeSetenv("HP_RE7_LIGHT_PROFILE", lightProfile ? "1" : "0");
+        nativeSetenv("HP_SHADER_LIGHT_SWAP", shaderLight ? "1" : "0");
         nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
         nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
         nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");
@@ -516,6 +520,49 @@ public class Re7Activity extends SDLActivity {
                         + rc17.name);
             } else {
                 Log.w("RE7Recomp", "[driver] bundled FristOneRR + rc17 extraction failed; falling back to system");
+                effectiveVkMode = "system";
+                nativeSetenv("RE2_VK_DRIVER", "system");
+            }
+        } else if (VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(effectiveVkMode)) {
+            /* Explicit TEST driver (2026-12-27): pre-Kraid
+             * FristOneRR v3.7.0. Same direct-load path as
+             * v4.0.1/rc17 (no Winlator wrapper). Fallback is
+             * rc17, logged, never v4.0.1: a failed test must
+             * not silently become a default-driver run. The
+             * Mesa shader cache gets its own dir so binaries
+             * compiled by the old compiler never mix with
+             * Kraid-compiled ones from v4.0.1 (the DXVK
+             * per-backend cache stays shared; its pipeline
+             * cache is validated by driver UUID and the state
+             * cache is driver-independent). */
+            VulkanDriverManager.CustomDriver frist370 =
+                    VulkanDriverManager.ensureBundledFrist370(this);
+            VulkanDriverManager.CustomDriver rc17 =
+                    VulkanDriverManager.ensureBundledPanVk(this);
+            if (frist370 != null) {
+                File mesa370 = new File(getCacheDir(), "mesa_cache_frist370");
+                mesa370.mkdirs();
+                nativeSetenv("RE2_MESA_CACHE_DIR", mesa370.getAbsolutePath());
+                effectiveVkMode = "custom";
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", frist370.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", frist370.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", frist370.name);
+                bundledFallback = rc17;
+                Log.i("RE7Recomp", "[driver] effective driver selection: "
+                        + frist370.name + " (explicit TEST, pre-Kraid; fallback="
+                        + (rc17 != null ? rc17.name : "none")
+                        + "; mesa cache=mesa_cache_frist370)");
+            } else if (rc17 != null) {
+                effectiveVkMode = "custom";
+                nativeSetenv("RE2_VK_DRIVER", "custom");
+                nativeSetenv("RE2_VK_DRIVER_DIR", rc17.dirPath);
+                nativeSetenv("RE2_VK_DRIVER_LIB", rc17.libName);
+                nativeSetenv("RE2_VK_DRIVER_NAME", rc17.name);
+                Log.w("RE7Recomp", "[driver] bundled FristOneRR v3.7.0 (teste) extraction failed; fallback to "
+                        + rc17.name);
+            } else {
+                Log.w("RE7Recomp", "[driver] bundled FristOneRR v3.7.0 (teste) + rc17 extraction failed; falling back to system");
                 effectiveVkMode = "system";
                 nativeSetenv("RE2_VK_DRIVER", "system");
             }

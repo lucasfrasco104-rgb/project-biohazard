@@ -85,6 +85,46 @@ static void setSummary(const char* fmt, const char* a, const char* b = "",
     __android_log_print(ANDROID_LOG_INFO, "RE2Recomp", "%s", g_vk_summary);
 }
 
+/* FristOneRR v3.7.0 TEST driver cache guard (reviewer ressalva,
+ * 2026-12-27): Re7Activity points RE2_MESA_CACHE_DIR at the
+ * separate mesa_cache_frist370 dir when the pre-Kraid test driver
+ * is selected, and android_main mirrors it into
+ * MESA_SHADER_CACHE_DIR/XDG_CACHE_HOME before this preflight. If
+ * v3.7.0 extracted but then fails to load/probe here, the
+ * fallback session (rc17, System, or Auto on Adreno) would
+ * otherwise write another driver's compiled binaries into the
+ * test driver's cache dir. So once the effective driver is
+ * chosen: if its name does not contain "v3.7.0" and a cache env
+ * still ends in mesa_cache_frist370, switch it to the sibling
+ * mesa_cache dir. This runs inside re2LoadCustomVulkanDriver,
+ * before android_main loads DXVK / creates any device, so the
+ * driver that actually compiles shaders sees the right dir.
+ * No-op in every normal session (env never has that suffix). */
+static void fixMesaCacheForEffectiveDriver(const char* effectiveName) {
+    if (effectiveName && std::strstr(effectiveName, "v3.7.0")) return;
+    static const char* kEnvs[] = {
+        "MESA_SHADER_CACHE_DIR", "XDG_CACHE_HOME", "RE2_MESA_CACHE_DIR" };
+    static const char kSuffix[] = "mesa_cache_frist370";
+    const size_t suffixLen = sizeof(kSuffix) - 1;
+    for (const char* env : kEnvs) {
+        const char* cur = std::getenv(env);
+        if (!cur) continue;
+        std::string path(cur);
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        if (path.size() < suffixLen
+                || path.compare(path.size() - suffixLen, suffixLen, kSuffix) != 0)
+            continue;
+        std::string fixed = path.substr(0, path.size() - suffixLen) + "mesa_cache";
+        mkdir(fixed.c_str(), 0777);
+        setenv(env, fixed.c_str(), 1);
+        __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
+            "Vulkan driver: effective driver '%s' is not FristOneRR v3.7.0 (teste); "
+            "%s switched %s -> %s so the fallback session does not write "
+            "into the test driver's Mesa cache",
+            effectiveName ? effectiveName : "?", env, path.c_str(), fixed.c_str());
+    }
+}
+
 #ifdef RE2_ADRENOTOOLS
 /* Pure ICD drivers (e.g. PanVK) export only vk_icd* symbols, not vkGetInstanceProcAddr.
  * The NDK vulkan.h does not declare the ICD negotiation entry points, so declare them here. */
@@ -375,6 +415,9 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId, uint32_t* outApiV
  * absent. Missing optional items are logged, never fatal here; this does NOT prove
  * stock Mali will open the game. Kill-switch: RE2_VK_PREFLIGHT=0. */
 static void probeSystemDriverPreflight() {
+    /* Every caller is a terminal System path: the effective
+     * driver is System, never the v3.7.0 test driver. */
+    fixMesaCacheForEffectiveDriver("System Vulkan");
     setenv("RE2_VK_SYSTEM", "1", 1);
     const char* ks = std::getenv("RE2_VK_PREFLIGHT");
     if (ks && *ks && std::atoi(ks) == 0) return;
@@ -1039,6 +1082,7 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
          * driver-reported deviceName does not distinguish v27 R3
          * from v26 R8); android_main only substring-matches it. */
         setenv("RE2_VK_EFFECTIVE_NAME", cand.name.c_str(), 1);
+        fixMesaCacheForEffectiveDriver(cand.name.c_str());
         if (wantDxvk321 && !dev321Ok)
             __android_log_print(ANDROID_LOG_WARN, "RE2Recomp",
                 "Vulkan driver: '%s' lacks DXVK 3.2.1 requirements [%s] and no fallback candidate remains; android_main will fall back to DXVK 2.6.9",
@@ -1097,6 +1141,7 @@ extern "C" void re2LoadCustomVulkanDriver(const char* tempDir) {
     }
 #else
     (void)tempDir;
+    fixMesaCacheForEffectiveDriver("System Vulkan");
     setSummary("Vulkan driver: System (libadrenotools disabled)", "");
 #endif
 }

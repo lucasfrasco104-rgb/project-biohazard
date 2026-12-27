@@ -174,6 +174,8 @@ public class Launcher extends Activity {
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
+    static final String PREF_LIGHT_PROFILE = "light_profile"; // default ON (2026-12-27 test build): seed_re7_config forces the light effect set (known keys only); off reseeds the preset config; applies next game start
+    static final String PREF_SHADER_LIGHT = "shader_light_swap"; // opt-in, default OFF: light-shader swap infrastructure; no candidate registered yet (no-op, logged), never changes the image by default
     static final String PREF_TSO_FAST = "tso_fast"; // opt-in, default OFF: SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
@@ -201,7 +203,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, lightProfileBtn, shaderLightBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -551,6 +553,8 @@ public class Launcher extends Activity {
         if ("system".equals(mode)) return getString(R.string.drv_system);
         if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode))
             return getString(R.string.drv_frist401);
+        if (VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(mode))
+            return getString(R.string.drv_frist370);
         if (VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode))
             return getString(R.string.drv_rc17);
         if (VulkanDriverManager.MODE_PANVK_JIM.equals(mode))
@@ -693,6 +697,10 @@ public class Launcher extends Activity {
         if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
         boolean tsoFast = p.getBoolean(PREF_TSO_FAST, false);
         if (tsoFastBtn != null) tsoFastBtn.setText(getString(R.string.setting_tso_fast, getString(tsoFast ? R.string.opt_on : R.string.opt_off)));
+        boolean lightProfile = p.getBoolean(PREF_LIGHT_PROFILE, true);
+        if (lightProfileBtn != null) lightProfileBtn.setText(getString(R.string.setting_light_profile, getString(lightProfile ? R.string.opt_on : R.string.opt_off)));
+        boolean shaderLight = p.getBoolean(PREF_SHADER_LIGHT, false);
+        if (shaderLightBtn != null) shaderLightBtn.setText(getString(R.string.setting_shader_light, getString(shaderLight ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -1194,7 +1202,8 @@ public class Launcher extends Activity {
                     : VulkanDriverManager.MODE_QUALCOMM_886.equals(mode) ? "Qualcomm v886.6"
                     : VulkanDriverManager.MODE_QUALCOMM_891.equals(mode) ? "Qualcomm v891.17"
                     : "system".equals(mode) ? "System"
-                    : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR"
+                    : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR v4.0.1"
+                    : VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(mode) ? "PanVK FristOneRR v3.7.0 teste"
                     : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
                     : VulkanDriverManager.MODE_PANVK_JIM.equals(mode) ? "PanVK Jim r11"
                     : VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode) ? "malisx2 Valkyrie"
@@ -1373,6 +1382,10 @@ public class Launcher extends Activity {
         modes.add(VulkanDriverManager.MODE_QUALCOMM_891);
         modes.add("system");
         modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST);
+        // Test option (2026-12-27): pre-Kraid FristOneRR v3.7.0,
+        // explicit only, right after the v4.0.1 default it A/Bs
+        // against; Auto and the rc17 fallback are unchanged.
+        modes.add(VulkanDriverManager.MODE_BUNDLED_FRIST370);
         modes.add(VulkanDriverManager.MODE_BUNDLED_RC17);
         // Mali options (1.0.15): explicit only, never the default;
         // native-gated to Mali, logged FristOneRR fallback. The
@@ -1579,6 +1592,7 @@ public class Launcher extends Activity {
                 + dirSize(new File(u, "vk_pipeline.cache.tmp"));
         long mesaBytes = dirSize(new File(u, "mesa_cache"))
                 + dirSize(new File(getCacheDir(), "mesa_cache"))
+                + dirSize(new File(getCacheDir(), "mesa_cache_frist370"))
                 + dirSize(new File(getCacheDir(), "adrenotools"));
         if (clearJitBtn != null) {
             clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, cacheSizeLabel(jitBytes)));
@@ -4500,14 +4514,19 @@ public class Launcher extends Activity {
                     getSharedPreferences(PREFS, MODE_PRIVATE);
             String dmode = dp.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
             boolean fristWanted = VulkanDriverManager.MODE_BUNDLED_FRIST.equals(dmode);
+            boolean frist370Wanted = VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(dmode);
             boolean rc17Wanted = VulkanDriverManager.MODE_BUNDLED_RC17.equals(dmode);
-            boolean bundledWanted = !fristWanted && !rc17Wanted && !"system".equals(dmode) && !"turnip".equals(dmode)
+            boolean bundledWanted = !fristWanted && !frist370Wanted && !rc17Wanted && !"system".equals(dmode) && !"turnip".equals(dmode)
                     && VulkanDriverManager.findSelected(this, dp) == null;
-            if (bundledWanted || fristWanted || rc17Wanted) {
+            if (bundledWanted || fristWanted || frist370Wanted || rc17Wanted) {
                 android.content.Context appCtx = getApplicationContext();
                 Thread t = new Thread(
                         () -> {
-                            if (!rc17Wanted) VulkanDriverManager.ensureBundledFristOneRR(appCtx);
+                            if (frist370Wanted) {
+                                VulkanDriverManager.ensureBundledFrist370(appCtx);
+                            } else if (!rc17Wanted) {
+                                VulkanDriverManager.ensureBundledFristOneRR(appCtx);
+                            }
                             VulkanDriverManager.ensureBundledPanVk(appCtx);
                         },
                         "bundled-panvk-extract");
@@ -4891,6 +4910,29 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_TSO_FAST, !p.getBoolean(PREF_TSO_FAST, false)).apply();
             updateSettingButtons();
         });
+        // Light in-game profile (default ON in this test build):
+        // Re7Activity exports HP_RE7_LIGHT_PROFILE at boot and
+        // seed_re7_config forces the light effect set (known INI
+        // keys only, no resolution/AA-under-Interlaced change).
+        // Toggling changes the config signature, so the next game
+        // start reseeds; turning it off reseeds the preset config.
+        lightProfileBtn = new Button(this);
+        lightProfileBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_LIGHT_PROFILE, !p.getBoolean(PREF_LIGHT_PROFILE, true)).apply();
+            updateSettingButtons();
+        });
+        // Light-shader swap infrastructure (opt-in, default OFF):
+        // no expensive-shader candidate is registered yet, so ON
+        // is currently a logged no-op; it exists so a candidate
+        // identified from a phone log can land behind this same
+        // toggle without changing the default image.
+        shaderLightBtn = new Button(this);
+        shaderLightBtn.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(PREF_SHADER_LIGHT, !p.getBoolean(PREF_SHADER_LIGHT, false)).apply();
+            updateSettingButtons();
+        });
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
@@ -5008,6 +5050,7 @@ public class Launcher extends Activity {
             File u = userDir(this);
             deleteRecursive(new File(u, "mesa_cache"));
             deleteRecursive(new File(getCacheDir(), "mesa_cache"));
+            deleteRecursive(new File(getCacheDir(), "mesa_cache_frist370"));
             deleteRecursive(new File(getCacheDir(), "adrenotools"));
             updateJitCacheButton();
             status.setText(R.string.status_mesa_cache_cleared);
@@ -5855,6 +5898,7 @@ public class Launcher extends Activity {
         guideLp.bottomMargin = dp(6);
         pages[0].addView(presetGuide, guideLp);
         addSettingRow(pages[0], presetBtn, R.string.caption_preset);
+        addSettingRow(pages[0], lightProfileBtn, R.string.caption_light_profile);
         addSettingRow(pages[0], resBtn, R.string.caption_res);
         addSettingRow(pages[0], aspectBtn, R.string.caption_aspect);
         addSettingRow(pages[0], interlacedBtn, R.string.caption_interlaced);
@@ -5879,6 +5923,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[1], jitPrecompileAllBtn, R.string.caption_jit_precompile_all);
         addSettingRow(pages[1], jitPrecompileWaitBtn, R.string.caption_jit_precompile_wait);
         addSettingRow(pages[1], tsoFastBtn, R.string.caption_tso_fast);
+        addSettingRow(pages[1], shaderLightBtn, R.string.caption_shader_light);
         addSettingRow(pages[1], resIdxFixBtn, R.string.caption_res_idx_fix);
         addSettingRow(pages[1], hudBtn, R.string.caption_fps_hud);
         // Driver & controls
@@ -7278,6 +7323,8 @@ public class Launcher extends Activity {
             i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
             i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, false));
+            i.putExtra("light_profile", p.getBoolean(PREF_LIGHT_PROFILE, true));
+            i.putExtra("shader_light_swap", p.getBoolean(PREF_SHADER_LIGHT, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.

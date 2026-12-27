@@ -19,6 +19,8 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
+    <string name="setting_light_profile">Perfil leve do jogo: %1$s</string>
+    <string name="setting_shader_light">Troca de shader leve (teste): %1$s</string>
     <string name="preset_low">Baixo (mais rápido · Normal)</string>
     <string name="preset_balanced">Equilibrado (recomendado · Tex 1–3 GB)</string>
     <string name="preset_high">Alto (qualidade PC · Tex 2–4 GB)</string>
@@ -47,6 +49,7 @@
     <string name="drv_import_needed_suffix">[importe o zip do driver antes]</string>
     <string name="drv_system">Vulkan do sistema</string>
     <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0)</string>
+    <string name="drv_frist370">PanVK FristOneRR v3.7.0 (TESTE, sem compilador Kraid)</string>
     <string name="drv_rc17">PanVK faux123 rc17 (embutido, reserva)</string>
     <string name="drv_turnip_gen8">Turnip Gen8 V39 (embutido, só Adreno 8xx/Gen8)</string>
     <string name="drv_panvk_jim">PanVK JimVulkan r11 (embutido, Mali, Mesa 27.0.0-devel)</string>
@@ -422,6 +425,8 @@
     <string name="settings_summary_title">CONFIGURAÇÃO ATIVA</string>
     <string name="settings_summary_note">Atualiza ao vivo conforme você muda as opções abaixo. Toque no card para expandir ou recolher.</string>
     <string name="caption_preset">Qualidade geral e nível de textura. Baixo é o mais leve; Alto usa mais memória.</string>
+    <string name="caption_light_profile">Ligado por padrão nesta build de teste: o app grava a config do jogo com os efeitos caros e pouco visíveis desligados (AO, bloom, lens flare, profundidade de campo, SSR/SSSS desligados; sombra/textura/mesh no baixo). A resolução não muda. Vale no próximo início do jogo; desligar regrava a config do preset (ajustes gráficos feitos dentro do jogo não são preservados, igual a trocar de preset).</string>
+    <string name="caption_shader_light">Desligado por padrão. Por enquanto é só a infraestrutura: nenhum shader caro foi identificado com evidência ainda, então ligar não troca nada, só registra no log. Existe para um candidato provado entrar depois atrás deste mesmo botão, sem mudar a imagem padrão.</string>
     <string name="caption_res">Menor é mais leve pra GPU e costuma ficar mais liso; maior deixa a imagem mais nítida.</string>
     <string name="caption_aspect">Como a imagem preenche a tela. Tela cheia usa o display inteiro.</string>
     <string name="caption_interlaced">Renderiza metade das linhas por frame: bem mais leve, imagem um pouco mais suave. Auto deixa o preset decidir.</string>
@@ -446,7 +451,7 @@
     <string name="caption_jit_precompile_wait">Espera a pré-compilação completa antes de entrar; dá pra entrar antes pela tela de espera.</string>
     <string name="caption_res_idx_fix">Mantém o índice interno de resolução do jogo alinhado com a sua escolha. Deixe ligado.</string>
     <string name="caption_fps_hud">Mostra FPS e tempo de frame sobre o jogo.</string>
-    <string name="caption_driver">Driver Vulkan usado pelo jogo. Auto escolhe o PanVK FristOneRR v4.0.1 embutido no Mali, com o faux123 rc17 como reserva automática; os dois continuam selecionáveis.</string>
+    <string name="caption_driver">Driver Vulkan usado pelo jogo. Auto escolhe o PanVK FristOneRR v4.0.1 embutido no Mali, com o faux123 rc17 como reserva automática; os dois continuam selecionáveis. O FristOneRR v3.7.0 (TESTE, compilador anterior ao Kraid) é só opção de teste manual, nunca o padrão.</string>
     <string name="caption_import_driver">Adiciona um driver Vulkan personalizado (.zip/.so) e já seleciona ele. No Mali o validado é o PanVK; driver errado pode impedir o jogo de abrir.</string>
     <string name="caption_touch">Controles na tela. Auto esconde quando um controle está conectado.</string>
     <string name="caption_rumble">Pra onde vai a vibração: controle, celular, os dois ou desligado.</string>

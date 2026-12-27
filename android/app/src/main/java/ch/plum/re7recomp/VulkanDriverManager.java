@@ -43,7 +43,7 @@ import java.util.zip.ZipInputStream;
  * Turnip v26 on Adreno 6xx / 7xx <Vk1.3, FristOneRR on Mali.
  */
 final class VulkanDriverManager {
-    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnipgen8 | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:panvk-faux123-rc17 | panvk-jim-r11 | malisx2-valkyrie | custom:<id>
+    static final String PREF_DRIVER_MODE = "vk_driver";        // auto | turnipgen8 | turnip27 | turnip (v26 R8) | qualcomm886 | qualcomm891 (import-only) | system | bundled:fristonerr-v4.0.1 | bundled:fristonerr-v3.7.0-test | bundled:panvk-faux123-rc17 | panvk-jim-r11 | malisx2-valkyrie | custom:<id>
     /** Bundled Turnip v27.0.0-R3 (StevenMXZ v40, Mesa 27.0.0, Adreno
      *  6xx/7xx/8xx unified). Explicit selection, plus Auto fallback
      *  behind Gen8 V39 on Adreno 8xx (Auto on 6xx/legacy 7xx stays
@@ -143,6 +143,15 @@ final class VulkanDriverManager {
      *  faux123 rc17 as automatic fallback); the explicit mode pins
      *  it even when an imported driver exists. */
     static final String MODE_BUNDLED_FRIST = "bundled:fristonerr-v4.0.1";
+    /** Explicit TEST mode for the bundled FristOneRR v3.7.0 driver
+     *  below (owner order 2026-12-27: "Coloca a 3.7 entao como
+     *  teste" + "corrija o kfail se ele ainda existir nela").
+     *  v3.7.0 predates the Kraid shader compiler (introduced in
+     *  v4.0.0), so the kfail470 Kraid panic class cannot occur in
+     *  it; it exists to A/B whether leaving Kraid behind is worth
+     *  losing the new compiler. Explicit only, never Auto, never
+     *  the fallback: Auto/default stay v4.0.1, fallback rc17. */
+    static final String MODE_BUNDLED_FRIST370 = "bundled:fristonerr-v3.7.0-test";
     /** Explicit mode for the bundled faux123 rc17 driver: the
      *  pre-6.0.4 Mali default, kept selectable and as the Auto /
      *  FristOneRR fallback. */
@@ -214,10 +223,57 @@ final class VulkanDriverManager {
             BUNDLED_PANVK_ID, BUNDLED_PANVK_NAME, BUNDLED_PANVK_LIB,
             BUNDLED_PANVK_LIB_BYTES, BUNDLED_PANVK_LIB_SHA256,
             BUNDLED_PANVK_ASSETS, "bundled PanVK rc17");
+    /* Bundled TEST driver (owner order 2026-12-27): PanVK
+     * FristOneRR v3.7.0, the exact official release zip
+     * PanVK-FristOneRR-V.3.7.0.zip from
+     * FristOneRR/FristOneRR-Panvk-Driver tag v3.7.0 (zip sha256
+     * 6e9129a3b9db5204c315df2ba5836fb88dea063686a0d11426de992e9e2409c5,
+     * verified against the published hash before embedding;
+     * meta.json: Mesa 27, minApi 28, libraryName
+     * libvulkan_panfrost.so, Valhall G57 main target). Same
+     * base64-asset-parts pattern as v4.0.1/rc17; its
+     * LICENSE-Mesa.txt (MIT) is extracted next to the library.
+     * Why: v4.0.0 introduced the Kraid shader compiler and the
+     * kfail470 panic is a Kraid failure (the v4.0.1 library
+     * literally contains the "kfail470: NIR value" / "Kraid
+     * failed" strings); the v3.7.0 library contains no Kraid
+     * code at all (zero "kraid" strings vs 84 in v4.0.1), so
+     * that panic class does not exist here -- it uses the older
+     * Panfrost/Bifrost compiler. The app-side guard still
+     * applies unchanged: the effective-driver name contains
+     * "FristOneRR", so android_main.c keeps the
+     * R11G11B10->RGBA16F remap (HP_R11G11B10_RGBA16F=1) active
+     * on Mali + DXVK 3.2.1/3.1.1/3.2.0/3.1.0 exactly as with
+     * v4.0.1, so the packed format that triggered kfail470
+     * never reaches either compiler and the A/B stays fair
+     * (same remap cost on both). The author's "wrapper 3.1.0"
+     * requirement is Winlator-only; this app loads the driver
+     * directly (adrenotools-style custom driver, no wrapper),
+     * the same path v4.0.1/rc17 already use. Explicit
+     * selection only; extraction/load failure falls back,
+     * logged, to rc17 (never silently to v4.0.1, so a test log
+     * can never be mistaken for a v3.7.0 run). Its Mesa shader
+     * cache is a separate dir (Re7Activity), so Kraid-compiled
+     * and pre-Kraid-compiled binaries never share a cache. */
+    static final String BUNDLED_FRIST370_NAME =
+            "PanVK FristOneRR v3.7.0 (teste, sem Kraid, bundled)";
+    private static final String BUNDLED_FRIST370_ID = "panvk-fristonerr-v3.7.0";
+    private static final long BUNDLED_FRIST370_LIB_BYTES = 24195096L;
+    private static final String BUNDLED_FRIST370_LIB_SHA256 =
+            "e6e92930cc70f3fae6d7157c5de71598f27b4b1fdfce89504f6c8b6aeda12801";
+    private static final String[] BUNDLED_FRIST370_ASSETS = {
+            "panvk_frist370.adpkg.zip.b64.part01", "panvk_frist370.adpkg.zip.b64.part02",
+            "panvk_frist370.adpkg.zip.b64.part03", "panvk_frist370.adpkg.zip.b64.part04",
+            "panvk_frist370.adpkg.zip.b64.part05" };
+
     private static final BundledSpec SPEC_FRIST = new BundledSpec(
             BUNDLED_FRIST_ID, BUNDLED_FRIST_NAME, BUNDLED_PANVK_LIB,
             BUNDLED_FRIST_LIB_BYTES, BUNDLED_FRIST_LIB_SHA256,
             BUNDLED_FRIST_ASSETS, "bundled PanVK FristOneRR v4.0.1");
+    private static final BundledSpec SPEC_FRIST370 = new BundledSpec(
+            BUNDLED_FRIST370_ID, BUNDLED_FRIST370_NAME, BUNDLED_PANVK_LIB,
+            BUNDLED_FRIST370_LIB_BYTES, BUNDLED_FRIST370_LIB_SHA256,
+            BUNDLED_FRIST370_ASSETS, "bundled PanVK FristOneRR v3.7.0 (teste)");
 
     static final class CustomDriver {
         final String id;
@@ -373,6 +429,14 @@ final class VulkanDriverManager {
      *  the caller then falls back to auto (rc17 chain). */
     static synchronized CustomDriver ensureBundledFristOneRR(Context ctx) {
         return ensureBundled(ctx, SPEC_FRIST);
+    }
+
+    /** Extract (once, only when explicitly selected as the test
+     *  driver) and return the bundled FristOneRR v3.7.0, or null
+     *  on failure -- the caller then falls back, logged, to
+     *  rc17. Never called by Auto. */
+    static synchronized CustomDriver ensureBundledFrist370(Context ctx) {
+        return ensureBundled(ctx, SPEC_FRIST370);
     }
 
     private static CustomDriver ensureBundled(Context ctx, BundledSpec spec) {

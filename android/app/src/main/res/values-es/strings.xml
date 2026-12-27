@@ -19,6 +19,8 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
+    <string name="setting_light_profile">Perfil ligero del juego: %1$s</string>
+    <string name="setting_shader_light">Cambio de shader ligero (prueba): %1$s</string>
     <string name="preset_low">Bajo (más rápido · Normal)</string>
     <string name="preset_balanced">Equilibrado (recomendado · Tex 1–3 GB)</string>
     <string name="preset_high">Alto (calidad PC · Tex 2–4 GB)</string>
@@ -47,6 +49,7 @@
     <string name="drv_import_needed_suffix">[importa antes el zip del controlador]</string>
     <string name="drv_system">Vulkan del sistema</string>
     <string name="drv_frist401">PanVK FristOneRR v4.0.1 (Mesa 27.0.0)</string>
+    <string name="drv_frist370">PanVK FristOneRR v3.7.0 (PRUEBA, sin compilador Kraid)</string>
     <string name="drv_rc17">PanVK faux123 rc17 (integrado, respaldo)</string>
     <string name="drv_turnip_gen8">Turnip Gen8 V39 (integrado, solo Adreno 8xx/Gen8)</string>
     <string name="drv_panvk_jim">PanVK JimVulkan r11 (integrado, Mali, Mesa 27.0.0-devel)</string>
@@ -422,6 +425,8 @@
     <string name="settings_summary_title">CONFIGURACIÓN ACTIVA</string>
     <string name="settings_summary_note">Se actualiza en vivo al cambiar las opciones de abajo. Toca la tarjeta para expandir o contraer.</string>
     <string name="caption_preset">Calidad general y nivel de texturas. Bajo es lo más ligero; Alto usa más memoria.</string>
+    <string name="caption_light_profile">Activado por defecto en esta build de prueba: la app graba la config del juego con los efectos caros y poco visibles apagados (AO, bloom, lens flare, profundidad de campo, SSR/SSSS apagados; sombra/textura/mesh en bajo). La resolución no cambia. Vale en el próximo inicio del juego; apagarlo regraba la config del preset (los ajustes gráficos hechos dentro del juego no se conservan, igual que al cambiar de preset).</string>
+    <string name="caption_shader_light">Apagado por defecto. Por ahora es solo la infraestructura: aún no se identificó ningún shader caro con evidencia, así que activarlo no cambia nada, solo lo registra en el log. Existe para que un candidato probado entre después detrás de este mismo botón sin cambiar la imagen predeterminada.</string>
     <string name="caption_res">Menor es más ligero para la GPU y suele ir más fluido; mayor da una imagen más nítida.</string>
     <string name="caption_aspect">Cómo llena la imagen la pantalla. Pantalla completa usa todo el display.</string>
     <string name="caption_interlaced">Renderiza la mitad de líneas por frame: mucho más ligero, imagen algo más suave. Auto deja decidir al preset.</string>
@@ -446,7 +451,7 @@
     <string name="caption_jit_precompile_wait">Espera la precompilación completa antes de entrar; puedes entrar antes desde la pantalla de espera.</string>
     <string name="caption_res_idx_fix">Mantiene el índice interno de resolución del juego alineado con tu elección. Déjalo activado.</string>
     <string name="caption_fps_hud">Muestra FPS y tiempo de frame sobre el juego.</string>
-    <string name="caption_driver">Driver Vulkan que usa el juego. Auto elige PanVK FristOneRR v4.0.1 integrado en Mali, con faux123 rc17 como respaldo automático; ambos siguen siendo seleccionables.</string>
+    <string name="caption_driver">Driver Vulkan que usa el juego. Auto elige PanVK FristOneRR v4.0.1 integrado en Mali, con faux123 rc17 como respaldo automático; ambos siguen siendo seleccionables. FristOneRR v3.7.0 (PRUEBA, compilador anterior a Kraid) es solo una opción de prueba manual, nunca el predeterminado.</string>
     <string name="caption_import_driver">Añade un driver Vulkan personalizado (.zip/.so) y lo selecciona al instante. En Mali el validado es PanVK; un driver equivocado puede impedir que el juego abra.</string>
     <string name="caption_touch">Controles en pantalla. Auto los oculta con un mando conectado.</string>
     <string name="caption_rumble">A dónde va la vibración: mando, teléfono, ambos o apagado.</string>

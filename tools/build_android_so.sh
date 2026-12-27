@@ -1,6 +1,11 @@
 #!/bin/sh
 # Build libmain.so + libSDL3.so + libadrenotools hooks (+ bundled Mesa Turnip) for arm64-v8a.
-# env: ANDROID_SDK (default /sdk), JOBS (default 14)
+# env: ANDROID_SDK (default /sdk), JOBS (default nproc+2, capped 16)
+# Build-time fix (2026-12-27): the old fixed -j14 oversubscribes
+# the 4-vCPU GitHub runner compiling 14 DXVK C++ backends at once
+# (memory thrash on cache misses, no benefit on ccache hits).
+# nproc+2 keeps the pipe full without thrashing; an explicit
+# JOBS env always wins, exactly as before.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SDK=${ANDROID_SDK:-/sdk}
@@ -10,6 +15,12 @@ CMAKE=${CMAKE:-$SDK/cmake/3.31.6/bin/cmake}
 [ -x "$CMAKE" ] || CMAKE=$(command -v cmake)
 NINJA=${NINJA:-$SDK/cmake/3.31.6/bin/ninja}
 [ -x "$NINJA" ] || NINJA=$(command -v ninja)
+if [ -z "$JOBS" ]; then
+  JOBS=$(nproc 2>/dev/null || echo 4)
+  JOBS=$((JOBS + 2))
+  [ "$JOBS" -gt 16 ] && JOBS=16
+fi
+echo "native build jobs: $JOBS"
 BD=$ROOT/build/android-lazy
 mkdir -p "$BD"
 # Optional ccache (content-addressed object cache for the 14 native
@@ -35,8 +46,8 @@ fi
 $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" $CCACHE_ARGS \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DW64_LAZY_JIT=ON > "$BD.cmake.log" 2>&1 || { tail -40 "$BD.cmake.log"; exit 1; }
-if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"${JOBS:-14}" "$@"; exit $?; fi
-"$NINJA" -C "$BD" -j"${JOBS:-14}" main hp_dxvk_192 hp_dxvk_269 hp_dxvk_1103 hp_dxvk_321 hp_dxvk_271 hp_dxvk_311 hp_dxvk_173 hp_dxvk_172 hp_dxvk_155 hp_dxvk_pan hp_dxvk_320 hp_dxvk_310 hp_dxvk_270 hp_dxvk_262
+if [ $# -gt 0 ]; then "$NINJA" -C "$BD" -j"$JOBS" "$@"; exit $?; fi
+"$NINJA" -C "$BD" -j"$JOBS" main hp_dxvk_192 hp_dxvk_269 hp_dxvk_1103 hp_dxvk_321 hp_dxvk_271 hp_dxvk_311 hp_dxvk_173 hp_dxvk_172 hp_dxvk_155 hp_dxvk_pan hp_dxvk_320 hp_dxvk_310 hp_dxvk_270 hp_dxvk_262
 J="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$J"
 S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
@@ -53,7 +64,7 @@ for b in libhp_dxvk_192.so libhp_dxvk_269.so libhp_dxvk_1103.so libhp_dxvk_321.s
   "$S" --strip-unneeded -o "$J/$b" "$BSRC"
 done
 if [ -d "$BD/adrenotools" ]; then
-  "$NINJA" -C "$BD" -j"${JOBS:-14}" main_hook file_redirect_hook gsl_alloc_hook hook_impl
+  "$NINJA" -C "$BD" -j"$JOBS" main_hook file_redirect_hook gsl_alloc_hook hook_impl
   for h in libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so libhook_impl.so; do
     SRC=$(find "$BD/adrenotools" -name "$h" | head -n1)
     [ -n "$SRC" ] && "$S" --strip-unneeded -o "$J/$h" "$SRC"
@@ -80,7 +91,7 @@ done
 # never fetched, warn and ship without it -- the launcher then
 # reports the engine as missing, honestly.
 if [ -f "$ROOT/third_party/ffmpeg-android/lib/libavcodec.a" ]; then
-  "$NINJA" -C "$BD" -j"${JOBS:-14}" hp_cutscene
+  "$NINJA" -C "$BD" -j"$JOBS" hp_cutscene
   CSRC=$(find "$BD" -name libhp_cutscene.so | head -n1)
   if [ -z "$CSRC" ]; then
     echo "ERROR: libhp_cutscene.so was not built although FFmpeg is present" >&2
