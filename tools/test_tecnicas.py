@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Evidence check for the 8 dev techniques in the single test build
-(1.0.36-aot.1/code 10108). Each technique is verified against the
+(1.0.39-aot.1/code 10111). Each technique is verified against the
 code as it stands -- already-existing mechanisms are documented,
 not duplicated, and the prohibited black-screen flags stay OFF.
 See BUILD_UNICA_REPORT.md for the item-by-item account.
@@ -50,8 +50,9 @@ check("Hot fields last, one per cache line" in k32,
 check("_Alignas(64) _Atomic uint64_t v;" in wave12
       and "counter64 must occupy one cache line" in wave12,
       "(3) wave12 counters padded to one cache line (static-asserted)")
-check('sizeof(cs_lock_t) == 64' in k32 and 'sizeof(srw_t) == 64' in k32,
-      "(3) CS/SRW locks one per cache line (static-asserted)")
+check('sizeof(cs_lock_t) == 128' in k32 and 'sizeof(srw_t) == 128' in k32
+      and "hot line + stats line" in k32,
+      "(3) CS/SRW hot fields own first cache line, stats second (static-asserted)")
 check("HP_SL_BATCH" in superlog,
       "(3) superlog counters have TLS-batched opt-in (HP_SL_BATCH=1)")
 

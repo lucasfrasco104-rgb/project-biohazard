@@ -277,6 +277,7 @@ public class Re7Activity extends SDLActivity {
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
         boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", true) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, true);
         boolean tsoFast = (in != null && in.hasExtra("tso_fast")) ? in.getBooleanExtra("tso_fast", false) : prefs.getBoolean(Launcher.PREF_TSO_FAST, false);
+        boolean workerYield = (in != null && in.hasExtra("worker_yield")) ? in.getBooleanExtra("worker_yield", false) : prefs.getBoolean(Launcher.PREF_WORKER_YIELD, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -312,8 +313,6 @@ public class Re7Activity extends SDLActivity {
         // fallback (direct/autostart launches). Exported as
         // HP_CHEAT_* below; the runtime records the request and
         // writes nothing without a verified memory profile.
-        boolean lightProfile = (in != null && in.hasExtra("light_profile")) ? in.getBooleanExtra("light_profile", true) : prefs.getBoolean(Launcher.PREF_LIGHT_PROFILE, true);
-        boolean shaderLight = (in != null && in.hasExtra("shader_light_swap")) ? in.getBooleanExtra("shader_light_swap", false) : prefs.getBoolean(Launcher.PREF_SHADER_LIGHT, false);
         boolean cheatHealth = (in != null && in.hasExtra("cheat_health")) ? in.getBooleanExtra("cheat_health", false) : prefs.getBoolean(Launcher.PREF_CHEAT_HEALTH, false);
         boolean cheatAmmo = (in != null && in.hasExtra("cheat_ammo")) ? in.getBooleanExtra("cheat_ammo", false) : prefs.getBoolean(Launcher.PREF_CHEAT_AMMO, false);
         boolean cheatNoReload = (in != null && in.hasExtra("cheat_no_reload")) ? in.getBooleanExtra("cheat_no_reload", false) : prefs.getBoolean(Launcher.PREF_CHEAT_NO_RELOAD, false);
@@ -382,8 +381,23 @@ public class Re7Activity extends SDLActivity {
         // debug.re7recomp.env SE64_JIT_TSO=... still wins natively
         // (env_from_property runs after this). Applies next start.
         nativeSetenv("SE64_JIT_TSO", tsoFast ? "4" : "3");
-        nativeSetenv("HP_RE7_LIGHT_PROFILE", lightProfile ? "1" : "0");
-        nativeSetenv("HP_SHADER_LIGHT_SWAP", shaderLight ? "1" : "0");
+        // Lock-dispute measurement (10110, item 1 of the weeks
+        // plan): per-lock CS/SRW entries/contended/wait-time dump
+        // ([cs-stats]) rides the same perf_log opt-in, default
+        // OFF; debug.re7recomp.env HP_CS_STATS=0/1 still wins
+        // natively (env_from_property runs after this). Pure
+        // telemetry: guest lock semantics never change.
+        nativeSetenv("HP_CS_STATS", perfLog ? "1" : "0");
+        // Worker busy-wait nap (10111, weeks-plan item 2):
+        // HP_WORKER_YIELD=1 replaces every 32nd consecutive tight
+        // sched_yield in Sleep(0)/SwitchToThread poll loops with
+        // a bounded 100 us nap (hp_worker_yield.h). Opt-in,
+        // default OFF; off exports explicit 0, the proven
+        // behaviour. debug.re7recomp.env HP_WORKER_YIELD=0/1
+        // still wins natively (env_from_property runs after
+        // this), same contract as HP_CS_STATS above. Applies
+        // next game start; measure frame ms, no FPS claim.
+        nativeSetenv("HP_WORKER_YIELD", workerYield ? "1" : "0");
         nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
         nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
         nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");

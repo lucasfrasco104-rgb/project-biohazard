@@ -705,6 +705,23 @@ static void test_cs_srw_contention(void)
         if (stats_on) {
             assert(m->recursive == 196);
             assert(atomic_load(&m->contended) > 0);
+            /* 10110 dispute measurement: entries is the exact
+             * denominator (4 threads x 50000 enters + 196
+             * recursive re-enters), SRW entries split x/s, and
+             * contended enters recorded real wait time with
+             * the futex subset never exceeding the total. */
+            assert(atomic_load(&m->entries) == 200196);
+            assert(atomic_load(&m->wait_ns) > 0);
+            assert(atomic_load(&m->futex_ns) <=
+                   atomic_load(&m->wait_ns));
+            assert(atomic_load(&m->try_fail) == 0);
+            assert(atomic_load(&srw->entries_x) == 200000);
+            assert(atomic_load(&srw->entries_s) == 200000);
+            assert(atomic_load(&srw->contended) > 0);
+            assert(atomic_load(&srw->wait_ns) > 0);
+            assert(atomic_load(&srw->futex_ns) <=
+                   atomic_load(&srw->wait_ns));
+            assert(atomic_load(&srw->try_fail) == 0);
         } else {
             assert(m->recursive == 0);
             assert(atomic_load(&m->contended) == 0);
@@ -715,12 +732,24 @@ static void test_cs_srw_contention(void)
             assert(atomic_load(&srw->spin_acq) == 0);
             assert(atomic_load(&srw->spin_iters) == 0);
             assert(atomic_load(&srw->futex_waits) == 0);
+            /* 10110 counters are equally gated: OFF means no
+             * entries/wait/try accounting at all. */
+            assert(atomic_load(&m->entries) == 0);
+            assert(atomic_load(&m->wait_ns) == 0);
+            assert(atomic_load(&m->futex_ns) == 0);
+            assert(atomic_load(&m->try_fail) == 0);
+            assert(atomic_load(&srw->entries_x) == 0);
+            assert(atomic_load(&srw->entries_s) == 0);
+            assert(atomic_load(&srw->wait_ns) == 0);
+            assert(atomic_load(&srw->futex_ns) == 0);
+            assert(atomic_load(&srw->try_fail) == 0);
         }
         printf("cs stats gate ok (HP_CS_STATS %s)\n",
                stats_on ? "on" : "off");
     }
     extern void w64_cs_srw_stats_log(void);
     w64_cs_srw_stats_log();
+    w64_cs_srw_stats_log(); /* second dump: window-delta path */
     printf("cs/srw contention stress ok\n");
 }
 

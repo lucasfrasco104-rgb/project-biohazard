@@ -15,7 +15,7 @@ Proves, from the tree alone (no javac/Android SDK needed):
   * the app-side kfail470 guard still covers v3.7.0: its effective
     driver name contains "FristOneRR", which is what android_main.c
     gates the R11G11B10->RGBA16F remap on;
-  * version is 1.0.36-aot.1 / code 10108 (bumped 2026-12-27 for the single test build; nothing uploaded yet).
+  * version is 1.0.39-aot.1 / code 10111 (10110 cleanup kept the v3.7.0 test option; 10111 adds the HP_WORKER_YIELD opt-in; nothing uploaded yet).
 Run from the tree root: python3 tools/test_driver370.py
 """
 import base64
@@ -132,8 +132,8 @@ check("ensureBundledFristOneRR(this)" in auto_block
       "Auto chain primary stays v4.0.1 (v3.7.0 never in Auto)")
 
 gradle = read("android/app/build.gradle.kts")
-check("versionCode = 10108" in gradle and 'versionName = "1.0.36-aot.1"' in gradle,
-      "version bumped for single test build: 1.0.36-aot.1 / code 10108")
+check("versionCode = 10111" in gradle and 'versionName = "1.0.39-aot.1"' in gradle,
+      "version 1.0.39-aot.1 / code 10111 (worker-yield opt-in, v3.7.0 kept)")
 
 # --- locales ---------------------------------------------------------------
 locales = ["values", "values-de", "values-pt-rBR", "values-zh-rCN", "values-es"]

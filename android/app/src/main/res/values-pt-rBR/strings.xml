@@ -19,8 +19,6 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Gráficos: %1$s</string>
-    <string name="setting_light_profile">Perfil leve do jogo: %1$s</string>
-    <string name="setting_shader_light">Troca de shader leve (teste): %1$s</string>
     <string name="preset_low">Baixo (mais rápido · Normal)</string>
     <string name="preset_balanced">Equilibrado (recomendado · Tex 1–3 GB)</string>
     <string name="preset_high">Alto (qualidade PC · Tex 2–4 GB)</string>
@@ -96,6 +94,7 @@
     <string name="setting_thermal_adaptive">Limite adaptativo térmico: %1$s</string>
     <string name="setting_topo_adapt">Workers nos núcleos fortes (experimental): %1$s</string>
     <string name="setting_tso_fast">TSO rápido (LDAPR, experimental): %1$s</string>
+    <string name="setting_worker_yield">Pausa do worker em espera ativa (experimental): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (estável)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -425,8 +424,6 @@
     <string name="settings_summary_title">CONFIGURAÇÃO ATIVA</string>
     <string name="settings_summary_note">Atualiza ao vivo conforme você muda as opções abaixo. Toque no card para expandir ou recolher.</string>
     <string name="caption_preset">Qualidade geral e nível de textura. Baixo é o mais leve; Alto usa mais memória.</string>
-    <string name="caption_light_profile">Ligado por padrão nesta build de teste: o app grava a config do jogo com os efeitos caros e pouco visíveis desligados (AO, bloom, lens flare, profundidade de campo, SSR/SSSS desligados; sombra/textura/mesh no baixo). A resolução não muda. Vale no próximo início do jogo; desligar regrava a config do preset (ajustes gráficos feitos dentro do jogo não são preservados, igual a trocar de preset).</string>
-    <string name="caption_shader_light">Desligado por padrão. Por enquanto é só a infraestrutura: nenhum shader caro foi identificado com evidência ainda, então ligar não troca nada, só registra no log. Existe para um candidato provado entrar depois atrás deste mesmo botão, sem mudar a imagem padrão.</string>
     <string name="caption_res">Menor é mais leve pra GPU e costuma ficar mais liso; maior deixa a imagem mais nítida.</string>
     <string name="caption_aspect">Como a imagem preenche a tela. Tela cheia usa o display inteiro.</string>
     <string name="caption_interlaced">Renderiza metade das linhas por frame: bem mais leve, imagem um pouco mais suave. Auto deixa o preset decidir.</string>
@@ -442,6 +439,7 @@
     <string name="caption_thermal_adaptive">Baixa o teto de FPS quando o celular esquenta, pra evitar uma queda brusca.</string>
     <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Ligado por padrão; vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>
     <string name="caption_tso_fast">Só pra teste: ordenação de memória da CPU mais leve (LDAPR no lugar de LDAR). Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado ele recompila o cache do JIT, então não meça FPS nessa sessão; meça da segunda em diante. Desligar volta ao padrão provado.</string>
+    <string name="caption_worker_yield">Só pra teste: thread trabalhadora girando em loop de espera apertado dorme 0,1 ms no lugar de cada 32º yield, liberando o núcleo dela. Desligado por padrão; vale no próximo início do jogo. Pode ajudar ou piorar o tempo do frame, então meça o mesmo trecho pesado desligado e ligado. Desligar volta ao padrão provado.</string>
     <string name="caption_turbo">Impulso só pra Adreno. Sem efeito no Mali.</string>
     <string name="caption_perf_log">Grava telemetria detalhada de desempenho no log pra diagnóstico.</string>
     <string name="caption_gpu_prof">Grava tempos de GPU no log pra diagnóstico; custo pequeno.</string>

@@ -19,8 +19,6 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Grafik: %1$s</string>
-    <string name="setting_light_profile">Leichtes Spielprofil: %1$s</string>
-    <string name="setting_shader_light">Leichter Shader-Tausch (Test): %1$s</string>
     <string name="preset_low">Niedrig (Am schnellsten · Normal)</string>
     <string name="preset_balanced">Ausgewogen (Empfohlen · 1–3 GB Tex)</string>
     <string name="preset_high">Hoch (PC-Qualität · 2–4 GB Tex)</string>
@@ -96,6 +94,7 @@
     <string name="setting_thermal_adaptive">Thermisches FPS-Limit: %1$s</string>
     <string name="setting_topo_adapt">Worker auf starken Kernen (experimentell): %1$s</string>
     <string name="setting_tso_fast">Schnelles TSO (LDAPR, experimentell): %1$s</string>
+    <string name="setting_worker_yield">Worker-Busy-Wait-Pause (experimentell): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -425,8 +424,6 @@
     <string name="settings_summary_title">AKTIVE KONFIGURATION</string>
     <string name="settings_summary_note">Aktualisiert sich live, wenn du die Optionen unten änderst. Karte antippen zum Aus-/Einklappen.</string>
     <string name="caption_preset">Gesamtqualität und Texturstärke. Niedrig ist am leichtesten; Hoch braucht mehr Speicher.</string>
-    <string name="caption_light_profile">In diesem Test-Build standardmäßig an: Die App schreibt die Spielkonfiguration mit teuren, kaum sichtbaren Effekten aus (AO, Bloom, Lens Flare, Tiefenschärfe, SSR/SSSS aus; Schatten/Textur/Mesh niedrig). Die Auflösung bleibt unverändert. Gilt ab dem nächsten Spielstart; Ausschalten schreibt die Preset-Konfiguration neu (Grafikeinstellungen im Spiel bleiben nicht erhalten, wie beim Preset-Wechsel).</string>
-    <string name="caption_shader_light">Standardmäßig aus. Bisher nur Infrastruktur: Noch kein teurer Shader mit Belegen identifiziert, Einschalten ersetzt also nichts und protokolliert nur. Er existiert, damit ein bewiesener Kandidat später hinter diesem Schalter landen kann, ohne das Standardbild zu ändern.</string>
     <string name="caption_res">Niedriger ist leichter für die GPU und meist flüssiger; höher ist schärfer.</string>
     <string name="caption_aspect">Wie das Bild den Bildschirm füllt. Vollbild nutzt das ganze Display.</string>
     <string name="caption_interlaced">Rendert halbe Zeilen pro Frame: viel leichter, etwas weicheres Bild. Auto überlässt es dem Preset.</string>
@@ -442,6 +439,7 @@
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
     <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
     <string name="caption_tso_fast">Nur zum Testen: leichtere CPU-Speicherordnung (LDAPR statt LDAR). Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit wird der JIT-Cache neu kompiliert, also keine FPS in dieser Sitzung messen; erst ab der zweiten messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
+    <string name="caption_worker_yield">Nur zum Testen: Ein Worker-Thread, der in einer engen Warteschleife kreist, pausiert 0,1 ms statt jedes 32. Yields und gibt seinen Kern frei. Standardmäßig aus; gilt ab dem nächsten Spielstart. Es kann helfen oder die Frame-Zeit verschlechtern, also dieselbe schwere Stelle aus und an messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>

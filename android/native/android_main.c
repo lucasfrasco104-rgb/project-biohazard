@@ -1216,28 +1216,20 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
      * Normal, and the High preset keeps its full effect set. Interlaced
      * forces FXAA+TAA below (checkerboard needs TAA to reconstruct). */
     int mali_defaults = (low_ram && !is_high);
-    /* Light in-game profile (owner test build 2026-12-27, default
-     * ON via launcher pref, HP_RE7_LIGHT_PROFILE=0 turns it off):
-     * forces the light effect set below using ONLY verified seed
-     * keys/values (the low preset's own values). Resolution,
-     * ImageQualityRate, RenderingMethod and -- under Interlaced --
-     * AntiAliasing are deliberately untouched (checkerboard needs
-     * TAA); samplerLodBias/useEarlyDiscard are DXVK conf, not here.
-     * The flag is part of the config signature, so toggling
-     * reseeds on next start and turning it off reseeds the preset
-     * config (in-game edits made meanwhile are not preserved --
-     * same contract as a preset/resolution change). */
-    const char *light_env = getenv("HP_RE7_LIGHT_PROFILE");
-    int light_profile = !(light_env && *light_env && atoi(light_env) == 0);
+    /* 10110 cleanup: the 10108/10109 light in-game profile was
+     * removed (owner phone test worse). The signature below is
+     * back to the pre-10108 form, so a config seeded by the
+     * light profile mismatches once and is reseeded with the
+     * preset config on first 10110 boot; after that the
+     * signature matches and the config is preserved as before. */
     int rmethod = (il_env && *il_env) ? (atoi(il_env) != 0 ? 1 : 0) : (mali_defaults ? 1 : 0);
     const char *iqr = mali_defaults ? "0.7" : "1";
     char want_sig[128], have_sig[128] = "";
     /* :mali1 suffix forces a one-time reseed on existing installs so the new
      * defaults actually land; after that the signature matches and the
      * config is preserved (never rewritten per boot). */
-    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:mali1:light%d\n",
-             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod,
-             light_profile);
+    snprintf(want_sig, sizeof want_sig, "%s:%d:%dx%d:r%d:m%d:mali1\n",
+             preset ? preset : "balanced", fps_cap, sw, sh, low_ram, rmethod);
     FILE *mf = fopen(mp, "rb");
     if (mf) {
         size_t n = fread(have_sig, 1, sizeof have_sig - 1, mf);
@@ -1311,7 +1303,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
             }
             if (cf) fclose(cf);
         }
-        w64_log("[android] light_profile=%d (config preserved, signature match)", light_profile);
         return;
     }
 
@@ -1361,21 +1352,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
          * lands on fresh seed / preset change only. */
         shd = "LOW";
     }
-    if (light_profile) {
-        /* Light set: every value is the low preset's own verified
-         * value for a key already in this seed. AO/SSSS/Bloom/
-         * LensFlare/DOF/SSR off, shadow/texture/mesh LOW, sampler
-         * Anisotropic2. MotionBlur/Chromatic/DynamicShadow/
-         * TransparentBuffer are already off/NONE in the template
-         * for every preset. No invented keys: FilmGrain,
-         * LensDistortion, ContactShadows, Particle and volumetric
-         * lighting have no verified RE7 RenderConfig key (see the
-         * mali_defaults audit above) and stay out. */
-        tex = "LOW"; samp = "Anisotropic2"; mesh = "LOW";
-        shd = "LOW"; ao = "NONE"; ssr = "OFF"; ssss = "OFF";
-        bloom = "false"; flare = "false"; dof = "false";
-        if (!rmethod) aa = "FXAA"; /* Normal only; Interlaced keeps TAA below */
-    }
     /* RE Engine's Interlaced checkerboard renderer requires TAA to reconstruct cleanly. */
     if (rmethod && strcmp(aa, "TAA") != 0 && strcmp(aa, "FXAA+TAA") != 0)
         aa = "FXAA+TAA";
@@ -1423,7 +1399,6 @@ static void seed_re7_config(const char *userdir, int sw, int sh, int fps_cap, co
     if (mf) { fputs(want_sig, mf); fclose(mf); }
     w64_log("[android] wrote re7_config.ini (DX11 Borderless %dx%d, preset=%s, %d fps, rmethod=%s, iqr=%s, ao=%s, ssss=%s, bloom=%s, flare=%s, dof=%s, shadow=%s, motionblur=false, chromatic=false, mali_defaults=%d, tex=%s, low_ram=%d, res_idx=%d of %d modes)",
             sw, sh, preset ? preset : "balanced", fps_cap, rmethod ? "Interlaced" : "Normal", iqr, ao, ssss, bloom, flare, dof, shd, mali_defaults, tex, low_ram, res_idx, n_modes);
-    w64_log("[android] light_profile=%d (HP_RE7_LIGHT_PROFILE; known keys only, resolution/IQR untouched, AA=%s)", light_profile, aa);
 }
 
 static int cmp_str_asc(const void *a, const void *b)
@@ -1748,24 +1723,6 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     int is_dxvk_legacy = (is_dxvk_17x || is_dxvk_155);
     /* Boot log of the EFFECTIVE DXVK version (after any loader
      * fallback), so a phone log always proves which backend ran. */
-    {
-        /* Light-shader swap infrastructure (opt-in, default OFF,
-         * HP_SHADER_LIGHT_SWAP=1): NO expensive-shader candidate
-         * is registered yet -- there is no per-shader GPU-time
-         * evidence from the owner's phone identifying a safe
-         * replacement, and inventing one risks the image. The
-         * toggle/env/log path exists so a candidate identified
-         * from a phone log (shader hash + measured cost) can be
-         * registered here behind the same default-OFF toggle in
-         * a later build. Until then ON is an explicit logged
-         * no-op and the image is bit-identical either way. */
-        static const char *const hp_shader_light_candidates[] = { NULL };
-        const char *sl = getenv("HP_SHADER_LIGHT_SWAP");
-        int sl_on = (sl && *sl && atoi(sl) != 0);
-        w64_log("[shader-light] swap=%s candidates=%d (infrastructure only; no candidate registered, no shader replaced)",
-                sl_on ? "on" : "off",
-                (int)(sizeof hp_shader_light_candidates / sizeof hp_shader_light_candidates[0]) - 1);
-    }
     w64_log("[dxvk] effective backend=%s requested=%s fallback=%s driver='%s' (6.0.4: 3.2.1+FristOneRR definitive default, 2.6.9+rc17 fallback)",
             dxvk_loaded_name, dxvk_req ? dxvk_req : "(null)",
             dxvk321_downgraded ? (dxvk_req_is_320 ? "dxvk320-requirements" : dxvk_req_is_310 ? "dxvk310-requirements" : dxvk_req_is_311 ? "dxvk311-requirements" : "dxvk321-requirements") : "none",

@@ -7,6 +7,7 @@
 #include "w64.h"
 #include "hp_wave2.h"
 #include "hp_wave12.h"
+#include "hp_worker_yield.h"
 #include "hp_sched.h"
 #include <errno.h>
 #include <pthread.h>
@@ -609,19 +610,36 @@ void w64_spin_stats(uint64_t out[6])
 
 /* ------------------------------------------------------------------ critical sections */
 /* 10105: per-lock CS/SRW contention dump, called from the
- * profiler [sys] snapshot (core.c). Totals + top-5 contended
- * CS locks (guest address) so the next optimisation targets a
+ * profiler [sys] snapshot (core.c). Totals + top contended
+ * locks (guest address) so the next optimisation targets a
  * named lock instead of a family average. Plain/atomic relaxed
  * reads: telemetry, never logic. 10106: OPT-IN
  * (HP_CS_STATS=1 exactly); unset/0 silences the dump AND gates
- * every per-lock counter increment below
- * (contended/spin_acq/spin_iters/futex_waits/recursive), the
- * 10104 behaviour -- instrumentation with atomics on the
- * contended path and no proof of lower ms does not stay
- * default. Off costs one relaxed load on the
- * contended/recursive path and no atomic RMW on the lock line. The pre-existing
- * global g_spin_* counters (w64_spin_stats) are not gated:
- * they predate 10105 and other [sys] consumers read them. */
+ * every per-lock counter increment below, the 10104 behaviour
+ * -- instrumentation with atomics and no proof of lower ms
+ * does not stay default. The pre-existing global g_spin_*
+ * counters (w64_spin_stats) are not gated: they predate 10105
+ * and other [sys] consumers read them.
+ *
+ * 10110 (weeks plan item 1, measurement only): the 10105 dump
+ * counted contended/spin/futex/recursive but had no entry
+ * denominator and no wait TIME, so it could not answer
+ * "dispute vs repeated call" nor convert contention to ms.
+ * Added, all behind the same HP_CS_STATS=1 gate (exported by
+ * Re7Activity from the perf_log toggle, default OFF;
+ * debug.re7recomp.env HP_CS_STATS=0/1 wins natively):
+ * per-lock entries (CS total; SRW split exclusive/shared),
+ * try_fail, wait_ns (spin+futex, contended path only) and
+ * futex_ns (the slept subset), window deltas in the dump and
+ * top locks ranked by wait time. Guest semantics unchanged:
+ * counters/clock reads only, no spin/futex behaviour change.
+ * OFF cost: one __thread load + predictable branch per enter
+ * (cs_stats_on_fast), no atomic RMW, no clock read. ON cost
+ * is measurement distortion by design (entries is an atomic
+ * RMW on the lock's second cache line; contended enters pay
+ * 2-3 monotonic clock reads): ratios and wait-ms are the
+ * product, FPS in a stats session is NOT comparable to a
+ * stats-off session. */
 static int cs_stats_on(void)
 {
     static _Atomic int on = -1;
@@ -633,17 +651,56 @@ static int cs_stats_on(void)
                 &on, &expected, v, memory_order_relaxed,
                 memory_order_relaxed))
             v = expected;
+        else if (v)
+            w64_log("[cs-stats] on (HP_CS_STATS=1 opt-in; entries/contended/wait-time per lock, dump with [sys]; measurement session FPS is not comparable to stats-off)");
     }
     return v;
+}
+/* Hot-path gate: the env value is immutable after first parse
+ * (cs_stats_on caches globally), so a per-thread copy is exact
+ * and OFF costs a __thread load instead of an atomic load. */
+static inline int cs_stats_on_fast(void)
+{
+    static __thread int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) cached = cs_stats_on();
+    return cached;
+}
+/* Monotonic ns for contended-wait timing (stats path only). */
+static inline uint64_t lock_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Record one contended acquire: total wait since the first
+ * failed CAS (t0) and, when the enter fell to futex
+ * (t_futex != 0), the slept subset. Called only when stats
+ * are on and only on the contended path. */
+static inline void lock_stats_note_wait(_Atomic uint64_t *wait_ns,
+                                        _Atomic uint64_t *futex_ns,
+                                        uint64_t t0, uint64_t t_futex)
+{
+    uint64_t now = lock_now_ns();
+    if (now > t0)
+        atomic_fetch_add_explicit(wait_ns, now - t0,
+                                  memory_order_relaxed);
+    if (t_futex && now > t_futex)
+        atomic_fetch_add_explicit(futex_ns, now - t_futex,
+                                  memory_order_relaxed);
 }
 /* Lock-free 3-state atomic + Linux futex recursive CRITICAL_SECTION (Ulrich Drepper protocol:
  * 0 = unlocked, 1 = locked uncontended, 2 = locked with waiters). Uncontended Enter/Leave costs
  * 1 atomic op with zero pthread_mutex_lock overhead, plus a short 64-yield spin on contention.
  * CRITICAL_SECTION (40 bytes): DebugInfo slot holds cs_lock_t*, RecursionCount (+0xC) and
  * OwningThread (+0x10) mirrored for guest code that peeks. */
-/* One lock per 64-byte cache line: distinct CRITICAL_SECTIONs allocated
- * back-to-back must not false-share a line (state is CASed/spun on by
- * contenders on other cores). _Alignas(64) also rounds sizeof to 64. */
+/* Hot fields in the first 64-byte cache line: distinct
+ * CRITICAL_SECTIONs allocated back-to-back must not false-share
+ * it (state is CASed/spun on by contenders on other cores).
+ * 10110 stats fields (entries/wait_ns/futex_ns/try_fail) live
+ * in a second line so the per-enter entries RMW (stats on
+ * only) never bounces the state line; sizeof rounds to 128.
+ * Allocation is host-only (guest sees only the pointer in the
+ * DebugInfo slot), so the size change is guest-invisible. */
 typedef struct {
     _Alignas(64) _Atomic uint32_t state;
     _Atomic uint32_t spin_budget; /* 10105 adaptive spin, 0 = 64 */
@@ -655,8 +712,13 @@ typedef struct {
     _Atomic uint64_t spin_iters;  /* total spin iterations spent */
     _Atomic uint64_t futex_waits; /* enters that fell to futex */
     _Atomic uint64_t spin_acq;    /* enters acquired inside spin */
+    /* second line: 10110 dispute measurement (stats on only) */
+    _Atomic uint64_t entries;     /* all Enter calls (recursive incl.) */
+    _Atomic uint64_t wait_ns;     /* contended spin+futex wait total */
+    _Atomic uint64_t futex_ns;    /* slept subset of wait_ns */
+    _Atomic uint64_t try_fail;    /* TryEnter calls that failed */
 } cs_lock_t;
-_Static_assert(sizeof(cs_lock_t) == 64, "cs_lock_t must occupy one cache line");
+_Static_assert(sizeof(cs_lock_t) == 128, "cs_lock_t: hot line + stats line");
 static pthread_mutex_t g_cs_init_mu = PTHREAD_MUTEX_INITIALIZER;
 /* 10105 [cs-stats] registry: every allocated CS lock, removed
  * on DeleteCriticalSection before free. Overflow only loses
@@ -684,12 +746,15 @@ static cs_lock_t *cs_lock_of(uint64_t cs)
 }
 static inline void cs_enter(cs_lock_t *m, uint64_t me)
 {
+    int stats = cs_stats_on_fast();
+    if (stats)
+        atomic_fetch_add_explicit(&m->entries, 1, memory_order_relaxed);
     /* 10107 (audit B6): me == 0 (no TEB / guest-zeroed tid) must
      * not match a free lock's owner == 0 and "enter" recursively
      * without acquiring anything. */
     if (__builtin_expect(me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me, 0)) {
         m->rec++;
-        if (cs_stats_on()) m->recursive++;
+        if (stats) m->recursive++;
         return;
     }
     uint32_t zero = 0;
@@ -699,7 +764,10 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
         m->rec = 1;
         return;
     }
-    int stats = cs_stats_on();
+    /* Contended: dispute measurement starts here (stats only).
+     * t0 is taken after the first failed CAS, so wait_ns is the
+     * spin+futex wait, never the uncontended fast path. */
+    uint64_t t0 = stats ? lock_now_ns() : 0;
     if (stats)
         atomic_fetch_add_explicit(&m->contended, 1, memory_order_relaxed);
     for (int spin = 0, lim = spin_budget_get(&m->spin_budget);
@@ -715,6 +783,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
                     atomic_fetch_add_explicit(&m->spin_acq, 1, memory_order_relaxed);
                     atomic_fetch_add_explicit(&m->spin_iters, (uint64_t)spin,
                                               memory_order_relaxed);
+                    lock_stats_note_wait(&m->wait_ns, &m->futex_ns, t0, 0);
                 }
                 spin_budget_note(&m->spin_budget, spin, 1);
                 return;
@@ -726,6 +795,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
     if (stats)
         atomic_fetch_add_explicit(&m->futex_waits, 1, memory_order_relaxed);
     spin_budget_note(&m->spin_budget, 0, 0);
+    uint64_t t_futex = stats ? lock_now_ns() : 0;
     uint32_t prev = atomic_exchange_explicit(&m->state, 2, memory_order_acquire);
     while (prev != 0) {
         syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
@@ -733,12 +803,14 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
     }
     atomic_store_explicit(&m->owner, me, memory_order_relaxed);
     m->rec = 1;
+    if (stats)
+        lock_stats_note_wait(&m->wait_ns, &m->futex_ns, t0, t_futex);
 }
 static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
 {
     if (me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me) {
         m->rec++;
-        if (cs_stats_on()) m->recursive++;
+        if (cs_stats_on_fast()) m->recursive++;
         return 1;
     }
     uint32_t zero = 0;
@@ -748,6 +820,10 @@ static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
         m->rec = 1;
         return 1;
     }
+    /* A failed try is dispute evidence without a wait (polling
+     * guests show up here); stats only, semantics unchanged. */
+    if (cs_stats_on_fast())
+        atomic_fetch_add_explicit(&m->try_fail, 1, memory_order_relaxed);
     return 0;
 }
 static inline void cs_leave(cs_lock_t *m)
@@ -832,7 +908,8 @@ static void DeleteCriticalSection_(CPU *c)
  * with zero pthread_mutex overhead and zero spurious FUTEX_WAKE broadcasts.
  * state layout: 0 = unlocked, SRW_WRITER = exclusive lock, 1..0x3FFFFFFF = shared reader count. */
 #define SRW_WRITER 0x80000000u
-/* One lock per 64-byte cache line, same false-sharing reason as cs_lock_t. */
+/* Hot fields in the first cache line, 10110 stats in a second
+ * line, same reasoning as cs_lock_t. */
 typedef struct {
     _Alignas(64) _Atomic uint32_t state;
     _Atomic uint32_t waiters;   /* threads entering/in FUTEX_WAIT(&state, ...) */
@@ -843,12 +920,17 @@ typedef struct {
     _Atomic uint64_t spin_iters;
     _Atomic uint64_t futex_waits;
     _Atomic uint64_t spin_acq;
-    uint64_t _pad;
+    uint64_t _pad;                /* keep stats on the second line */
+    _Atomic uint64_t entries_x;   /* AcquireSRWLockExclusive calls */
+    _Atomic uint64_t entries_s;   /* AcquireSRWLockShared calls */
+    _Atomic uint64_t wait_ns;     /* contended spin+futex wait total */
+    _Atomic uint64_t futex_ns;    /* slept subset of wait_ns */
+    _Atomic uint64_t try_fail;    /* TryAcquire calls that failed */
 } srw_t;
 #define SRW_REG_N 4096
 static srw_t *g_srw_reg[SRW_REG_N];
 static int g_srw_reg_n, g_srw_reg_overflow;
-_Static_assert(sizeof(srw_t) == 64, "srw_t must occupy one cache line");
+_Static_assert(sizeof(srw_t) == 128, "srw_t: hot line + stats line");
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -888,12 +970,15 @@ static cond_t *cond_of(uint64_t p)
 }
 static void srw_lock_x(srw_t *s)
 {
+    int stats = cs_stats_on_fast();
+    if (stats)
+        atomic_fetch_add_explicit(&s->entries_x, 1, memory_order_relaxed);
     uint32_t z = 0;
     if (__builtin_expect(atomic_compare_exchange_strong_explicit(
             &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
         return;
     atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
-    int stats = cs_stats_on();
+    uint64_t t0 = stats ? lock_now_ns() : 0;
     if (stats)
         atomic_fetch_add_explicit(&s->contended, 1, memory_order_relaxed);
     for (int spin = 0, lim = spin_budget_get(&s->spin_budget);
@@ -910,6 +995,7 @@ static void srw_lock_x(srw_t *s)
                     atomic_fetch_add_explicit(&s->spin_acq, 1, memory_order_relaxed);
                     atomic_fetch_add_explicit(&s->spin_iters, (uint64_t)spin,
                                               memory_order_relaxed);
+                    lock_stats_note_wait(&s->wait_ns, &s->futex_ns, t0, 0);
                 }
                 spin_budget_note(&s->spin_budget, spin, 1);
                 return;
@@ -921,6 +1007,7 @@ static void srw_lock_x(srw_t *s)
     if (stats)
         atomic_fetch_add_explicit(&s->futex_waits, 1, memory_order_relaxed);
     spin_budget_note(&s->spin_budget, 0, 0);
+    uint64_t t_futex = stats ? lock_now_ns() : 0;
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         uint32_t cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -929,6 +1016,8 @@ static void srw_lock_x(srw_t *s)
                     &s->state, &cur, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
                 atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
                 atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+                if (stats)
+                    lock_stats_note_wait(&s->wait_ns, &s->futex_ns, t0, t_futex);
                 return;
             }
             continue;
@@ -938,6 +1027,9 @@ static void srw_lock_x(srw_t *s)
 }
 static void srw_lock_s(srw_t *s)
 {
+    int stats = cs_stats_on_fast();
+    if (stats)
+        atomic_fetch_add_explicit(&s->entries_s, 1, memory_order_relaxed);
     uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
     if (__builtin_expect((cur & SRW_WRITER) == 0 &&
                          atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0, 1)) {
@@ -945,7 +1037,11 @@ static void srw_lock_s(srw_t *s)
                 &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
             return;
     }
-    int stats = cs_stats_on();
+    /* Note: a weak-CAS spurious failure above also lands here
+     * and counts as contended (pre-existing 10105 semantics);
+     * wait_ns then measures the retry, which is the honest
+     * cost either way. */
+    uint64_t t0 = stats ? lock_now_ns() : 0;
     if (stats)
         atomic_fetch_add_explicit(&s->contended, 1, memory_order_relaxed);
     for (int spin = 0, lim = spin_budget_get(&s->spin_budget);
@@ -959,6 +1055,7 @@ static void srw_lock_s(srw_t *s)
                     atomic_fetch_add_explicit(&s->spin_acq, 1, memory_order_relaxed);
                     atomic_fetch_add_explicit(&s->spin_iters, (uint64_t)spin,
                                               memory_order_relaxed);
+                    lock_stats_note_wait(&s->wait_ns, &s->futex_ns, t0, 0);
                 }
                 spin_budget_note(&s->spin_budget, spin, 1);
                 return;
@@ -971,6 +1068,7 @@ static void srw_lock_s(srw_t *s)
     if (stats)
         atomic_fetch_add_explicit(&s->futex_waits, 1, memory_order_relaxed);
     spin_budget_note(&s->spin_budget, 0, 0);
+    uint64_t t_futex = stats ? lock_now_ns() : 0;
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
         cur = atomic_load_explicit(&s->state, memory_order_acquire);
@@ -979,6 +1077,8 @@ static void srw_lock_s(srw_t *s)
                 if (atomic_compare_exchange_weak_explicit(
                         &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
                     atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
+                    if (stats)
+                        lock_stats_note_wait(&s->wait_ns, &s->futex_ns, t0, t_futex);
                     return;
                 }
                 continue;
@@ -1021,9 +1121,12 @@ int w64_srw_try_lock_x_fast(uint64_t p)
 {
     srw_t *s = srw_of(p);
     uint32_t z = 0;
-    return atomic_compare_exchange_strong_explicit(
+    int ok = atomic_compare_exchange_strong_explicit(
         &s->state, &z, SRW_WRITER, memory_order_acquire,
         memory_order_relaxed);
+    if (!ok && cs_stats_on_fast())
+        atomic_fetch_add_explicit(&s->try_fail, 1, memory_order_relaxed);
+    return ok;
 }
 int w64_srw_try_lock_s_fast(uint64_t p)
 {
@@ -1036,6 +1139,8 @@ int w64_srw_try_lock_s_fast(uint64_t p)
                 memory_order_relaxed))
             return 1;
     }
+    if (cs_stats_on_fast())
+        atomic_fetch_add_explicit(&s->try_fail, 1, memory_order_relaxed);
     return 0;
 }
 void w64_srw_lock_x_fast(uint64_t p) { srw_lock_x(srw_of(p)); }
@@ -1055,72 +1160,173 @@ static void TryAcquireSRWLockShared_(CPU *c)
     RET(w64_srw_try_lock_s_fast(A(0)));
 }
 
-/* 10105 [cs-stats] dump (see spin_adapt_on). Snapshot under the
- * init mutexes so DeleteCriticalSection cannot free a lock
- * mid-scan; counters read relaxed after the snapshot copy of
- * pointers is taken while holding g_cs_init_mu only for CS --
- * SRW locks are never freed. Holding g_cs_init_mu during the
- * scan blocks only first-touch CS allocation, ~8192 relaxed
- * loads worst case, once per profiler window. */
+/* [cs-stats] dump (10105, extended 10110). Called from the
+ * profiler [sys] snapshot (core.c, ~30 s cadence). Snapshot
+ * under the init mutexes so DeleteCriticalSection cannot free
+ * a lock mid-scan; counters read relaxed. SRW locks are never
+ * freed. Holding g_cs_init_mu during the scan blocks only
+ * first-touch CS allocation, ~8192 relaxed loads worst case,
+ * once per profiler window, stats on only.
+ *
+ * Lines (all cumulative unless prefixed d_ = delta since the
+ * previous dump; first dump delta == cumulative):
+ *   [cs-stats] win_ms=.. cs locks=.. entries=.. recursive=..
+ *     contended=.. (x.xx% of entries) spin_acq=.. futex=..
+ *     try_fail=.. wait_ms=.. futex_ms=.. avg_wait_us=..
+ *   [cs-stats] d_cs entries=.. recursive=.. contended=..
+ *     spin_acq=.. futex=.. try_fail=.. wait_ms=.. futex_ms=..
+ *   [cs-stats] srw locks=.. entries_x=.. entries_s=..
+ *     contended=.. spin_acq=.. futex=.. try_fail=..
+ *     wait_ms=.. futex_ms=.. avg_wait_us=..
+ *   [cs-stats] d_srw entries=.. contended=.. spin_acq=..
+ *     futex=.. try_fail=.. wait_ms=.. futex_ms=..
+ *   [cs-stats] top cs wait: addr e=.. c=.. wait_ms=.. x3
+ *   [cs-stats] top srw wait: addr e=.. c=.. wait_ms=.. x3
+ * wait_ms sums thread wait time (parallel waits add up), so
+ * d_wait_ms / presents-in-window is thread-ms per frame, not
+ * wall frame ms -- compare it against frame ms as an upper
+ * bound on what removing dispute could ever return. */
 void w64_cs_srw_stats_log(void)
 {
     if (!cs_stats_on()) return;
-    uint64_t cs_cont = 0, cs_spin = 0, cs_futex = 0, cs_rec = 0;
-    uint64_t top_cont[5] = { 0 }, top_addr[5] = { 0 };
-    uint32_t top_budget[5] = { 0 };
+    static uint64_t prev_cs[8], prev_srw[7], prev_t;
+    uint64_t now = lock_now_ns();
+    uint64_t win_ms = prev_t ? (now - prev_t) / 1000000ull : 0;
+    prev_t = now;
+
+    uint64_t cs_ent = 0, cs_rec = 0, cs_cont = 0, cs_spin = 0;
+    uint64_t cs_futex = 0, cs_try = 0, cs_wait = 0, cs_fwait = 0;
+    uint64_t top_wait[3] = { 0 }, top_addr[3] = { 0 };
+    uint64_t top_ent[3] = { 0 }, top_cont[3] = { 0 };
     pthread_mutex_lock(&g_cs_init_mu);
     int ncs = g_cs_reg_n;
     for (int i = 0; i < ncs; i++) {
         cs_lock_t *m = g_cs_reg[i];
-        uint64_t cont = atomic_load_explicit(&m->contended,
-                                             memory_order_relaxed);
-        cs_cont += cont;
-        cs_spin += atomic_load_explicit(&m->spin_acq,
-                                        memory_order_relaxed);
-        cs_futex += atomic_load_explicit(&m->futex_waits,
-                                         memory_order_relaxed);
+        uint64_t ent = atomic_load_explicit(&m->entries, memory_order_relaxed);
+        uint64_t cont = atomic_load_explicit(&m->contended, memory_order_relaxed);
+        uint64_t wait = atomic_load_explicit(&m->wait_ns, memory_order_relaxed);
+        cs_ent += ent;
         cs_rec += m->recursive;
-        for (int k = 0; k < 5; k++)
-            if (cont > top_cont[k]) {
-                for (int j = 4; j > k; j--) {
-                    top_cont[j] = top_cont[j - 1];
+        cs_cont += cont;
+        cs_spin += atomic_load_explicit(&m->spin_acq, memory_order_relaxed);
+        cs_futex += atomic_load_explicit(&m->futex_waits, memory_order_relaxed);
+        cs_try += atomic_load_explicit(&m->try_fail, memory_order_relaxed);
+        cs_wait += wait;
+        cs_fwait += atomic_load_explicit(&m->futex_ns, memory_order_relaxed);
+        for (int k = 0; k < 3; k++)
+            if (wait > top_wait[k]) {
+                for (int j = 2; j > k; j--) {
+                    top_wait[j] = top_wait[j - 1];
                     top_addr[j] = top_addr[j - 1];
-                    top_budget[j] = top_budget[j - 1];
+                    top_ent[j] = top_ent[j - 1];
+                    top_cont[j] = top_cont[j - 1];
                 }
-                top_cont[k] = cont;
+                top_wait[k] = wait;
                 top_addr[k] = m->guest_cs;
-                top_budget[k] = atomic_load_explicit(
-                    &m->spin_budget, memory_order_relaxed);
+                top_ent[k] = ent;
+                top_cont[k] = cont;
                 break;
             }
     }
     pthread_mutex_unlock(&g_cs_init_mu);
-    uint64_t srw_cont = 0, srw_spin = 0, srw_futex = 0;
+
+    uint64_t srw_ex = 0, srw_es = 0, srw_cont = 0, srw_spin = 0;
+    uint64_t srw_futex = 0, srw_try = 0, srw_wait = 0, srw_fwait = 0;
+    uint64_t stop_wait[3] = { 0 }, stop_addr[3] = { 0 };
+    uint64_t stop_ent[3] = { 0 }, stop_cont[3] = { 0 };
     pthread_mutex_lock(&g_lazy_mu);
     int nsrw = g_srw_reg_n;
     for (int i = 0; i < nsrw; i++) {
         srw_t *m = g_srw_reg[i];
-        srw_cont += atomic_load_explicit(&m->contended,
-                                         memory_order_relaxed);
-        srw_spin += atomic_load_explicit(&m->spin_acq,
-                                         memory_order_relaxed);
-        srw_futex += atomic_load_explicit(&m->futex_waits,
-                                          memory_order_relaxed);
+        uint64_t ent = atomic_load_explicit(&m->entries_x, memory_order_relaxed)
+                     + atomic_load_explicit(&m->entries_s, memory_order_relaxed);
+        uint64_t cont = atomic_load_explicit(&m->contended, memory_order_relaxed);
+        uint64_t wait = atomic_load_explicit(&m->wait_ns, memory_order_relaxed);
+        srw_ex += atomic_load_explicit(&m->entries_x, memory_order_relaxed);
+        srw_es += atomic_load_explicit(&m->entries_s, memory_order_relaxed);
+        srw_cont += cont;
+        srw_spin += atomic_load_explicit(&m->spin_acq, memory_order_relaxed);
+        srw_futex += atomic_load_explicit(&m->futex_waits, memory_order_relaxed);
+        srw_try += atomic_load_explicit(&m->try_fail, memory_order_relaxed);
+        srw_wait += wait;
+        srw_fwait += atomic_load_explicit(&m->futex_ns, memory_order_relaxed);
+        for (int k = 0; k < 3; k++)
+            if (wait > stop_wait[k]) {
+                for (int j = 2; j > k; j--) {
+                    stop_wait[j] = stop_wait[j - 1];
+                    stop_addr[j] = stop_addr[j - 1];
+                    stop_ent[j] = stop_ent[j - 1];
+                    stop_cont[j] = stop_cont[j - 1];
+                }
+                stop_wait[k] = wait;
+                stop_addr[k] = m->guest;
+                stop_ent[k] = ent;
+                stop_cont[k] = cont;
+                break;
+            }
     }
     pthread_mutex_unlock(&g_lazy_mu);
-    w64_log("[cs-stats] cs locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu recursive=%llu | srw locks=%d(+%d) contended=%llu spin_acq=%llu futex=%llu | top cs: %#llx c=%llu b=%u, %#llx c=%llu b=%u, %#llx c=%llu b=%u (HP_CS_STATS=1 opt-in)",
-            ncs, g_cs_reg_overflow,
-            (unsigned long long)cs_cont, (unsigned long long)cs_spin,
-            (unsigned long long)cs_futex, (unsigned long long)cs_rec,
+
+    uint64_t cur_cs[8] = { cs_ent, cs_rec, cs_cont, cs_spin,
+                           cs_futex, cs_try, cs_wait, cs_fwait };
+    uint64_t srw_ent = srw_ex + srw_es;
+    uint64_t cur_srw[7] = { srw_ent, srw_cont, srw_spin, srw_futex,
+                            srw_try, srw_wait, srw_fwait };
+    /* Deleted CS locks take their counters with them, so a
+     * total can shrink between dumps; clamp deltas at 0
+     * instead of printing a wrapped huge number. */
+    uint64_t d_cs[8], d_srw[7];
+    for (int i = 0; i < 8; i++) {
+        d_cs[i] = cur_cs[i] >= prev_cs[i] ? cur_cs[i] - prev_cs[i] : 0;
+        prev_cs[i] = cur_cs[i];
+    }
+    for (int i = 0; i < 7; i++) {
+        d_srw[i] = cur_srw[i] >= prev_srw[i] ? cur_srw[i] - prev_srw[i] : 0;
+        prev_srw[i] = cur_srw[i];
+    }
+
+    w64_log("[cs-stats] win_ms=%llu cs locks=%d(+%d) entries=%llu recursive=%llu contended=%llu (%.2f%% of entries) spin_acq=%llu futex=%llu try_fail=%llu wait_ms=%.1f futex_ms=%.1f avg_wait_us=%llu (HP_CS_STATS=1 opt-in)",
+            (unsigned long long)win_ms, ncs, g_cs_reg_overflow,
+            (unsigned long long)cs_ent, (unsigned long long)cs_rec,
+            (unsigned long long)cs_cont,
+            cs_ent ? 100.0 * (double)cs_cont / (double)cs_ent : 0.0,
+            (unsigned long long)cs_spin, (unsigned long long)cs_futex,
+            (unsigned long long)cs_try,
+            (double)cs_wait / 1e6, (double)cs_fwait / 1e6,
+            (unsigned long long)(cs_cont ? cs_wait / cs_cont / 1000ull : 0));
+    w64_log("[cs-stats] d_cs entries=%llu recursive=%llu contended=%llu spin_acq=%llu futex=%llu try_fail=%llu wait_ms=%.1f futex_ms=%.1f",
+            (unsigned long long)d_cs[0], (unsigned long long)d_cs[1],
+            (unsigned long long)d_cs[2], (unsigned long long)d_cs[3],
+            (unsigned long long)d_cs[4], (unsigned long long)d_cs[5],
+            (double)d_cs[6] / 1e6, (double)d_cs[7] / 1e6);
+    w64_log("[cs-stats] srw locks=%d(+%d) entries_x=%llu entries_s=%llu contended=%llu (%.2f%% of entries) spin_acq=%llu futex=%llu try_fail=%llu wait_ms=%.1f futex_ms=%.1f avg_wait_us=%llu",
             nsrw, g_srw_reg_overflow,
-            (unsigned long long)srw_cont, (unsigned long long)srw_spin,
-            (unsigned long long)srw_futex,
-            (unsigned long long)top_addr[0],
-            (unsigned long long)top_cont[0], top_budget[0] ? top_budget[0] : 64,
-            (unsigned long long)top_addr[1],
-            (unsigned long long)top_cont[1], top_budget[1] ? top_budget[1] : 64,
-            (unsigned long long)top_addr[2],
-            (unsigned long long)top_cont[2], top_budget[2] ? top_budget[2] : 64);
+            (unsigned long long)srw_ex, (unsigned long long)srw_es,
+            (unsigned long long)srw_cont,
+            srw_ent ? 100.0 * (double)srw_cont / (double)srw_ent : 0.0,
+            (unsigned long long)srw_spin, (unsigned long long)srw_futex,
+            (unsigned long long)srw_try,
+            (double)srw_wait / 1e6, (double)srw_fwait / 1e6,
+            (unsigned long long)(srw_cont ? srw_wait / srw_cont / 1000ull : 0));
+    w64_log("[cs-stats] d_srw entries=%llu contended=%llu spin_acq=%llu futex=%llu try_fail=%llu wait_ms=%.1f futex_ms=%.1f",
+            (unsigned long long)d_srw[0], (unsigned long long)d_srw[1],
+            (unsigned long long)d_srw[2], (unsigned long long)d_srw[3],
+            (unsigned long long)d_srw[4],
+            (double)d_srw[5] / 1e6, (double)d_srw[6] / 1e6);
+    w64_log("[cs-stats] top cs wait: %#llx e=%llu c=%llu wait_ms=%.1f, %#llx e=%llu c=%llu wait_ms=%.1f, %#llx e=%llu c=%llu wait_ms=%.1f",
+            (unsigned long long)top_addr[0], (unsigned long long)top_ent[0],
+            (unsigned long long)top_cont[0], (double)top_wait[0] / 1e6,
+            (unsigned long long)top_addr[1], (unsigned long long)top_ent[1],
+            (unsigned long long)top_cont[1], (double)top_wait[1] / 1e6,
+            (unsigned long long)top_addr[2], (unsigned long long)top_ent[2],
+            (unsigned long long)top_cont[2], (double)top_wait[2] / 1e6);
+    w64_log("[cs-stats] top srw wait: %#llx e=%llu c=%llu wait_ms=%.1f, %#llx e=%llu c=%llu wait_ms=%.1f, %#llx e=%llu c=%llu wait_ms=%.1f",
+            (unsigned long long)stop_addr[0], (unsigned long long)stop_ent[0],
+            (unsigned long long)stop_cont[0], (double)stop_wait[0] / 1e6,
+            (unsigned long long)stop_addr[1], (unsigned long long)stop_ent[1],
+            (unsigned long long)stop_cont[1], (double)stop_wait[1] / 1e6,
+            (unsigned long long)stop_addr[2], (unsigned long long)stop_ent[2],
+            (unsigned long long)stop_cont[2], (double)stop_wait[2] / 1e6);
 }
 
 static int timed_wait(pthread_cond_t *cv, pthread_mutex_t *m, uint32_t ms)
@@ -2845,6 +3051,30 @@ static struct {
 } g_yield_stats;
 _Static_assert(sizeof(g_yield_stats) == 64, "yield stats one cache line");
 static _Atomic int g_yield_on = -1;   /* -1 unknown, 0 off, 1 on */
+/* Weeks-plan item 2 (10111, opt-in, default OFF): worker
+ * busy-wait nap, policy in hp_worker_yield.h. HP_WORKER_YIELD=1
+ * exactly (hp_sched_env_on, same contract as HP_CS_STATS:
+ * exported by Re7Activity from the Performance toggle, default
+ * OFF; debug.re7recomp.env HP_WORKER_YIELD=0/1 wins natively).
+ * The wave12 backoff still leaves 1 sched_yield per 4 poll
+ * calls forever (owner log 2026-12-27: sched_yield 22-32% of
+ * sampler samples, worker fn 0x1421b6a38 pct_guest 5-15%,
+ * main_n=0); when on, the HP_WY_YIELD_LIMIT-th consecutive tight
+ * would-be yield naps HP_WY_SLEEP_NS instead. Isolated yields
+ * (gap > 2 ms) never sleep; Sleep(>=1) untouched; guest return
+ * values untouched. OFF cost: one relaxed atomic load + branch,
+ * no extra clock read (the tick below is the one the wave12
+ * gate already read; it is read when either gate is on, and
+ * when both are off nothing is read, exactly as before), no
+ * RMW. Counts are TLS-batched into their own cache line and
+ * logged rate-limited, same spirit as [yield]. */
+static struct {
+    _Alignas(64) _Atomic uint64_t slept;   /* yielded shares this line */
+    _Atomic uint64_t yielded;
+} g_worker_yield_stats;
+_Static_assert(sizeof(g_worker_yield_stats) == 64,
+               "worker-yield stats one cache line");
+static _Atomic int g_worker_yield_on = -1;   /* -1 unknown, 0 off, 1 on */
 void w64_yield_backoff(void)
 {
     int on = atomic_load_explicit(&g_yield_on, memory_order_relaxed);
@@ -2863,21 +3093,50 @@ void w64_yield_backoff(void)
             on = expected;
         }
     }
+    int wy = atomic_load_explicit(&g_worker_yield_on,
+                                  memory_order_relaxed);
+    if (__builtin_expect(wy < 0, 0)) {
+        int want = hp_sched_env_on(getenv("HP_WORKER_YIELD"));
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_worker_yield_on, &expected, want,
+                memory_order_relaxed, memory_order_relaxed)) {
+            wy = want;
+            if (wy)
+                w64_log("[worker-yield] on (HP_WORKER_YIELD=1 opt-in; every %uth tight yield naps %llu us instead of sched_yield, isolated yields never sleep; measure frame ms, no FPS claim)",
+                        HP_WY_YIELD_LIMIT,
+                        (unsigned long long)(HP_WY_SLEEP_NS / 1000ull));
+        } else {
+            wy = expected;
+        }
+    }
     static __thread hp_w12_yield_t t_yield;
+    static __thread hp_wy_t t_wy;
     static __thread uint32_t t_paused, t_yielded;
+    static __thread uint32_t t_wy_slept, t_wy_yielded;
     /* Burst gate: only tight poll loops pause; an isolated yield
      * (gap > 2 ms, e.g. once per frame) sched_yields as before.
      * w64_tick_ms is the cntvct fast path, still far cheaper than
-     * the sched_yield syscall it can avoid. */
-    uint32_t pause = on ? hp_w12_yield_decide_at(&t_yield, w64_tick_ms()) : 0;
+     * the sched_yield syscall it can avoid. One tick read serves
+     * both gates. */
+    uint64_t now_ms = (on || wy) ? w64_tick_ms() : 0;
+    uint32_t pause = on ? hp_w12_yield_decide_at(&t_yield, now_ms) : 0;
     if (pause) {
         while (pause--) w64_cpu_relax();
         t_paused++;
+    } else if (wy && hp_wy_decide_at(&t_wy, now_ms) == HP_WY_SLEEP) {
+        /* Bounded nap instead of this sched_yield. EINTR just
+         * returns early and the guest re-polls; never loop to
+         * make up the full nap. */
+        struct timespec ts = { 0, (long)HP_WY_SLEEP_NS };
+        nanosleep(&ts, NULL);
+        t_wy_slept++;
     } else {
         sched_yield();
         t_yielded++;
+        if (wy) t_wy_yielded++;
     }
-    if (__builtin_expect(t_paused + t_yielded >= 1024, 0)) {
+    if (__builtin_expect(t_paused + t_yielded + t_wy_slept >= 1024, 0)) {
         uint64_t prev = atomic_fetch_add_explicit(&g_yield_stats.paused,
                                                   t_paused, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_yield_stats.yielded,
@@ -2888,6 +3147,25 @@ void w64_yield_backoff(void)
                     (unsigned long long)atomic_load_explicit(
                         &g_yield_stats.yielded, memory_order_relaxed));
         t_paused = t_yielded = 0;
+        if (t_wy_slept | t_wy_yielded) {
+            uint64_t prev_slept = atomic_fetch_add_explicit(
+                &g_worker_yield_stats.slept, t_wy_slept,
+                memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_worker_yield_stats.yielded,
+                                      t_wy_yielded, memory_order_relaxed);
+            /* First flushed sleep proves it engaged; then one
+             * line per 32768 sleeps (sleeps are <=1/32 of yields,
+             * so this is rarer than the [yield] line). */
+            if ((prev_slept == 0 && t_wy_slept) ||
+                (prev_slept >> 15) != ((prev_slept + t_wy_slept) >> 15))
+                w64_log("[worker-yield] slept=%llu yielded=%llu sleep_us=%llu (HP_WORKER_YIELD=1 opt-in)",
+                        (unsigned long long)(prev_slept + t_wy_slept),
+                        (unsigned long long)atomic_load_explicit(
+                            &g_worker_yield_stats.yielded,
+                            memory_order_relaxed),
+                        (unsigned long long)(HP_WY_SLEEP_NS / 1000ull));
+            t_wy_slept = t_wy_yielded = 0;
+        }
     }
 }
 static void Sleep_(CPU *c)

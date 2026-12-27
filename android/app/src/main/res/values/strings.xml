@@ -19,8 +19,6 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">Graphics: %1$s</string>
-    <string name="setting_light_profile">Light game profile: %1$s</string>
-    <string name="setting_shader_light">Light shader swap (test): %1$s</string>
     <string name="preset_low">Low (Fastest · Normal)</string>
     <string name="preset_balanced">Balanced (Recommended · 1–3 GB Tex)</string>
     <string name="preset_high">High (PC Quality · 2–4 GB Tex)</string>
@@ -96,6 +94,7 @@
     <string name="setting_thermal_adaptive">Thermal Adaptive Cap: %1$s</string>
     <string name="setting_topo_adapt">Workers on Big Cores (experimental): %1$s</string>
     <string name="setting_tso_fast">Fast TSO (LDAPR, experimental): %1$s</string>
+    <string name="setting_worker_yield">Worker Busy-Wait Nap (experimental): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -425,8 +424,6 @@
     <string name="settings_summary_title">ACTIVE CONFIGURATION</string>
     <string name="settings_summary_note">Updates live as you change the options below. Tap the card to expand or collapse.</string>
     <string name="caption_preset">Overall quality and texture level. Low is lightest; High uses more memory.</string>
-    <string name="caption_light_profile">On by default in this test build: the app seeds the game config with expensive, barely-visible effects off (AO, bloom, lens flare, depth of field, SSR/SSSS off; shadow/texture/mesh low). Resolution is untouched. Applies on next game start; turning it off reseeds the preset config (in-game graphics edits are not preserved, same as changing preset).</string>
-    <string name="caption_shader_light">Off by default. Infrastructure only for now: no expensive shader has been identified with evidence yet, so turning it on replaces nothing and only logs that. It exists so a proven candidate can land behind this toggle later without changing the default image.</string>
     <string name="caption_res">Lower is lighter for the GPU and usually smoother; higher is a sharper image.</string>
     <string name="caption_aspect">How the image fills the screen. Full Screen uses the whole display.</string>
     <string name="caption_interlaced">Renders half the lines per frame: much lighter, slightly softer image. Auto lets the preset decide.</string>
@@ -442,6 +439,7 @@
     <string name="caption_thermal_adaptive">Lowers the FPS cap when the phone heats up, to avoid a hard slowdown.</string>
     <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
     <string name="caption_tso_fast">Test only: lighter CPU memory ordering (LDAPR instead of LDAR). Off by default; applies on next game start. The first session with it on recompiles the JIT cache, so do not measure FPS in that session; measure from the second session on. Turning it off returns to the proven default.</string>
+    <string name="caption_worker_yield">Test only: a worker thread spinning in a tight wait loop naps 0.1 ms instead of every 32nd yield, freeing its core. Off by default; applies on next game start. It can help or make frame time worse, so measure the same heavy stretch with it off and on. Turning it off returns to the proven default.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

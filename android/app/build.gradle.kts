@@ -68,8 +68,24 @@ android {
         // default behaviour/perf change beyond the fixes. See
         // CORRECOES_10107_REPORT.md. Local only until the owner
         // orders the upload.
-        versionCode = 10109
-        versionName = "1.0.37-aot.1"
+        // 10108/10109 = single test build (FristOneRR v3.7.0 test
+        // option + light game profile default ON + light-shader
+        // swap infra + build-time fixes). Owner phone test of
+        // 10109 was worse; light profile + shader-swap infra
+        // REMOVED in 10110 (see LIMPEZA_REPORT.md), v3.7.0 test
+        // option and build-time fixes kept.
+        // 10110 = cleanup back to 10106/10104 behaviour + lock-
+        // dispute measurement extension (HP_CS_STATS opt-in via
+        // perf_log toggle, default OFF; entries/wait-time per
+        // lock). No default perf change. Local only until the
+        // owner orders the upload. See PLANO_SEMANAS.md.
+        // 10111 = weeks-plan item 2: worker busy-wait nap
+        // (HP_WORKER_YIELD opt-in, Performance toggle, default
+        // OFF; every 32nd tight sched_yield naps 100 us, isolated
+        // yields never sleep). No default perf change. Local only
+        // until the owner orders the upload. See PLANO_SEMANAS.md.
+        versionCode = 10111
+        versionName = "1.0.39-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

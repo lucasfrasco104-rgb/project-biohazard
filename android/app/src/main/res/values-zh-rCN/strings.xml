@@ -19,8 +19,6 @@
     <string name="vram_1500">1500 MB</string>
     <string name="vram_1800">1800 MB</string>
     <string name="setting_preset">画质: %1$s</string>
-    <string name="setting_light_profile">游戏轻量配置：%1$s</string>
-    <string name="setting_shader_light">轻量着色器替换（测试）：%1$s</string>
     <string name="preset_low">低 (最快 · 普通)</string>
     <string name="preset_balanced">均衡 (推荐 · 纹理 1–3 GB)</string>
     <string name="preset_high">高 (PC 画质 · 纹理 2–4 GB)</string>
@@ -96,6 +94,7 @@
     <string name="setting_thermal_adaptive">温控自适应上限: %1$s</string>
     <string name="setting_topo_adapt">工作线程使用大核（实验性）: %1$s</string>
     <string name="setting_tso_fast">快速 TSO（LDAPR，实验性）: %1$s</string>
+    <string name="setting_worker_yield">工作线程忙等待暂停（实验性）: %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -425,8 +424,6 @@
     <string name="settings_summary_title">当前配置</string>
     <string name="settings_summary_note">随下方选项的更改实时更新。 点按卡片可展开或收起。</string>
     <string name="caption_preset">整体画质与纹理等级。低最省资源；高占用更多内存。</string>
-    <string name="caption_light_profile">此测试版本默认开启：应用会把游戏配置写成关闭昂贵且不明显的特效（AO、泛光、镜头光晕、景深、SSR/SSSS 关闭；阴影/纹理/网格为低）。分辨率不变。下次启动游戏时生效；关闭会重新写入预设配置（游戏内图形修改不会保留，与切换预设相同）。</string>
-    <string name="caption_shader_light">默认关闭。目前只是基础设施：尚无有证据认定的昂贵着色器，开启不会替换任何东西，只会记录日志。它存在是为了让日后证实的候选能挂在这个开关后面，而不改变默认画面。</string>
     <string name="caption_res">越低 GPU 负担越小、通常越流畅；越高画面越清晰。</string>
     <string name="caption_aspect">画面如何填满屏幕。全屏使用整个显示屏。</string>
     <string name="caption_interlaced">每帧只渲染一半行数：负担小很多，画面略柔和。自动由预设决定。</string>
@@ -442,6 +439,7 @@
     <string name="caption_thermal_adaptive">手机发热时降低帧率上限，避免突然大幅掉帧。</string>
     <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。默认开启；下次启动游戏时生效；请在同一场景对比开关效果。</string>
     <string name="caption_tso_fast">仅供测试：更轻的 CPU 内存排序（用 LDAPR 代替 LDAR）。默认关闭；下次启动游戏时生效。开启后的第一次运行会重新编译 JIT 缓存，不要在那次测 FPS；从第二次起再测。关闭即恢复已验证的默认设置。</string>
+    <string name="caption_worker_yield">仅供测试：在紧密等待循环中空转的工作线程，每第 32 次 yield 改为休眠 0.1 ms，释放其核心。默认关闭；下次启动游戏时生效。它可能有帮助，也可能让帧时间变差，所以请在同一重负载场景下分别关闭和开启测量。关闭即恢复已验证的默认设置。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>

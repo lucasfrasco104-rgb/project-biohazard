@@ -174,9 +174,8 @@ public class Launcher extends Activity {
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
-    static final String PREF_LIGHT_PROFILE = "light_profile"; // default ON (2026-12-27 test build): seed_re7_config forces the light effect set (known keys only); off reseeds the preset config; applies next game start
-    static final String PREF_SHADER_LIGHT = "shader_light_swap"; // opt-in, default OFF: light-shader swap infrastructure; no candidate registered yet (no-op, logged), never changes the image by default
     static final String PREF_TSO_FAST = "tso_fast"; // opt-in, default OFF: SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
+    static final String PREF_WORKER_YIELD = "worker_yield"; // opt-in, default OFF (10111, weeks-plan item 2): HP_WORKER_YIELD=1 naps a tight worker poll loop 100 us instead of every 32nd sched_yield; off exports HP_WORKER_YIELD=0, the proven default; read at game-process boot, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -203,7 +202,7 @@ public class Launcher extends Activity {
     private ProgressBar bar;
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
-    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, lightProfileBtn, shaderLightBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -697,10 +696,8 @@ public class Launcher extends Activity {
         if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
         boolean tsoFast = p.getBoolean(PREF_TSO_FAST, false);
         if (tsoFastBtn != null) tsoFastBtn.setText(getString(R.string.setting_tso_fast, getString(tsoFast ? R.string.opt_on : R.string.opt_off)));
-        boolean lightProfile = p.getBoolean(PREF_LIGHT_PROFILE, true);
-        if (lightProfileBtn != null) lightProfileBtn.setText(getString(R.string.setting_light_profile, getString(lightProfile ? R.string.opt_on : R.string.opt_off)));
-        boolean shaderLight = p.getBoolean(PREF_SHADER_LIGHT, false);
-        if (shaderLightBtn != null) shaderLightBtn.setText(getString(R.string.setting_shader_light, getString(shaderLight ? R.string.opt_on : R.string.opt_off)));
+        boolean workerYield = p.getBoolean(PREF_WORKER_YIELD, false);
+        if (workerYieldBtn != null) workerYieldBtn.setText(getString(R.string.setting_worker_yield, getString(workerYield ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -785,7 +782,7 @@ public class Launcher extends Activity {
                   rowText(gpuProfBtn) },
                 { rowText(jitCompatBtn), rowText(jitPrecompileBtn),
                   rowText(jitPrecompileAllBtn), rowText(jitPrecompileWaitBtn),
-                  rowText(tsoFastBtn), rowText(resIdxFixBtn), rowText(hudBtn) },
+                  rowText(tsoFastBtn), rowText(workerYieldBtn), rowText(resIdxFixBtn), rowText(hudBtn) },
                 { rowText(touchBtn), rowText(rumbleBtn), rowText(languageBtn) },
         }));
     }
@@ -2869,6 +2866,7 @@ public class Launcher extends Activity {
           .append(" jitPrecompileAll=").append(p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false))
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
           .append(" tsoFast=").append(p.getBoolean(PREF_TSO_FAST, false))
+          .append(" workerYield=").append(p.getBoolean(PREF_WORKER_YIELD, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -4910,27 +4908,15 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_TSO_FAST, !p.getBoolean(PREF_TSO_FAST, false)).apply();
             updateSettingButtons();
         });
-        // Light in-game profile (default ON in this test build):
-        // Re7Activity exports HP_RE7_LIGHT_PROFILE at boot and
-        // seed_re7_config forces the light effect set (known INI
-        // keys only, no resolution/AA-under-Interlaced change).
-        // Toggling changes the config signature, so the next game
-        // start reseeds; turning it off reseeds the preset config.
-        lightProfileBtn = new Button(this);
-        lightProfileBtn.setOnClickListener(v -> {
+        // Worker busy-wait nap toggle (10111, weeks-plan item 2;
+        // opt-in, default OFF): Re7Activity exports
+        // HP_WORKER_YIELD=1/0 at game-process boot, so it applies
+        // from the next game start (caption says so, and that it
+        // is a measure-the-ms test, not a promised gain).
+        workerYieldBtn = new Button(this);
+        workerYieldBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_LIGHT_PROFILE, !p.getBoolean(PREF_LIGHT_PROFILE, true)).apply();
-            updateSettingButtons();
-        });
-        // Light-shader swap infrastructure (opt-in, default OFF):
-        // no expensive-shader candidate is registered yet, so ON
-        // is currently a logged no-op; it exists so a candidate
-        // identified from a phone log can land behind this same
-        // toggle without changing the default image.
-        shaderLightBtn = new Button(this);
-        shaderLightBtn.setOnClickListener(v -> {
-            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_SHADER_LIGHT, !p.getBoolean(PREF_SHADER_LIGHT, false)).apply();
+            p.edit().putBoolean(PREF_WORKER_YIELD, !p.getBoolean(PREF_WORKER_YIELD, false)).apply();
             updateSettingButtons();
         });
         settingsRow6.addView(frameQueueBtn, wp);
@@ -4938,6 +4924,7 @@ public class Launcher extends Activity {
         settingsRow6.addView(thermalBtn, wp);
         settingsRow6.addView(topoAdaptBtn, wp);
         settingsRow6.addView(tsoFastBtn, wp);
+        settingsRow6.addView(workerYieldBtn, wp);
         col.addView(settingsRow6);
 
         LinearLayout settingsRow7 = new LinearLayout(this);
@@ -5898,7 +5885,6 @@ public class Launcher extends Activity {
         guideLp.bottomMargin = dp(6);
         pages[0].addView(presetGuide, guideLp);
         addSettingRow(pages[0], presetBtn, R.string.caption_preset);
-        addSettingRow(pages[0], lightProfileBtn, R.string.caption_light_profile);
         addSettingRow(pages[0], resBtn, R.string.caption_res);
         addSettingRow(pages[0], aspectBtn, R.string.caption_aspect);
         addSettingRow(pages[0], interlacedBtn, R.string.caption_interlaced);
@@ -5923,7 +5909,7 @@ public class Launcher extends Activity {
         addSettingRow(pages[1], jitPrecompileAllBtn, R.string.caption_jit_precompile_all);
         addSettingRow(pages[1], jitPrecompileWaitBtn, R.string.caption_jit_precompile_wait);
         addSettingRow(pages[1], tsoFastBtn, R.string.caption_tso_fast);
-        addSettingRow(pages[1], shaderLightBtn, R.string.caption_shader_light);
+        addSettingRow(pages[1], workerYieldBtn, R.string.caption_worker_yield);
         addSettingRow(pages[1], resIdxFixBtn, R.string.caption_res_idx_fix);
         addSettingRow(pages[1], hudBtn, R.string.caption_fps_hud);
         // Driver & controls
@@ -7323,8 +7309,7 @@ public class Launcher extends Activity {
             i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
             i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, false));
-            i.putExtra("light_profile", p.getBoolean(PREF_LIGHT_PROFILE, true));
-            i.putExtra("shader_light_swap", p.getBoolean(PREF_SHADER_LIGHT, false));
+            i.putExtra("worker_yield", p.getBoolean(PREF_WORKER_YIELD, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.
