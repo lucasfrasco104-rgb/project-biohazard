@@ -68,8 +68,8 @@ android {
         // default behaviour/perf change beyond the fixes. See
         // CORRECOES_10107_REPORT.md. Local only until the owner
         // orders the upload.
-        versionCode = 10108
-        versionName = "1.0.36-aot.1"
+        versionCode = 10109
+        versionName = "1.0.37-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

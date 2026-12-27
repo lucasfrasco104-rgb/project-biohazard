@@ -425,7 +425,7 @@
     <string name="settings_summary_title">ACTIVE CONFIGURATION</string>
     <string name="settings_summary_note">Updates live as you change the options below. Tap the card to expand or collapse.</string>
     <string name="caption_preset">Overall quality and texture level. Low is lightest; High uses more memory.</string>
-    <string name="caption_light_profile">On by default in this test build: the app seeds the game's config with expensive, barely-visible effects off (AO, bloom, lens flare, depth of field, SSR/SSSS off; shadow/texture/mesh low). Resolution is untouched. Applies on next game start; turning it off reseeds the preset config (in-game graphics edits are not preserved, same as changing preset).</string>
+    <string name="caption_light_profile">On by default in this test build: the app seeds the game config with expensive, barely-visible effects off (AO, bloom, lens flare, depth of field, SSR/SSSS off; shadow/texture/mesh low). Resolution is untouched. Applies on next game start; turning it off reseeds the preset config (in-game graphics edits are not preserved, same as changing preset).</string>
     <string name="caption_shader_light">Off by default. Infrastructure only for now: no expensive shader has been identified with evidence yet, so turning it on replaces nothing and only logs that. It exists so a proven candidate can land behind this toggle later without changing the default image.</string>
     <string name="caption_res">Lower is lighter for the GPU and usually smoother; higher is a sharper image.</string>
     <string name="caption_aspect">How the image fills the screen. Full Screen uses the whole display.</string>
