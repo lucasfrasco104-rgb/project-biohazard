@@ -110,6 +110,31 @@ public class TestModManager {
         } catch (Exception e) { threw = true; }
         check("non-pak rejected", threw, true);
 
+        // 10107 (audit M5): a mod larger than the free-space cap
+        // aborts, leaves no patch/temp behind and does not touch
+        // the registry. Explicit cap via the test overload.
+        Method installCapped = cls.getDeclaredMethod("install",
+                java.io.InputStream.class, File.class, File.class, File.class,
+                String.class, long.class, long.class);
+        installCapped.setAccessible(true);
+        threw = false;
+        try {
+            installCapped.invoke(null,
+                    new ByteArrayInputStream(new byte[4096]),
+                    game, overlay, registry, "huge.pak", 2L, 1024L);
+        } catch (Exception e) { threw = true; }
+        check("over-cap rejected", threw, true);
+        check("no 004 left after cap abort",
+                new File(overlay, "re_chunk_000.pak.patch_004.pak").exists(), false);
+        boolean tmpLeft = false;
+        String[] overlayNames = overlay.list();
+        if (overlayNames != null) {
+            for (String n : overlayNames) {
+                if (n.startsWith("mod-import-")) tmpLeft = true;
+            }
+        }
+        check("no temp left after cap abort", tmpLeft, false);
+
         // A manually placed patch is never removed; registered ones are.
         Files.write(new File(overlay, "re_chunk_000.pak.patch_050.pak").toPath(),
                 "manual".getBytes(StandardCharsets.UTF_8));

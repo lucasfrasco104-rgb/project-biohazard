@@ -30,6 +30,8 @@ import java.util.zip.InflaterInputStream;
 final class GameImporter {
     static final String MAIN_EXE = "re7.exe";
     static final String MAIN_PAK = "re_chunk_000.pak";
+    /** Free space that must remain after (and during) an import. */
+    static final long FREE_RESERVE_BYTES = 500L << 20;
 
     interface Progress { void update(String file, long done, long total, long bytesPerSecond); }
 
@@ -127,7 +129,11 @@ final class GameImporter {
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     if (!skipped(rel + "/")) dirs.add(new String[] { id, rel + "/" });
                 } else if (!skipped(rel)) {
-                    Doc d = new Doc(); d.id = id; d.rel = rel; d.size = c.isNull(3) ? 0 : c.getLong(3);
+                    Doc d = new Doc(); d.id = id; d.rel = rel;
+                    // Provider size may be absent/0/negative for a
+                    // legitimate file: 0 means "unknown" here, and
+                    // copy() then relies on the free-space cap.
+                    d.size = c.isNull(3) ? 0 : Math.max(0L, c.getLong(3));
                     out.add(d);
                 }
             }
@@ -146,11 +152,12 @@ final class GameImporter {
             total = 0;
             long need = 0;
             for (Doc d : files) {
-                total += d.size;
+                total = addSaturating(total, d.size);
                 File f = new File(dest, d.rel);
-                if (!(f.isFile() && f.length() == d.size)) need += d.size;
+                if (!(f.isFile() && f.length() == d.size))
+                    need = addSaturating(need, d.size);
             }
-            if (need > freeBytes(dest) - (500L << 20))
+            if (need > freeBytes(dest) - FREE_RESERVE_BYTES)
                 return new Result(false, ctx.getString(R.string.imp_low_space, need / 1e9, freeBytes(dest) / 1e9));
             t0 = System.nanoTime(); done = 0;
             for (Doc d : files) {
@@ -158,7 +165,10 @@ final class GameImporter {
                 File out = new File(dest, d.rel);
                 if (out.isFile() && out.length() == d.size) { done += d.size; tick(d.rel); }
                 else try (InputStream in = cr.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, d.id))) {
-                    copy(in, out, d.rel);
+                    // Declared-size cap only when known (> 0): a
+                    // legitimate provider may not report one. The
+                    // free-space cap in copy() always applies.
+                    copy(in, out, d.rel, d.size, d.size > 0);
                 }
             }
             return new Result(true, ctx.getString(R.string.imp_done, files.size(), total / 1e9));
@@ -226,6 +236,8 @@ final class GameImporter {
                 cdOff = z64.getLong(48);
             }
         }
+        if (cdEntries < 0 || cdOff < 0)
+            throw new IOException(ctx.getString(R.string.imp_zip_bad_z64));
         if (cdSize <= 0 || cdSize > (64L << 20)) throw new IOException(ctx.getString(R.string.imp_zip_cd_too_large, cdSize));
         ByteBuffer cd = ByteBuffer.allocate((int) cdSize).order(ByteOrder.LITTLE_ENDIAN);
         readFully(ch, cdOff, cd);
@@ -258,6 +270,10 @@ final class GameImporter {
                 ep += sz;
             }
             p += 46 + nlen + elen + clen;
+            // 10107 (audit B5): a lying/negative declared size must
+            // never reach the free-space sum or the copy loop.
+            if (csz < 0 || usz < 0 || loff < 0)
+                throw new IOException(ctx.getString(R.string.imp_zip_bad_entry, p));
             if (name.endsWith("/") || name.contains("..") || name.startsWith("/") || skipped(name)) continue;
             ZEntry ze = new ZEntry();
             ze.name = name; ze.method = method; ze.compSize = csz; ze.size = usz; ze.localOff = loff;
@@ -345,11 +361,12 @@ final class GameImporter {
             total = 0;
             long need = 0;
             for (ZEntry e : filtered) {
-                total += e.size;
+                total = addSaturating(total, e.size);
                 File f = new File(dest, e.name);
-                if (!(f.isFile() && f.length() == e.size)) need += e.size;
+                if (!(f.isFile() && f.length() == e.size))
+                    need = addSaturating(need, e.size);
             }
-            if (need > freeBytes(dest) - (500L << 20))
+            if (need > freeBytes(dest) - FREE_RESERVE_BYTES)
                 return new Result(false, ctx.getString(R.string.imp_low_space_extract, need / 1e9, freeBytes(dest) / 1e9));
             t0 = System.nanoTime(); done = 0;
             for (ZEntry e : filtered) {
@@ -357,7 +374,9 @@ final class GameImporter {
                 String rel = e.name;
                 File out = new File(dest, rel);
                 if (out.isFile() && out.length() == e.size) { done += e.size; tick(rel); }
-                else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel); }
+                else try (InputStream in = openEntryStream(ch, e)) {
+                    copy(in, out, rel, e.size, true);
+                }
             }
         } catch (Exception e) {
             return new Result(false, ctx.getString(R.string.imp_extract_failed, String.valueOf(e.getMessage())));
@@ -371,16 +390,53 @@ final class GameImporter {
         return MAIN_EXE.equalsIgnoreCase(rel) ? 0 : 1;
     }
 
-    private void copy(InputStream in, File out, String rel) throws IOException {
+    private static long addSaturating(long a, long b) {
+        long r = a + b;
+        return r < 0 ? Long.MAX_VALUE : r;
+    }
+
+    /**
+     * Copy one file to {@code out} via a .part sibling.
+     *
+     * 10107 (audit B5): the pre-import free-space check trusts the
+     * declared size, so the copy itself enforces two caps while
+     * writing -- the declared size when it is known
+     * ({@code expectedKnown}; a ZIP entry always declares one, a
+     * SAF provider may not), and a hard free-space floor
+     * (FREE_RESERVE_BYTES must remain) in all cases. A lying pack
+     * therefore aborts instead of filling the storage, the .part
+     * is deleted on every failure, and a short/truncated stream
+     * (written != expected) never renames into place.
+     */
+    private void copy(InputStream in, File out, String rel,
+                      long expected, boolean expectedKnown)
+            throws IOException {
         File parent = out.getParentFile();
         if (parent != null) parent.mkdirs();
         File part = new File(out.getPath() + ".part");
-        try (OutputStream o = new FileOutputStream(part)) {
-            int k;
-            while ((k = in.read(buf)) > 0) {
-                if (cancelled) throw new IOException(ctx.getString(R.string.imp_cancelled));
-                o.write(buf, 0, k); done += k; tick(rel);
+        long written = 0;
+        try {
+            try (OutputStream o = new FileOutputStream(part)) {
+                int k;
+                while ((k = in.read(buf)) > 0) {
+                    if (cancelled)
+                        throw new IOException(ctx.getString(R.string.imp_cancelled));
+                    if (expectedKnown && k > expected - written)
+                        throw new IOException(ctx.getString(
+                                R.string.imp_copy_size_mismatch, rel));
+                    if (k > freeBytes(dest) - FREE_RESERVE_BYTES)
+                        throw new IOException(ctx.getString(
+                                R.string.imp_copy_low_space, rel));
+                    o.write(buf, 0, k);
+                    written += k; done += k; tick(rel);
+                }
             }
+            if (expectedKnown && written != expected)
+                throw new IOException(ctx.getString(
+                        R.string.imp_copy_size_mismatch, rel));
+        } catch (IOException | RuntimeException e) {
+            part.delete();
+            throw e;
         }
         if (!part.renameTo(out)) { out.delete(); if (!part.renameTo(out)) throw new IOException(ctx.getString(R.string.imp_write_failed, out.getPath())); }
     }

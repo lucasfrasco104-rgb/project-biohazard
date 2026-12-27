@@ -385,7 +385,7 @@ static void *com_writer_main(void *arg)
     for (int i = 0; i < 200000; i++) {
         uint64_t v = (i & 1) ? 2 : 1;
         pthread_mutex_lock(&g_test_mu);
-        hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, v, v, 0, NULL);
+        hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, 0, v, v, 0, NULL);
         pthread_mutex_unlock(&g_test_mu);
     }
     return NULL;
@@ -395,33 +395,49 @@ static void test_com_dedup(void)
     static hp_bnd_com_cache_t cache;
     uint32_t factor[4] = { 0x3F800000u, 0x3F000000u, 0, 0 };
     uint32_t factor2[4] = { 0x3F800000u, 0x3F000001u, 0, 0 };
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
-    hp_bnd_com_store(&cache, 0x1000, 0x2000, 7, 0, 0, NULL);
-    assert(hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 8, 0, 0, NULL));
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2008, 7, 0, 0, NULL));
-    assert(!hp_bnd_com_hit(&cache, 0x1008, 0x2000, 7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 0, 7, 0, 0, NULL));
+    hp_bnd_com_store(&cache, 0x1000, 0x2000, 0, 7, 0, 0, NULL);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x2000, 0, 7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 0, 8, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2008, 0, 7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1008, 0x2000, 0, 7, 0, 0, NULL));
     /* blend factor compared by content */
-    hp_bnd_com_store(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor);
-    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor2));
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFE, 0, factor));
+    hp_bnd_com_store(&cache, 0x1000, 0x3000, 0, 9, 0xFF, 0, factor);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 0, 9, 0xFF, 0, factor));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 0, 9, 0xFF, 0, factor2));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 0, 9, 0xFE, 0, factor));
     /* invalidate by bound object (Release to zero / ABA) */
     hp_bnd_com_invalidate_obj(&cache, 7);
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 7, 0, 0, NULL));
-    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000, 0, 7, 0, 0, NULL));
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x3000, 0, 9, 0xFF, 0, factor));
     /* invalidate by context (ClearState) */
     hp_bnd_com_invalidate_ctx(&cache, 0x1000);
-    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 9, 0xFF, 0, factor));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x3000, 0, 9, 0xFF, 0, factor));
     /* seqlock: readers never see a torn (1,2)/(2,1) tuple */
-    hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, 1, 1, 0, NULL);
+    hp_bnd_com_store(&g_test_cache, 0x1000, 0x2000, 0, 1, 1, 0, NULL);
     pthread_t th;
     assert(pthread_create(&th, NULL, com_writer_main, NULL) == 0);
     for (int i = 0; i < 200000; i++) {
-        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 1, 2, 0, NULL));
-        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 2, 1, 0, NULL));
+        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 0, 1, 2, 0, NULL));
+        assert(!hp_bnd_com_hit(&g_test_cache, 0x1000, 0x2000, 0, 2, 1, 0, NULL));
     }
     assert(pthread_join(th, NULL) == 0);
+    /* 10107 (audit H1): same fn address, different vtable slot in
+     * the key top byte = different entry, never a hit. */
+    hp_bnd_com_store(&cache, 0x1000, 0x2000 | (30ull << 56), 0,
+                     7, 0, 0, NULL);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x2000 | (30ull << 56), 0,
+                          7, 0, 0, NULL));
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000 | (31ull << 56), 0,
+                           7, 0, 0, NULL));
+    /* 10107 (audit M1): an entry recorded under an older epoch
+     * (a trylock-dropped record bumped it) must never hit. */
+    assert(!hp_bnd_com_hit(&cache, 0x1000, 0x2000 | (30ull << 56), 1,
+                           7, 0, 0, NULL));
+    hp_bnd_com_store(&cache, 0x1000, 0x2000 | (30ull << 56), 1,
+                     7, 0, 0, NULL);
+    assert(hp_bnd_com_hit(&cache, 0x1000, 0x2000 | (30ull << 56), 1,
+                          7, 0, 0, NULL));
     printf("com dedup cache ok\n");
 }
 

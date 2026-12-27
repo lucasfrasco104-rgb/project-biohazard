@@ -165,7 +165,16 @@ static inline double hp_bnd_sqrt_exact(double x)
 
 typedef struct {
     _Atomic uint64_t seq; /* seqlock: odd = writer active */
-    uint64_t ctx, fn;     /* key; ctx == 0 = empty */
+    uint64_t ctx, fn;     /* key; ctx == 0 = empty. fn carries the
+                           * vtable slot in its top byte (10107,
+                           * audit H1: native_call.c com_dedup_key),
+                           * so two methods can never share an entry
+                           * even if the linker folded their code. */
+    uint64_t epoch;       /* 10107 (audit M1): writer epoch the
+                           * entry was recorded under. A record
+                           * dropped by the opt-in trylock path bumps
+                           * the epoch, so a stale entry left behind
+                           * can never hit after state moved on. */
     uint64_t a, b, c;     /* exact argument tuple (shape per kind) */
     uint32_t factor[4];   /* OMSetBlendState factor bits, else 0 */
 } hp_bnd_com_ent_t;
@@ -185,7 +194,7 @@ static inline uint32_t hp_bnd_com_index(uint64_t ctx, uint64_t fn)
  * the identical (ctx, fn, a, b, c, factor) call was the last one
  * forwarded for that slot. Any doubt returns 0 (forward). */
 static inline int hp_bnd_com_hit(const hp_bnd_com_cache_t *cache,
-                                 uint64_t ctx, uint64_t fn,
+                                 uint64_t ctx, uint64_t fn, uint64_t epoch,
                                  uint64_t a, uint64_t b, uint64_t c,
                                  const uint32_t factor[4])
 {
@@ -193,14 +202,14 @@ static inline int hp_bnd_com_hit(const hp_bnd_com_cache_t *cache,
     for (int tries = 0; tries < 4; tries++) {
         uint64_t s1 = atomic_load_explicit(&e->seq, memory_order_acquire);
         if (s1 & 1) continue;
-        uint64_t ectx = e->ctx, efn = e->fn;
+        uint64_t ectx = e->ctx, efn = e->fn, eepoch = e->epoch;
         uint64_t ea = e->a, eb = e->b, ec = e->c;
         uint32_t f0 = e->factor[0], f1 = e->factor[1];
         uint32_t f2 = e->factor[2], f3 = e->factor[3];
         atomic_thread_fence(memory_order_acquire);
         uint64_t s2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
         if (s1 != s2) continue;
-        if (!ectx || ectx != ctx || efn != fn) return 0;
+        if (!ectx || ectx != ctx || efn != fn || eepoch != epoch) return 0;
         if (ea != a || eb != b || ec != c) return 0;
         if (factor && (f0 != factor[0] || f1 != factor[1] ||
                        f2 != factor[2] || f3 != factor[3]))
@@ -213,7 +222,7 @@ static inline int hp_bnd_com_hit(const hp_bnd_com_cache_t *cache,
 /* Writer side: caller holds its writer mutex (native_call.c) so
  * seq transitions never interleave between writers. */
 static inline void hp_bnd_com_store(hp_bnd_com_cache_t *cache,
-                                    uint64_t ctx, uint64_t fn,
+                                    uint64_t ctx, uint64_t fn, uint64_t epoch,
                                     uint64_t a, uint64_t b, uint64_t c,
                                     const uint32_t factor[4])
 {
@@ -225,7 +234,7 @@ static inline void hp_bnd_com_store(hp_bnd_com_cache_t *cache,
      * store (compiler/ARM store-store), which would let a reader
      * accept a torn tuple under the old even seq. */
     atomic_thread_fence(memory_order_seq_cst);
-    e->ctx = ctx; e->fn = fn; e->a = a; e->b = b; e->c = c;
+    e->ctx = ctx; e->fn = fn; e->epoch = epoch; e->a = a; e->b = b; e->c = c;
     e->factor[0] = factor ? factor[0] : 0;
     e->factor[1] = factor ? factor[1] : 0;
     e->factor[2] = factor ? factor[2] : 0;
@@ -245,7 +254,7 @@ static inline void hp_bnd_com_invalidate_ctx(hp_bnd_com_cache_t *cache,
         uint64_t s = atomic_load_explicit(&e->seq, memory_order_relaxed);
         atomic_store_explicit(&e->seq, s + 1, memory_order_release);
         atomic_thread_fence(memory_order_seq_cst); /* see hp_bnd_com_store */
-        e->ctx = 0; e->fn = 0; e->a = e->b = e->c = 0;
+        e->ctx = 0; e->fn = 0; e->epoch = 0; e->a = e->b = e->c = 0;
         atomic_store_explicit(&e->seq, s + 2, memory_order_release);
     }
 }
@@ -261,7 +270,7 @@ static inline void hp_bnd_com_invalidate_obj(hp_bnd_com_cache_t *cache,
         uint64_t s = atomic_load_explicit(&e->seq, memory_order_relaxed);
         atomic_store_explicit(&e->seq, s + 1, memory_order_release);
         atomic_thread_fence(memory_order_seq_cst); /* see hp_bnd_com_store */
-        e->ctx = 0; e->fn = 0; e->a = e->b = e->c = 0;
+        e->ctx = 0; e->fn = 0; e->epoch = 0; e->a = e->b = e->c = 0;
         atomic_store_explicit(&e->seq, s + 2, memory_order_release);
     }
 }

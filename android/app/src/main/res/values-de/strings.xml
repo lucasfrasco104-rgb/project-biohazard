@@ -224,6 +224,8 @@
     <string name="imp_zip_bad_local">Defekter ZIP-Local-Header für %1$s</string>
     <string name="imp_zip_bad_method">Nicht unterstützte ZIP-Kompression (%1$d) für %2$s</string>
     <string name="imp_write_failed">kann nicht schreiben: %1$s</string>
+    <string name="imp_copy_low_space">nicht genug freier Speicher beim Kopieren: %1$s</string>
+    <string name="imp_copy_size_mismatch">Dateigröße stimmt nicht mit der angegebenen Größe überein: %1$s</string>
     <string name="btn_import_optimized_cache">Optimierten Cache importieren (.zip)</string>
     <string name="status_cache_import_starting">Optimierter Cache wird importiert: %1$s …</string>
     <string name="status_cache_import_progress">Optimierter Cache wird importiert: %1$s MB entpackt (%2$d%%)</string>
@@ -541,6 +543,7 @@
     <string name="err_update_not_found">Update auf GitHub nicht gefunden (kein Release/APK veröffentlicht)</string>
     <string name="err_update_http">GitHub antwortete HTTP %1$d; später erneut versuchen</string>
     <string name="err_update_no_apk">Das neueste Release enthält kein APK</string>
+    <string name="err_update_no_apk_variant">Das neueste Release enthält kein Update für diese Variante; nichts zu installieren</string>
     <string name="err_update_no_version">Das neueste APK hat keine lesbare Version; kein Update angeboten</string>
     <string name="err_update_bad_response">Unerwartete Antwort von GitHub; später erneut versuchen</string>
     <string name="err_update_download">Update-Download fehlgeschlagen; Verbindung prüfen und erneut versuchen</string>
@@ -599,6 +602,7 @@
     <string name="status_mod_import_failed">Mod-Import fehlgeschlagen: %1$s</string>
     <string name="status_mod_not_pak">Diese Datei ist keine .pak-Mod; nichts wurde importiert.</string>
     <string name="status_mod_empty">Diese .pak-Datei ist leer; nichts wurde importiert.</string>
+    <string name="status_mod_low_space">Nicht genug freier Speicher für diesen Mod; nichts wurde importiert.</string>
     <string name="status_mods_removed">%1$d importierte Mod(s) entfernt.</string>
     <string name="status_mods_none_to_remove">Keine importierten Mods zum Entfernen.</string>
     <string name="status_mods_remove_failed">%1$d Moddatei(en) konnten nicht entfernt werden; sie bleiben gelistet, damit du es erneut versuchen kannst.</string>

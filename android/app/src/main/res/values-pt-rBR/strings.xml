@@ -224,6 +224,8 @@
     <string name="imp_zip_bad_local">cabeçalho local ZIP corrompido para %1$s</string>
     <string name="imp_zip_bad_method">compressão ZIP não suportada (%1$d) para %2$s</string>
     <string name="imp_write_failed">não foi possível gravar: %1$s</string>
+    <string name="imp_copy_low_space">sem espaço livre suficiente durante a cópia: %1$s</string>
+    <string name="imp_copy_size_mismatch">o tamanho do arquivo não bate com o tamanho declarado: %1$s</string>
     <string name="btn_import_optimized_cache">Importar cache otimizado (.zip)</string>
     <string name="status_cache_import_starting">Importando cache otimizado: %1$s …</string>
     <string name="status_cache_import_progress">Importando cache otimizado: %1$s MB extraídos (%2$d%%)</string>
@@ -541,6 +543,7 @@
     <string name="err_update_not_found">Atualização não encontrada no GitHub (sem release/APK publicado)</string>
     <string name="err_update_http">GitHub respondeu HTTP %1$d; tente de novo mais tarde</string>
     <string name="err_update_no_apk">A release mais nova não tem APK pra instalar</string>
+    <string name="err_update_no_apk_variant">A release mais nova não tem atualização pra esta variante; nada pra instalar</string>
     <string name="err_update_no_version">O APK mais novo não tem versão legível; atualização não oferecida</string>
     <string name="err_update_bad_response">Resposta inesperada do GitHub; tente de novo mais tarde</string>
     <string name="err_update_download">Download da atualização falhou; confira a conexão e tente de novo</string>
@@ -599,6 +602,7 @@
     <string name="status_mod_import_failed">Falha ao importar o mod: %1$s</string>
     <string name="status_mod_not_pak">Esse arquivo não é um mod .pak; nada foi importado.</string>
     <string name="status_mod_empty">Esse arquivo .pak está vazio; nada foi importado.</string>
+    <string name="status_mod_low_space">Sem espaço livre suficiente pra este mod; nada foi importado.</string>
     <string name="status_mods_removed">%1$d mod(s) importado(s) removido(s).</string>
     <string name="status_mods_none_to_remove">Nenhum mod importado para remover.</string>
     <string name="status_mods_remove_failed">Não deu para remover %1$d arquivo(s) de mod; eles continuam na lista para tentar de novo.</string>

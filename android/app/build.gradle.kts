@@ -63,8 +63,13 @@ android {
         // above is opt-in only (=1), none proved lower ms in
         // the 10105 log; HP_WORKER_MASK was already opt-in.
         // Local only until the owner orders the upload.
-        versionCode = 10106
-        versionName = "1.0.34-aot.1"
+        // 10107 = audit 2026-12-27 bug fixes B1-B9 + H1/H2/H5/H6
+        // + M3/M5 + opt-in M1 trylock record (default off); no
+        // default behaviour/perf change beyond the fixes. See
+        // CORRECOES_10107_REPORT.md. Local only until the owner
+        // orders the upload.
+        versionCode = 10107
+        versionName = "1.0.35-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

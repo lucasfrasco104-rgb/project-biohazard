@@ -6293,9 +6293,21 @@ public class Launcher extends Activity {
                     Toast.LENGTH_LONG).show();
             return;
         }
-        if (queryDocumentSize(uri) == 0L) {
+        long modSize = queryDocumentSize(uri);
+        if (modSize == 0L) {
             status.setText(R.string.status_mod_empty);
             Toast.makeText(this, R.string.status_mod_empty,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        // 10107 (audit M5): when the provider reports a size,
+        // refuse up front if it cannot fit above the free-space
+        // reserve; ModManager still caps the copy itself for
+        // unknown/lying sizes.
+        if (modSize > 0 && modSize > GameImporter.freeBytes(
+                modsOverlayDir()) - ModManager.FREE_RESERVE_BYTES) {
+            status.setText(R.string.status_mod_low_space);
+            Toast.makeText(this, R.string.status_mod_low_space,
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -7044,6 +7056,8 @@ public class Launcher extends Activity {
             case NOT_FOUND: return getString(R.string.err_update_not_found);
             case HTTP: return getString(R.string.err_update_http, e.httpCode);
             case NO_APK: return getString(R.string.err_update_no_apk);
+            case NO_APK_FOR_VARIANT:
+                return getString(R.string.err_update_no_apk_variant);
             case NO_VERSION: return getString(R.string.err_update_no_version);
             case BAD_RESPONSE: return getString(R.string.err_update_bad_response);
             case DOWNLOAD: return getString(R.string.err_update_download);

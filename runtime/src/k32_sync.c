@@ -13,6 +13,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -26,6 +27,18 @@
 #define INFINITE_       0xFFFFFFFFu
 #define ERROR_INVALID_HANDLE 6
 #define ERROR_NOT_ENOUGH_MEMORY 8
+#define ERROR_INVALID_PARAMETER 87
+#define ERROR_TOO_MANY_POSTS 298
+
+/* 10107 (audit B9): lock/object allocators have no CPU* for
+ * w64_fatal and no caller that can recover -- the object is
+ * required to proceed at all. Log the cause and abort instead
+ * of dereferencing NULL (SIGSEGV with no context in the log). */
+static void oom_abort(const char *what)
+{
+    w64_log("[oom] %s allocation failed; aborting instead of dereferencing NULL", what);
+    abort();
+}
 #define ERROR_ALREADY_EXISTS 183
 
 uint64_t w64_thread_id(void);
@@ -82,10 +95,19 @@ static int arena_on(void)
                     size_t off = (size_t)(a - q);
                     if (off) munmap(q, off);
                     if (GRAN - off) munmap(a + ARENA, GRAN - off);
-                    g_arena = a; g_arena_off = off; g_arena_fd = fd; g_arena_state = 1;
-                    g_capfree = 1024; g_free = malloc(sizeof *g_free * (size_t)g_capfree);
-                    g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
-                    w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
+                    g_free = malloc(sizeof *g_free * 1024);
+                    if (!g_free) {
+                        /* No free list, no arena: fall back to plain
+                         * malloc heap instead of dereferencing NULL. */
+                        w64_log("[lowmem] arena free-list allocation failed; arena off");
+                        munmap(a, ARENA);
+                        close(fd);
+                    } else {
+                        g_arena = a; g_arena_off = off; g_arena_fd = fd; g_arena_state = 1;
+                        g_capfree = 1024;
+                        g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
+                    }
+                    if (g_arena_state > 0) w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
                 }
             }
             if (g_arena_state < 0) w64_log("[lowmem] memfd arena unavailable (%s)", strerror(errno));
@@ -137,7 +159,20 @@ static void arena_free(void *p, size_t bytes)
     g_arena_live -= len * GRAN;
     int i = 0;
     while (i < g_nfree && g_free[i].start < st) i++;
-    if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof *g_free * (size_t)g_capfree); }
+    if (g_nfree + 1 > g_capfree) {
+        /* 10107 (audit B8): capacity only rises after realloc
+         * succeeds. On failure the freed run is simply lost (its
+         * pages were already punched out above); the old list
+         * stays valid and nothing is written out of bounds. */
+        int ncap = g_capfree ? g_capfree * 2 : 64;
+        struct run *nf = realloc(g_free, sizeof *g_free * (size_t)ncap);
+        if (!nf) {
+            w64_log("[lowmem] arena free-list grow failed; freed run lost");
+            pthread_mutex_unlock(&g_arena_mu);
+            return;
+        }
+        g_free = nf; g_capfree = ncap;
+    }
     memmove(&g_free[i + 1], &g_free[i], sizeof *g_free * (size_t)(g_nfree - i));
     g_free[i].start = st; g_free[i].len = len; g_nfree++;
     if (i + 1 < g_nfree && g_free[i].start + g_free[i].len == g_free[i + 1].start) {
@@ -154,6 +189,10 @@ uint64_t w64_arena_live(void) { return g_arena_live; }
 
 static void *heap_alloc(size_t n, int zero)
 {
+    /* 10107 (audit B3): n comes from the guest. Near SIZE_MAX the
+     * header/tail addition wrapped and a tiny block was returned
+     * for a giant request; fail cleanly with NULL instead. */
+    if (n > SIZE_MAX - HHDR - 64) return NULL;
     if (n >= BIG_MIN && arena_on()) {
         uint8_t *a = arena_alloc(n + HHDR + HTAIL(n));       /* fresh/punched pages read as zero */
         if (a) { memcpy(a, &n, sizeof n); memset(a + 8, 0, 8); return a + HHDR; }
@@ -201,6 +240,7 @@ static void heap_free(void *q)
 }
 static void *heap_realloc(void *q, size_t n, int zero)
 {
+    if (n > SIZE_MAX - HHDR - 64) return NULL; /* audit B3, see heap_alloc */
     if (!q) return heap_alloc(n, zero);
     size_t old = heap_size(q);
     if (in_arena(q) || (n >= BIG_MIN && arena_on())) {
@@ -526,8 +566,14 @@ static int spin_adapt_on(void)
 }
 static int spin_budget_get(_Atomic uint32_t *budget)
 {
-    if (!spin_adapt_on() || spin_limit(64) == 32)
-        return spin_limit(64);
+    /* 10107 (audit M3, provably neutral cleanup): read each cached
+     * gate once. Both values are immutable after first parse, so
+     * the returned budget is identical in every case; the old code
+     * loaded spin_limit(64) up to twice per contended enter. */
+    int adapt = spin_adapt_on();
+    int limit = spin_limit(64);
+    if (!adapt || limit == 32)
+        return limit;
     uint32_t b = atomic_load_explicit(budget, memory_order_relaxed);
     return b ? (int)b : 64;
 }
@@ -627,6 +673,7 @@ static cs_lock_t *cs_lock_of(uint64_t cs)
     if (!m || (uint64_t)(uintptr_t)m == ~0ull) {
         if (posix_memalign((void **)&m, 64, sizeof *m) != 0) m = calloc(1, sizeof *m);
         else memset(m, 0, sizeof *m);
+        if (!m) { pthread_mutex_unlock(&g_cs_init_mu); oom_abort("critical-section lock"); }
         m->guest_cs = cs;
         if (g_cs_reg_n < CS_REG_N) g_cs_reg[g_cs_reg_n++] = m;
         else g_cs_reg_overflow++;
@@ -637,7 +684,10 @@ static cs_lock_t *cs_lock_of(uint64_t cs)
 }
 static inline void cs_enter(cs_lock_t *m, uint64_t me)
 {
-    if (__builtin_expect(atomic_load_explicit(&m->owner, memory_order_relaxed) == me, 0)) {
+    /* 10107 (audit B6): me == 0 (no TEB / guest-zeroed tid) must
+     * not match a free lock's owner == 0 and "enter" recursively
+     * without acquiring anything. */
+    if (__builtin_expect(me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me, 0)) {
         m->rec++;
         if (cs_stats_on()) m->recursive++;
         return;
@@ -686,7 +736,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
 }
 static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
 {
-    if (atomic_load_explicit(&m->owner, memory_order_relaxed) == me) {
+    if (me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me) {
         m->rec++;
         if (cs_stats_on()) m->recursive++;
         return 1;
@@ -811,6 +861,7 @@ static srw_t *srw_of(uint64_t p)
     if (!s) {
         if (posix_memalign((void **)&s, 64, sizeof *s) != 0) s = calloc(1, sizeof *s);
         else memset(s, 0, sizeof *s);
+        if (!s) { pthread_mutex_unlock(&g_lazy_mu); oom_abort("SRW lock"); }
         s->guest = p;
         if (g_srw_reg_n < SRW_REG_N) g_srw_reg[g_srw_reg_n++] = s;
         else g_srw_reg_overflow++;
@@ -827,6 +878,7 @@ static cond_t *cond_of(uint64_t p)
     s = (cond_t *)(uintptr_t)rd64(p);
     if (!s) {
         s = calloc(1, sizeof *s);
+        if (!s) { pthread_mutex_unlock(&g_lazy_mu); oom_abort("condition variable"); }
         pthread_mutex_init(&s->m, NULL);
         pthread_cond_init(&s->cv, NULL);
         __atomic_store_n((uint64_t *)(uintptr_t)p, (uint64_t)(uintptr_t)s, __ATOMIC_RELEASE);
@@ -1272,6 +1324,7 @@ static wobj_t *wobj_alloc(int kind)
     wobj_t *o = NULL;
     if (posix_memalign((void **)&o, 64, sizeof *o) != 0 || !o) o = calloc(1, sizeof *o);
     else memset(o, 0, sizeof *o);
+    if (!o) oom_abort("waitable object");
     o->kind = kind;
     pthread_mutex_init(&o->mu, NULL);
     pthread_cond_init(&o->cv, NULL);
@@ -1294,13 +1347,28 @@ static inline void wobj_wake_unlock(wobj_t *o, int32_t count, int all)
     }
 }
 
-static inline int32_t sem_post_fast(wobj_t *o, int32_t add)
+/* 10107 (audit B4): guest ReleaseSemaphore must FAIL without
+ * changing the count when prev + add would pass the maximum
+ * (Windows ERROR_TOO_MANY_POSTS); the old code clamped and
+ * reported success, and prev + add in int32 could overflow
+ * outright. The sum is computed in 64 bits. The internal host
+ * path (w64_sem_release, +1 for DXVK) keeps the old clamp: it
+ * must never start failing silently. Returns 1 and stores the
+ * previous count on success, 0 (count untouched) on guest
+ * overflow. */
+static inline int sem_post_fast(wobj_t *o, int32_t add, int guest,
+                                int32_t *prev_out)
 {
     int32_t prev, next;
     do {
         prev = atomic_load_explicit(&o->count, memory_order_relaxed);
-        next = prev + add;
-        if (o->max && next > o->max) next = o->max;
+        int64_t sum = (int64_t)prev + (int64_t)add;
+        if (sum > (int64_t)o->max) {
+            if (guest) return 0;
+            next = o->max;
+        } else {
+            next = (int32_t)sum;
+        }
     } while (!atomic_compare_exchange_weak_explicit(&o->count, &prev, next,
                                                     memory_order_acq_rel, memory_order_relaxed));
     atomic_thread_fence(memory_order_seq_cst);
@@ -1311,7 +1379,8 @@ static inline int32_t sem_post_fast(wobj_t *o, int32_t add)
         pthread_cond_broadcast(&g_wcv);
         pthread_mutex_unlock(&g_multi_mu);
     }
-    return prev;
+    if (prev_out) *prev_out = prev;
+    return 1;
 }
 
 static inline uint32_t sem_wait_fast(wobj_t *x, uint32_t ms)
@@ -1520,7 +1589,11 @@ int w64_sem_release_fast(uint64_t h, int32_t add, uint64_t prev_out)
     wobj_t *o = wobj(h);
     if (!o || o->kind != H_SEM) return 0;
     if (add <= 0) return 0;
-    int32_t prev = sem_post_fast(o, add);
+    int32_t prev;
+    if (!sem_post_fast(o, add, 1, &prev)) {
+        w64_set_last_error(ERROR_TOO_MANY_POSTS);
+        return 0;
+    }
     if (prev_out) wr32(prev_out, (uint32_t)prev);
     return 1;
 }
@@ -1564,19 +1637,27 @@ static void ReleaseMutex_(CPU *c)
     pthread_mutex_unlock(&o->mu);
     RET(1);
 }
+/* 10107 (audit B4): Windows rejects initial < 0, max <= 0 and
+ * initial > max with ERROR_INVALID_PARAMETER; accepting them
+ * left a count no release/wait pair could ever satisfy sanely. */
+static uint64_t create_semaphore_guest(int32_t initial, int32_t max)
+{
+    if (initial < 0 || max <= 0 || initial > max) {
+        w64_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    wobj_t *o = wobj_alloc(H_SEM);
+    atomic_store_explicit(&o->count, initial, memory_order_relaxed);
+    o->max = max;
+    return w64_handle_new(H_SEM, o);
+}
 static void CreateSemaphoreW_(CPU *c)
 {
-    wobj_t *o = wobj_alloc(H_SEM);
-    atomic_store_explicit(&o->count, AI(1), memory_order_relaxed);
-    o->max = AI(2);
-    RET(w64_handle_new(H_SEM, o));
+    RET(create_semaphore_guest(AI(1), AI(2)));
 }
 static void CreateSemaphoreExW_(CPU *c)  /* (sa, initial, max, name, flags, access) */
 {
-    wobj_t *o = wobj_alloc(H_SEM);
-    atomic_store_explicit(&o->count, AI(1), memory_order_relaxed);
-    o->max = AI(2);
-    RET(w64_handle_new(H_SEM, o));
+    RET(create_semaphore_guest(AI(1), AI(2)));
 }
 static void ReleaseSemaphore_(CPU *c)
 {
@@ -1586,6 +1667,12 @@ static void ReleaseSemaphore_(CPU *c)
 /* Host-side waitable objects (DXVK's frame latency semaphore, Flush1 events): guest handles. */
 uint64_t w64_sem_create(int32_t initial, int32_t max)
 {
+    /* Host/DXVK path: never fail creation. A non-positive max
+     * meant "unclamped" in the old code, so it becomes INT32_MAX;
+     * initial is clamped into [0, max]. */
+    if (max <= 0) max = INT32_MAX;
+    if (initial < 0) initial = 0;
+    if (initial > max) initial = max;
     wobj_t *o = wobj_alloc(H_SEM);
     atomic_store_explicit(&o->count, initial, memory_order_relaxed);
     o->max = max;
@@ -1595,7 +1682,7 @@ void w64_sem_release(uint64_t h)
 {
     wobj_t *o = wobj(h);
     if (!o) return;
-    if (o->kind == H_SEM) { sem_post_fast(o, 1); return; }
+    if (o->kind == H_SEM) { sem_post_fast(o, 1, 0, NULL); return; }
     if (o->kind == H_EVENT) { event_set_fast(o); return; }
     pthread_mutex_lock(&o->mu);
     wobj_wake_unlock(o, 1, 0);
@@ -1698,7 +1785,7 @@ uint32_t w64_wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
                 for (int i = 0; i < n; i++) {
                     if (!w_try_take(o[i], me)) {
                         for (int j = 0; j < taken; j++) {
-                            if (o[j]->kind == H_SEM) sem_post_fast(o[j], 1);
+                            if (o[j]->kind == H_SEM) sem_post_fast(o[j], 1, 0, NULL); /* rollback of a take */
                             else if (o[j]->kind == H_EVENT && !o[j]->manual) event_set_fast(o[j]);
                         }
                         ok = 0;
@@ -2417,9 +2504,36 @@ static void *thread_main(void *arg)
     return NULL;
 }
 
+/* 10107 (audit B1/B2): one checked spawn for the guest-callback
+ * host threads (threadpool timer/work, registered waits, timer
+ * queues, waitable-timer dispatcher). Always detached -- every
+ * owner here closes cooperatively or never joins, and a joinable
+ * thread that is never joined retains its descriptor and stack
+ * for the life of the process. The attr is always destroyed and
+ * a failed pthread_create is logged and returned, never ignored
+ * (the old sites detached an uninitialised pthread_t on failure
+ * or left a pending counter that no thread would decrement).
+ * stack_bytes 0 = platform default stack. */
+static int spawn_detached_thread(void *(*fn)(void *), void *arg,
+                                 size_t stack_bytes, const char *what)
+{
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    if (stack_bytes) pthread_attr_setstacksize(&at, stack_bytes);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int err = pthread_create(&th, &at, fn, arg);
+    pthread_attr_destroy(&at);
+    if (err)
+        w64_log("[thread] %s pthread_create failed: err=%d (%s)",
+                what, err, strerror(err));
+    return err;
+}
+
 static void CreateThread_(CPU *c)
 {
     thr_t *t = calloc(1, sizeof *t);
+    if (!t) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     t->start = A(2); t->param = A(3); t->tid = w64_alloc_tid();
     t->obj = wobj_alloc(H_THREAD);
     t->obj->tid = t->tid;
@@ -2435,13 +2549,13 @@ static void CreateThread_(CPU *c)
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     int perr = pthread_create(&t->obj->th, &at, thread_main, t);
     pthread_attr_destroy(&at);
-    if (perr) { w64_log("[thread] pthread_create failed: err=%d (%s)", perr, strerror(perr)); w64_handle_close(h); RET(0); }
+    if (perr) { w64_log("[thread] pthread_create failed: err=%d (%s)", perr, strerror(perr)); w64_handle_close(h); free(t); w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     if (A(5)) wr32(A(5), (uint32_t)t->tid);
     if (w64_trace) w64_log("[thread] start %#llx param %#llx", (unsigned long long)t->start, (unsigned long long)t->param);
     RET(h);
 }
 /* ---- thread pool timers: a host thread per timer calls fn(instance, context, timer) ---- */
-typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_t due_ns; uint32_t period; int armed, closing, running; pthread_t th; } tptimer_t;
+typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_t due_ns; uint32_t period; int armed, closing, running; } tptimer_t;
 static void *tptimer_main(void *arg)
 {
     w64_thread_affinity_reset();
@@ -2474,10 +2588,20 @@ static void *tptimer_main(void *arg)
 static void CreateThreadpoolTimer_(CPU *c)
 {
     tptimer_t *t = calloc(1, sizeof *t);
+    if (!t) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     t->fn = A(0); t->ctx = A(1);
     pthread_mutex_init(&t->m, NULL); pthread_cond_init(&t->cv, NULL);
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_create(&t->th, &at, tptimer_main, t);
+    /* Detached, not joined at close: CloseThreadpoolTimer is
+     * cooperative (closing flag) and may run inside the timer's
+     * own callback, where a join would deadlock. */
+    if (spawn_detached_thread(tptimer_main, t, 64u << 20,
+                              "threadpool timer")) {
+        pthread_mutex_destroy(&t->m);
+        pthread_cond_destroy(&t->cv);
+        free(t);
+        w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        RET(0);
+    }
     RET((uintptr_t)t);
 }
 static void SetThreadpoolTimer_(CPU *c)                  /* (timer, FILETIME *due, period ms, window) */
@@ -2869,7 +2993,10 @@ static void SignalObjectAndWait_(CPU *c)                  /* (signal, wait, ms, 
     wobj_t *o = wobj(A(0));
     if (o) {
         if (o->kind == H_SEM) {
-            sem_post_fast(o, 1);
+            if (!sem_post_fast(o, 1, 1, NULL)) {
+                w64_set_last_error(ERROR_TOO_MANY_POSTS);
+                RET(WAIT_FAILED);
+            }
         } else if (o->kind == H_EVENT) {
             event_set_fast(o);
         } else {
@@ -2963,9 +3090,9 @@ static void wtimer_ensure_started_locked(void)
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     pthread_cond_init(&g_wtim_cv, &ca);
     pthread_condattr_destroy(&ca);
-    pthread_t th;
-    pthread_create(&th, NULL, wtimer_dispatch_main, NULL);
-    pthread_detach(th);
+    if (spawn_detached_thread(wtimer_dispatch_main, NULL, 0,
+                              "waitable-timer dispatcher"))
+        g_wtim_started = 0; /* retry on the next timer call */
 }
 
 static void create_wtimer(CPU *c, int manual)
@@ -3038,9 +3165,15 @@ static void *rwait_main(void *arg)
 static void RegisterWaitForSingleObject_(CPU *c)
 {
     rwait_t *w = calloc(1, sizeof *w);
+    if (!w) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     w->h = A(1); w->cb = A(2); w->ctx = A(3); w->ms = AU(4); w->flags = (uint32_t)w64_arg(c, 5);
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th; pthread_create(&th, &at, rwait_main, w); pthread_detach(th);
+    if (spawn_detached_thread(rwait_main, w, 64u << 20,
+                              "registered wait")) {
+        free(w);
+        if (A(0)) wr64(A(0), 0);
+        w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        RET(0);
+    }
     wr64(A(0), (uint64_t)(uintptr_t)w);
     RET(1);
 }
@@ -3066,9 +3199,15 @@ static void CreateTimerQueue_(CPU *c) { RET(0x7E0Eull); }
 static void CreateTimerQueueTimer_(CPU *c)
 {
     tqt_t *t = calloc(1, sizeof *t);
+    if (!t) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     t->cb = A(2); t->prm = A(3); t->due = (uint32_t)w64_arg(c, 4); t->period = (uint32_t)w64_arg(c, 5);
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th; pthread_create(&th, &at, tqt_main, t); pthread_detach(th);
+    if (spawn_detached_thread(tqt_main, t, 64u << 20,
+                              "timer queue timer")) {
+        free(t);
+        if (A(0)) wr64(A(0), 0);
+        w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        RET(0);
+    }
     wr64(A(0), (uint64_t)(uintptr_t)t);
     RET(1);
 }
@@ -3102,6 +3241,7 @@ static void *tp_main(void *arg)
 static void CreateThreadpoolWork_(CPU *c)
 {
     tpw_t *w = calloc(1, sizeof *w);
+    if (!w) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     w->cb = A(0); w->ctx = A(1);
     pthread_mutex_init(&w->m, NULL); pthread_cond_init(&w->cv, NULL);
     RET((uintptr_t)w);
@@ -3110,11 +3250,17 @@ static void SubmitThreadpoolWork_(CPU *c)
 {
     tpw_t *w = AP(0);
     pthread_mutex_lock(&w->m); w->pending++; pthread_mutex_unlock(&w->m);
-    pthread_t th; pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_create(&th, &at, tp_main, w);
+    if (spawn_detached_thread(tp_main, w, 64u << 20,
+                              "threadpool work")) {
+        /* No thread will run tp_main's pending--: undo it here or
+         * WaitForThreadpoolWorkCallbacks waits forever. The
+         * callback is dropped (logged by the helper); a frozen
+         * game would be strictly worse. */
+        pthread_mutex_lock(&w->m);
+        w->pending--;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->m);
+    }
     RETV();
 }
 static void WaitForThreadpoolWorkCallbacks_(CPU *c)

@@ -768,7 +768,20 @@ static void MapViewOfFile_(CPU *c)
                                 hp_pakcache_is_pak_path(m->path),
                                 "MapViewOfFile-write");
     pthread_mutex_lock(&g_view_mu);
-    if (g_nview == g_capview) { g_capview = g_capview ? g_capview * 2 : 64; g_views = realloc(g_views, sizeof *g_views * (size_t)g_capview); }
+    if (g_nview == g_capview) {
+        /* 10107 (audit B8): capacity only after realloc success;
+         * on OOM unmap and fail instead of writing through NULL. */
+        int ncap = g_capview ? g_capview * 2 : 64;
+        view_t *nv = realloc(g_views, sizeof *g_views * (size_t)ncap);
+        if (!nv) {
+            pthread_mutex_unlock(&g_view_mu);
+            munmap(p, n);
+            w64_log("[file] view registry grow failed (OOM)");
+            w64_set_last_error(8); /* ERROR_NOT_ENOUGH_MEMORY */
+            RET(0);
+        }
+        g_views = nv; g_capview = ncap;
+    }
     view_t *v = &g_views[g_nview++];
     memset(v, 0, sizeof *v);
     v->addr = (uintptr_t)p; v->len = n;

@@ -224,6 +224,8 @@
     <string name="imp_zip_bad_local">corrupt ZIP local header for %1$s</string>
     <string name="imp_zip_bad_method">unsupported ZIP compression (%1$d) for %2$s</string>
     <string name="imp_write_failed">cannot write: %1$s</string>
+    <string name="imp_copy_low_space">not enough free storage while copying: %1$s</string>
+    <string name="imp_copy_size_mismatch">file size does not match the declared size: %1$s</string>
     <string name="btn_import_optimized_cache">Import Optimized Cache (.zip)</string>
     <string name="status_cache_import_starting">Importing optimized cache: %1$s …</string>
     <string name="status_cache_import_progress">Importing optimized cache: %1$s MB extracted (%2$d%%)</string>
@@ -541,6 +543,7 @@
     <string name="err_update_not_found">Update not found on GitHub (no published release/APK)</string>
     <string name="err_update_http">GitHub answered HTTP %1$d; try again later</string>
     <string name="err_update_no_apk">Latest release has no APK to install</string>
+    <string name="err_update_no_apk_variant">Latest release has no update for this variant; nothing to install</string>
     <string name="err_update_no_version">Latest APK has no readable version; update not offered</string>
     <string name="err_update_bad_response">Unexpected answer from GitHub; try again later</string>
     <string name="err_update_download">Update download failed; check the connection and try again</string>
@@ -599,6 +602,7 @@
     <string name="status_mod_import_failed">Mod import failed: %1$s</string>
     <string name="status_mod_not_pak">That file is not a .pak mod; nothing was imported.</string>
     <string name="status_mod_empty">That .pak file is empty; nothing was imported.</string>
+    <string name="status_mod_low_space">Not enough free storage for this mod; nothing was imported.</string>
     <string name="status_mods_removed">Removed %1$d imported mod(s).</string>
     <string name="status_mods_none_to_remove">No imported mods to remove.</string>
     <string name="status_mods_remove_failed">Could not remove %1$d mod file(s); they stay listed so you can retry.</string>

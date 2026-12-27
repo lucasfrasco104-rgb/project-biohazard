@@ -904,6 +904,10 @@ static void u_aligned_malloc_(CPU *c)
     if (align & (align - 1)) align = 16;
     /* store original allocation pointer and size right before returned aligned block */
     size_t extra = align + 2 * sizeof(void *);
+    /* 10107 (audit B3): no wrap to a tiny block for a giant sz.
+     * No alignment cap: a large power-of-two alignment is legal
+     * on Windows and simply fails in malloc if unsatisfiable. */
+    if (sz > SIZE_MAX - extra) RET(0);
     uint8_t *raw = malloc(sz + extra);
     if (!raw) RET(0);
     uintptr_t p = ((uintptr_t)(raw + 2 * sizeof(void *)) + (align - 1)) & ~(align - 1);
@@ -1630,6 +1634,36 @@ static void k32_GetPrivateProfileIntW_(CPU *c)
     RET((uint32_t)(end != val ? (int32_t)v : def));
 }
 
+/* 10107 (audit B8): grow the ini output buffer to hold `need`
+ * total bytes; capacity only rises after realloc succeeds and
+ * the old buffer survives failure. Returns 0 on OOM. */
+static int ini_reserve(char **out, size_t *cap, size_t need)
+{
+    if (need <= *cap) return 1;
+    size_t ncap = *cap ? *cap : 256;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+        ncap *= 2;
+    }
+    char *nb = (char *)realloc(*out, ncap);
+    if (!nb) { w64_log("[ini] output grow failed (OOM)"); return 0; }
+    *out = nb; *cap = ncap;
+    return 1;
+}
+/* Append one formatted ini line, reserving first so snprintf can
+ * never truncate and opos can never run past the capacity (the
+ * old code added snprintf's would-be length unchecked). */
+static int ini_appendf(char **out, size_t *cap, size_t *pos,
+                       const char *fmt, const char *a, const char *b)
+{
+    int len = snprintf(NULL, 0, fmt, a, b);
+    if (len < 0) return 0;
+    if (!ini_reserve(out, cap, *pos + (size_t)len + 1)) return 0;
+    snprintf(*out + *pos, *cap - *pos, fmt, a, b);
+    *pos += (size_t)len;
+    return 1;
+}
+
 static void k32_WritePrivateProfileStringW_(CPU *c)
 {
     /* BOOL WritePrivateProfileStringW(lpAppName, lpKeyName, lpString, lpFileName) */
@@ -1676,12 +1710,14 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
     if (!out) { free(buf); pthread_mutex_unlock(&g_ini_mu); free(f8); free(sec8); free(key8); free(val8); RET(0); }
 
     int in_sec = 0, sec_seen = 0, key_written = 0;
+    char *line_copy = NULL;
     if (buf) {
         char *p = buf;
         while (*p) {
             char *nl = strchr(p, '\n');
             size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
-            char *line_copy = (char *)malloc(raw_len + 1);
+            line_copy = (char *)malloc(raw_len + 1);
+            if (!line_copy) goto ini_oom;
             memcpy(line_copy, p, raw_len);
             line_copy[raw_len] = 0;
             if (raw_len > 0 && line_copy[raw_len - 1] == '\r') line_copy[raw_len - 1] = 0;
@@ -1696,7 +1732,7 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
                     *rb = 0;
                     char *sn = ini_trim(t + 1);
                     if (in_sec && key8 && val8 && !key_written) {
-                        opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+                        if (!ini_appendf(&out, &out_cap, &opos, "%s=%s\r\n", key8, val8)) goto ini_oom;
                         key_written = 1;
                     }
                     in_sec = (strcasecmp(sn, sec8) == 0);
@@ -1716,7 +1752,7 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
                         if (strcasecmp(k, key8) == 0) {
                             skip = 1;
                             if (val8 && !key_written) {
-                                opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+                                if (!ini_appendf(&out, &out_cap, &opos, "%s=%s\r\n", key8, val8)) goto ini_oom;
                                 key_written = 1;
                             }
                         }
@@ -1724,23 +1760,17 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
                 }
             }
             if (!skip) {
-                if (opos + raw_len + 4 > out_cap) {
-                    out_cap = (out_cap + raw_len + 256) * 2;
-                    out = (char *)realloc(out, out_cap);
-                }
-                opos += (size_t)snprintf(out + opos, out_cap - opos, "%s\r\n", line_copy);
+                if (!ini_appendf(&out, &out_cap, &opos, "%s\r\n", line_copy, NULL)) goto ini_oom;
             }
-            free(line_copy);
+            free(line_copy); line_copy = NULL;
             if (!nl) break;
             p = nl + 1;
         }
-        free(buf);
+        free(buf); buf = NULL;
     }
     if (key8 && val8 && !key_written) {
-        size_t need = strlen(sec8) + strlen(key8) + strlen(val8) + 16;
-        if (opos + need > out_cap) { out_cap = opos + need + 128; out = (char *)realloc(out, out_cap); }
-        if (!sec_seen) opos += (size_t)snprintf(out + opos, out_cap - opos, "[%s]\r\n", sec8);
-        opos += (size_t)snprintf(out + opos, out_cap - opos, "%s=%s\r\n", key8, val8);
+        if (!sec_seen && !ini_appendf(&out, &out_cap, &opos, "[%s]\r\n", sec8, NULL)) goto ini_oom;
+        if (!ini_appendf(&out, &out_cap, &opos, "%s=%s\r\n", key8, val8)) goto ini_oom;
     }
     FILE *wf = fopen(wpath, "wb");
     int ok = 0;
@@ -1752,6 +1782,12 @@ static void k32_WritePrivateProfileStringW_(CPU *c)
     pthread_mutex_unlock(&g_ini_mu);
     free(f8); free(sec8); free(key8); free(val8);
     RET(ok ? 1 : 0);
+ini_oom:
+    /* Nothing was written to disk yet: fail the call cleanly. */
+    free(line_copy); free(buf); free(out);
+    pthread_mutex_unlock(&g_ini_mu);
+    free(f8); free(sec8); free(key8); free(val8);
+    RET(0);
 }
 static void k32_MoveFileExA_(CPU *c)
 {

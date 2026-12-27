@@ -86,7 +86,9 @@ enum {
 /* COM kind subclasses, encoded as kind | (sub << 8) by
  * hp_native_classify when the super log is on. The low byte stays
  * the historic NK_* kind, so every existing switch keeps its exact
- * semantics; only the counter bucket reads the subclass. */
+ * semantics; only the counter bucket reads the subclass. Dedup
+ * bases 22..37 instead carry the vtable slot in the high byte
+ * (10107, audit H1); the bucket ignores it for those bases. */
 enum {
     HP_SL_SUB_NONE = 0,
     HP_SL_SUB_DRAW = 1,
@@ -127,6 +129,11 @@ static inline int hp_sl_com_bucket(int kind)
 {
     int base = HP_SL_KIND_BASE(kind);
     int sub = HP_SL_KIND_SUB(kind);
+    /* Dedup bases: high byte is the vtable slot, not a subclass. */
+    if ((base >= 22 && base <= 32) || base == 35 || base == 36)
+        return HP_SL_COM_REG4;
+    if (base == 33 || base == 34 || base == 37)
+        return HP_SL_COM_REG8;
     switch (sub) {
     case HP_SL_SUB_DRAW: return HP_SL_COM_DRAW;
     case HP_SL_SUB_DISPATCH: return HP_SL_COM_DISPATCH;
@@ -145,8 +152,8 @@ static inline int hp_sl_com_bucket(int kind)
     if (base >= 47 && base <= 49) return HP_SL_COM_SPECIAL;
     if (base == 5 || base == 6) return HP_SL_COM_PRESENT;
     if (base >= 16 && base <= 21) return HP_SL_COM_DESC;
-    if (base == 10 || (base >= 22 && base <= 32) || base == 35 || base == 36) return HP_SL_COM_REG4; /* 22..32,35,36: dedup/reset/release/array/CB, reg4-shaped */
-    if (base == 11 || base == 33 || base == 34 || base == 37) return HP_SL_COM_REG8; /* 33/34/37: VB/hazard/CB1, reg8-shaped */
+    if (base == 10) return HP_SL_COM_REG4;
+    if (base == 11) return HP_SL_COM_REG8;
     if (base == 1) return HP_SL_COM_GENERIC;
     return HP_SL_COM_SPECIAL;
 }

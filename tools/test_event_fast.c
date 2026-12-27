@@ -9,7 +9,8 @@
  * semantics both paths must keep: manual/auto-reset events, reset,
  * waiter wake, invalid handle, wrong-type handle (mutex SetEvent
  * returns 1 today -- mirror, not "fix"; file handle returns 0),
- * semaphore prev-out / add<=0 / max clamp, classify kinds, and
+ * semaphore prev-out / add<=0 / overflow failure (10107 audit
+ * B4: Windows semantics, count unchanged), classify kinds, and
  * the HP_HLE_EXTRA=0 kill-switch returning to slow dispatch.
  *
  * Build & run (from repo root):
@@ -177,20 +178,23 @@ int main(void)
     assert(w64_event_reset_fast(mutex_h) == 1);
     printf("invalid/wrong-type ok\n");
 
-    /* semaphore: prev-out, add<=0, wrong type, max clamp */
+    /* semaphore: prev-out, add<=0, wrong type, overflow failure */
     uint64_t sem = call_hle(CreateSemaphoreW_, 0, 1, 3, 0);
     assert(sem);
     uint32_t prev = 999;
     assert(w64_sem_release_fast(sem, 1, (uint64_t)(uintptr_t)&prev) ==
            1);
     assert(prev == 1); /* was 1, now 2 */
+    /* 10107 (audit B4): 2 + 5 passes max 3 -- Windows fails the
+     * call and leaves the count (and prev-out) untouched; the
+     * old code clamped to 3 and reported success. */
+    prev = 999;
     assert(w64_sem_release_fast(sem, 5, (uint64_t)(uintptr_t)&prev) ==
-           1);
-    assert(prev == 2); /* clamped to max 3 */
+           0);
+    assert(prev == 999);
     assert(wait0(sem) == WAIT_OBJECT_0);
     assert(wait0(sem) == WAIT_OBJECT_0);
-    assert(wait0(sem) == WAIT_OBJECT_0);
-    assert(wait0(sem) == WAIT_TIMEOUT);
+    assert(wait0(sem) == WAIT_TIMEOUT); /* count was still 2 */
     assert(w64_sem_release_fast(sem, 0, 0) == 0);
     assert(w64_sem_release_fast(sem, -2, 0) == 0);
     assert(w64_sem_release_fast(man, 1, 0) == 0); /* event, not sem */

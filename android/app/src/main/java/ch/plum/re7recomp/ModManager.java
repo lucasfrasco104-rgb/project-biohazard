@@ -45,6 +45,11 @@ final class ModManager {
     static final String REGISTRY_NAME = "mods_installed.txt";
     static final int MIN_PATCH = 2;
     static final int MAX_PATCH = 999;
+    /** Free space that must remain after a mod import (same
+     *  reserve as GameImporter's import floor). No fixed size cap:
+     *  a legitimate mod may be larger than any official patch;
+     *  the limit is free space minus this reserve. */
+    static final long FREE_RESERVE_BYTES = 500L << 20;
 
     static final class ModRecord {
         final String patchFile;    // re_chunk_000.pak.patch_NNN.pak
@@ -257,6 +262,16 @@ final class ModManager {
     static synchronized ModRecord install(InputStream in, File gameDir, File overlayDir,
                              File registryFile, String originalName,
                              long nowMs) throws IOException {
+        return install(in, gameDir, overlayDir, registryFile,
+                originalName, nowMs, Long.MAX_VALUE);
+    }
+
+    /** install with an explicit byte cap (host tests); the public
+     *  entry passes Long.MAX_VALUE and the cap is then derived
+     *  from the overlay filesystem's usable space. */
+    static synchronized ModRecord install(InputStream in, File gameDir, File overlayDir,
+                             File registryFile, String originalName,
+                             long nowMs, long maxBytes) throws IOException {
         if (in == null) throw new IOException("no input");
         if (!isPakName(originalName)) {
             throw new IOException("not a .pak file: "
@@ -278,6 +293,20 @@ final class ModManager {
         File dest = new File(overlayDir, patchFileName(next));
         if (dest.exists()) throw new IOException("patch already exists: "
                 + dest.getName());
+        // 10107 (audit M5): cap the copy at free space minus the
+        // reserve, checked before each write, so a giant .pak
+        // picked by mistake aborts cleanly (temp deleted by the
+        // finally below) instead of filling the storage. Usable
+        // space 0 means "unknown" on some filesystems: then only
+        // an explicit cap applies.
+        long cap = maxBytes;
+        long usable = overlayDir.getUsableSpace();
+        if (usable > 0) {
+            cap = Math.min(cap, usable - FREE_RESERVE_BYTES);
+        }
+        if (cap <= 0) {
+            throw new IOException("not enough free storage for this mod");
+        }
 
         File tmp = File.createTempFile("mod-import-", ".tmp", overlayDir);
         long copied = 0;
@@ -298,6 +327,10 @@ final class ModManager {
                         continue;
                     }
                     zeroReads = 0;
+                    if (r > cap - copied) {
+                        throw new IOException(
+                                "not enough free storage for this mod");
+                    }
                     os.write(buf, 0, r);
                     copied += r;
                 }

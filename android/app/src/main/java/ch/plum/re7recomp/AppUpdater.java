@@ -101,7 +101,8 @@ public final class AppUpdater {
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
 
     public enum ErrorKind {
-        NETWORK, RATE_LIMIT, NOT_FOUND, HTTP, NO_APK, NO_VERSION,
+        NETWORK, RATE_LIMIT, NOT_FOUND, HTTP, NO_APK,
+        NO_APK_FOR_VARIANT, NO_VERSION,
         BAD_RESPONSE, DOWNLOAD, DIGEST_MISMATCH, SIZE_MISMATCH,
         INVALID_APK, PACKAGE_MISMATCH, VERSION_NOT_NEWER,
         SIGNATURE_MISMATCH, PERMISSION, INSTALL, CANCELLED, IO
@@ -398,6 +399,7 @@ public final class AppUpdater {
             }
             UpdateInfo best = null;
             boolean sawApk = false;
+            boolean sawOtherVariantApk = false;
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject a = assets.optJSONObject(i);
                 if (a == null) continue;
@@ -423,7 +425,20 @@ public final class AppUpdater {
                         && !assetName.contains("-aot-");
                 if ((ownIsAot ? !assetIsAot : !assetIsMain)
                         || !assetName.toLowerCase(Locale.ROOT)
-                                .endsWith(".apk")) continue;
+                                .endsWith(".apk")) {
+                    // 10107 (audit H5): remember an APK exists for
+                    // the OTHER variant so the manual check can say
+                    // "no update for this variant" instead of the
+                    // misleading generic "no APK" (the public
+                    // release may carry only the main asset while
+                    // this is the AOT variant, or vice versa).
+                    if ((assetIsAot || assetIsMain)
+                            && assetName.toLowerCase(Locale.ROOT)
+                                    .endsWith(".apk")) {
+                        sawOtherVariantApk = true;
+                    }
+                    continue;
+                }
                 sawApk = true;
                 Matcher m = ASSET_VERSION.matcher(assetName);
                 if (!m.find()) continue;
@@ -446,6 +461,11 @@ public final class AppUpdater {
                 }
             }
             if (!sawApk) {
+                if (sawOtherVariantApk) {
+                    throw new UpdateException(
+                            ErrorKind.NO_APK_FOR_VARIANT,
+                            "Latest release has no APK for this variant");
+                }
                 throw new UpdateException(ErrorKind.NO_APK,
                         "Latest release has no APK asset");
             }

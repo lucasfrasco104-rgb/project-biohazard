@@ -224,6 +224,8 @@
     <string name="imp_zip_bad_local">%1$s 的 ZIP 本地头损坏</string>
     <string name="imp_zip_bad_method">不支持的 ZIP 压缩 (%1$d), 文件 %2$s</string>
     <string name="imp_write_failed">无法写入: %1$s</string>
+    <string name="imp_copy_low_space">复制时可用存储空间不足: %1$s</string>
+    <string name="imp_copy_size_mismatch">文件大小与声明大小不符: %1$s</string>
     <string name="btn_import_optimized_cache">导入优化缓存 (.zip)</string>
     <string name="status_cache_import_starting">正在导入优化缓存: %1$s …</string>
     <string name="status_cache_import_progress">正在导入优化缓存: 已解压 %1$s MB (%2$d%%)</string>
@@ -541,6 +543,7 @@
     <string name="err_update_not_found">在 GitHub 上未找到更新（没有发布的 release/APK）</string>
     <string name="err_update_http">GitHub 返回 HTTP %1$d；请稍后再试</string>
     <string name="err_update_no_apk">最新 release 没有可安装的 APK</string>
+    <string name="err_update_no_apk_variant">最新 release 没有适用于此变体的更新；无可安装内容</string>
     <string name="err_update_no_version">最新 APK 没有可读版本号；不提供更新</string>
     <string name="err_update_bad_response">GitHub 返回意外响应；请稍后再试</string>
     <string name="err_update_download">更新下载失败；请检查连接后重试</string>
@@ -599,6 +602,7 @@
     <string name="status_mod_import_failed">模组导入失败: %1$s</string>
     <string name="status_mod_not_pak">该文件不是 .pak 模组；未导入任何内容。</string>
     <string name="status_mod_empty">该 .pak 文件为空；未导入任何内容。</string>
+    <string name="status_mod_low_space">可用存储空间不足，无法导入此 mod；未导入任何内容。</string>
     <string name="status_mods_removed">已移除 %1$d 个已导入模组。</string>
     <string name="status_mods_none_to_remove">没有可移除的已导入模组。</string>
     <string name="status_mods_remove_failed">无法移除 %1$d 个模组文件；它们仍保留在列表中，可重试。</string>

@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <malloc.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -196,6 +197,24 @@ static int wave3_env_on(const char *name)
 {
     const char *e = getenv(name);
     return !(e && atoi(e) == 0);
+}
+/* samplerLodBias for every DXVK backend conf: locked default
+ * 0.00 (2026-12-17 white sun/foliage fix); HP_DXVK_SAMPLER_LOD_BIAS
+ * is the manual bisect override, clamped to DXVK's -2.0..1.0.
+ * 10107 (audit H6): one helper for all eight backend blocks, and
+ * a non-finite override (nan/inf -- strtod parses both, and NaN
+ * slips past both clamp comparisons) falls back to the locked
+ * 0.00 instead of emitting `samplerLodBias = nan` into the conf.
+ * An unparsable value also keeps 0.00 (strtod leaves it 0). */
+static double dxvk_sampler_lod_bias(void)
+{
+    const char *e = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
+    if (!e || !*e) return 0.0;
+    double v = strtod(e, NULL);
+    if (!isfinite(v)) return 0.0;
+    if (v < -2.0) v = -2.0;
+    if (v > 1.0) v = 1.0;
+    return v;
 }
 static uint64_t wave3_now_ms(void)
 {
@@ -2232,13 +2251,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                      * causal claim either way. HP_DXVK_SAMPLER_LOD_BIAS
                      * still overrides (0.5 restores the old value).
                      * No FPS gain is claimed; on-phone test decides. */
-                    const char *lb_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                    double lod_bias = 0.0;
-                    if (lb_env && *lb_env) {
-                        lod_bias = strtod(lb_env, NULL);
-                        if (lod_bias < -2.0) lod_bias = -2.0;
-                        if (lod_bias > 1.0) lod_bias = 1.0;
-                    }
+                    double lod_bias = dxvk_sampler_lod_bias();
                     const char *aniso_env = getenv("HP_DXVK_SAMPLER_ANISO");
                     int sampler_aniso = 1;
                     if (aniso_env && *aniso_env) {
@@ -2442,13 +2455,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * dxvk.tilerMode=True on Mali is a hypothesis (TBDR
                  * render-pass/memory hints; upstream Auto only
                  * auto-detects Turnip), phone test decides. */
-                const char *lb320_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_320 = 0.0;
-                if (lb320_env && *lb320_env) {
-                    lod_bias_320 = strtod(lb320_env, NULL);
-                    if (lod_bias_320 < -2.0) lod_bias_320 = -2.0;
-                    if (lod_bias_320 > 1.0) lod_bias_320 = 1.0;
-                }
+                double lod_bias_320 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2515,13 +2522,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * dxvk.tilerMode=True on Mali is a hypothesis (TBDR
                  * render-pass/memory hints; upstream Auto only
                  * auto-detects Turnip), phone test decides. */
-                const char *lb321_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_321 = 0.0;
-                if (lb321_env && *lb321_env) {
-                    lod_bias_321 = strtod(lb321_env, NULL);
-                    if (lod_bias_321 < -2.0) lod_bias_321 = -2.0;
-                    if (lod_bias_321 > 1.0) lod_bias_321 = 1.0;
-                }
+                double lod_bias_321 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2591,13 +2592,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
                  * as Mali 2.6.9). Phone test decides; no FPS
                  * claim. */
-                const char *lb270_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_270 = 0.0;
-                if (lb270_env && *lb270_env) {
-                    lod_bias_270 = strtod(lb270_env, NULL);
-                    if (lod_bias_270 < -2.0) lod_bias_270 = -2.0;
-                    if (lod_bias_270 > 1.0) lod_bias_270 = 1.0;
-                }
+                double lod_bias_270 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2668,13 +2663,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
                  * as Mali 2.6.9). Phone test decides; no FPS
                  * claim. */
-                const char *lb262_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_262 = 0.0;
-                if (lb262_env && *lb262_env) {
-                    lod_bias_262 = strtod(lb262_env, NULL);
-                    if (lod_bias_262 < -2.0) lod_bias_262 = -2.0;
-                    if (lod_bias_262 > 1.0) lod_bias_262 = 1.0;
-                }
+                double lod_bias_262 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2744,13 +2733,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * HP_DXVK_NO_INVPOS=0 kill-switch (same semantics
                  * as Mali 2.6.9). Phone test decides; no FPS
                  * claim. */
-                const char *lb271_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_271 = 0.0;
-                if (lb271_env && *lb271_env) {
-                    lod_bias_271 = strtod(lb271_env, NULL);
-                    if (lod_bias_271 < -2.0) lod_bias_271 = -2.0;
-                    if (lod_bias_271 > 1.0) lod_bias_271 = 1.0;
-                }
+                double lod_bias_271 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2816,13 +2799,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * VRAM 1800 cap. Mali-only tilerMode=True is the
                  * same TBDR hypothesis as 3.2.1 (upstream Auto only
                  * auto-detects Turnip), phone test decides. */
-                const char *lb310_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_310 = 0.0;
-                if (lb310_env && *lb310_env) {
-                    lod_bias_310 = strtod(lb310_env, NULL);
-                    if (lod_bias_310 < -2.0) lod_bias_310 = -2.0;
-                    if (lod_bias_310 > 1.0) lod_bias_310 = 1.0;
-                }
+                double lod_bias_310 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"
@@ -2885,13 +2862,7 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
                  * VRAM 1800 cap. Mali-only tilerMode=True is the
                  * same TBDR hypothesis as 3.2.1 (upstream Auto only
                  * auto-detects Turnip), phone test decides. */
-                const char *lb311_env = getenv("HP_DXVK_SAMPLER_LOD_BIAS");
-                double lod_bias_311 = 0.0;
-                if (lb311_env && *lb311_env) {
-                    lod_bias_311 = strtod(lb311_env, NULL);
-                    if (lod_bias_311 < -2.0) lod_bias_311 = -2.0;
-                    if (lod_bias_311 > 1.0) lod_bias_311 = 1.0;
-                }
+                double lod_bias_311 = dxvk_sampler_lod_bias();
                 fprintf(cf,
                     "dxvk.enableGraphicsPipelineLibrary = False\n"
                     "dxvk.numCompilerThreads = %d\n"

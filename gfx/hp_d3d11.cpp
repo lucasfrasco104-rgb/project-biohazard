@@ -137,22 +137,42 @@ template <class T, class M> int vidx(M T::*pm) {
 struct Slot { int idx, kind; };
 
 // Is `self` (exactly) an object of interface T, and fn its method at one of the slots?
-template <class T> int probe(void* self, uint64_t fn, const Slot* slots, int n) {
+// 10107 (audit H2): QueryInterface FIRST, then read the vtable.
+// The old order scanned vt0[slots[i].idx] on any object with a
+// native vtable to decide whether to ask -- for a small COM
+// object probed with a large interface's table (e.g.
+// ID3D11DeviceContext1 indices) that read past the end of its
+// vtable into neighbouring .rodata, and could crash if the
+// vtable ended at a page boundary. QI is slots 0-2, which every
+// COM object has; once QI confirms interface T (and identity),
+// the object's vtable is T's vtable and every slot index in the
+// table is in bounds. Classify runs once per method address, so
+// the extra QI/Release pair per probe is not a hot-path cost.
+// slot_out/matches_out (audit H1) report the first matching
+// vtable slot and how many table slots share this fn address.
+template <class T> int probe_ex(void* self, uint64_t fn, const Slot* slots, int n,
+                                int* slot_out, int* matches_out) {
     IUnknown* u = static_cast<IUnknown*>(self);
-    void** vt0 = *reinterpret_cast<void***>(self);
-    int cand = 0;       // only ask the object (QueryInterface) when fn sits in one of the slots
-    for (int i = 0; i < n; i++)
-        if (slots[i].idx >= 0 && reinterpret_cast<uint64_t>(vt0[slots[i].idx]) == fn) cand = 1;
-    if (!cand) return 0;
     void* p = nullptr;
     if (FAILED(u->QueryInterface(__uuidof(T), &p)) || !p) return 0;
     bool same = p == self;
     static_cast<IUnknown*>(p)->Release();
     if (!same) return 0;
     void** vt = *reinterpret_cast<void***>(self);
-    for (int i = 0; i < n; i++)
-        if (slots[i].idx >= 0 && reinterpret_cast<uint64_t>(vt[slots[i].idx]) == fn) return slots[i].kind;
-    return 0;
+    int kind = 0, slot = -1, matches = 0;
+    for (int i = 0; i < n; i++) {
+        if (slots[i].idx >= 0 &&
+            reinterpret_cast<uint64_t>(vt[slots[i].idx]) == fn) {
+            if (!matches) { kind = slots[i].kind; slot = slots[i].idx; }
+            matches++;
+        }
+    }
+    if (slot_out) *slot_out = slot;
+    if (matches_out) *matches_out = matches;
+    return kind;
+}
+template <class T> int probe(void* self, uint64_t fn, const Slot* slots, int n) {
+    return probe_ex<T>(self, fn, slots, n, nullptr, nullptr);
 }
 
 bool g_logged_slots = false;
@@ -695,7 +715,67 @@ extern "C" int hp_native_classify(void* self, uint64_t fn) {
         { vidx(&ID3D11DeviceContext1::SwapDeviceContextState), NK_STATE_RESET },
         { vidx(&ID3D11DeviceContext::SOSetTargets), NK_STATE_RESET },
     };
-    if ((k = probe<ID3D11DeviceContext1>(self, fn, ctx_dedup, (int)(sizeof ctx_dedup / sizeof ctx_dedup[0])))) return k;
+    {
+        int slot = -1, matches = 0;
+        k = probe_ex<ID3D11DeviceContext1>(
+            self, fn, ctx_dedup,
+            (int)(sizeof ctx_dedup / sizeof ctx_dedup[0]),
+            &slot, &matches);
+        if (k) {
+            // 10107 (audit H1): the dedup cache key includes the
+            // vtable slot (kind high byte, native_call.c
+            // com_dedup_key), so distinct methods never share an
+            // entry. If this fn address sits in more than one
+            // slot of the table the linker folded two methods
+            // together and a call through either slot is
+            // indistinguishable here: never skip such a method.
+            // Same-base non-skip kinds (state reset / hazard /
+            // CB1) keep their kind -- both folded methods need
+            // the same invalidation. A cross-base fold forwards
+            // with invalidation when every shape is reg4, else
+            // generic 14-arg forwarding.
+            const bool skip_kind =
+                (k >= NK_DEDUP_1 && k <= NK_DEDUP_BLEND) ||
+                k == NK_DEDUP_ARR || k == NK_DEDUP_RT ||
+                k == NK_DEDUP_VP || k == NK_DEDUP_SCISSOR ||
+                k == NK_DEDUP_VB || k == NK_DEDUP_SRV ||
+                k == NK_DEDUP_CB;
+            if (matches > 1) {
+                w64_log("[d3d11] dedup method %#llx in %d vtable slots (folded?); forwarding always, never skipping",
+                        (unsigned long long)fn, matches);
+                // Which bases share this address? The object is a
+                // confirmed ID3D11DeviceContext1 (probe matched),
+                // so re-reading its vtable here is in bounds.
+                void** vt = *reinterpret_cast<void***>(self);
+                bool cross_base = false, any_reg8 = false;
+                for (const Slot& sl : ctx_dedup) {
+                    if (sl.idx < 0 ||
+                        reinterpret_cast<uint64_t>(vt[sl.idx]) != fn)
+                        continue;
+                    if (sl.kind != k) cross_base = true;
+                    if (sl.kind == NK_DEDUP_VB ||
+                        sl.kind == NK_HAZARD || sl.kind == NK_CB1)
+                        any_reg8 = true;
+                }
+                if (!cross_base) {
+                    if (!skip_kind) return k;
+                    return k == NK_DEDUP_VB ? NK_REG8 : NK_REG4;
+                }
+                // Cross-base fold: forward + invalidate when every
+                // shape fits reg4; generic 14-arg forwarding when
+                // a reg8 shape is involved (invalidation cannot
+                // be represented there, but the call itself is
+                // forwarded exactly).
+                return any_reg8 ? NK_GENERIC : NK_STATE_RESET;
+            }
+            if (skip_kind) {
+                if (slot < 0 || slot > 255)
+                    return k == NK_DEDUP_VB ? NK_REG8 : NK_REG4;
+                return k | (slot << 8);
+            }
+            return k;
+        }
+    }
     // Fast register-only dispatch for hot ID3D11DeviceContext1 methods (avoids 10 guest stack reads/call)
     static const Slot ctx_fast[] = {
         { vidx(&ID3D11DeviceContext::DrawIndexed), NK_REG4 },

@@ -224,6 +224,8 @@
     <string name="imp_zip_bad_local">encabezado local ZIP dañado para %1$s</string>
     <string name="imp_zip_bad_method">compresión ZIP no compatible (%1$d) para %2$s</string>
     <string name="imp_write_failed">no se puede escribir: %1$s</string>
+    <string name="imp_copy_low_space">no hay suficiente espacio libre al copiar: %1$s</string>
+    <string name="imp_copy_size_mismatch">el tamaño del archivo no coincide con el tamaño declarado: %1$s</string>
     <string name="btn_import_optimized_cache">Importar caché optimizada (.zip)</string>
     <string name="status_cache_import_starting">Importando caché optimizada: %1$s …</string>
     <string name="status_cache_import_progress">Importando caché optimizada: %1$s MB extraídos (%2$d%%)</string>
@@ -541,6 +543,7 @@
     <string name="err_update_not_found">Actualización no encontrada en GitHub (sin release/APK publicado)</string>
     <string name="err_update_http">GitHub respondió HTTP %1$d; inténtalo más tarde</string>
     <string name="err_update_no_apk">La release más nueva no tiene APK para instalar</string>
+    <string name="err_update_no_apk_variant">La release más nueva no tiene actualización para esta variante; nada para instalar</string>
     <string name="err_update_no_version">El APK más nuevo no tiene versión legible; no se ofrece actualización</string>
     <string name="err_update_bad_response">Respuesta inesperada de GitHub; inténtalo más tarde</string>
     <string name="err_update_download">La descarga de la actualización falló; revisa la conexión e inténtalo de nuevo</string>
@@ -599,6 +602,7 @@
     <string name="status_mod_import_failed">Falló la importación del mod: %1$s</string>
     <string name="status_mod_not_pak">Ese archivo no es un mod .pak; no se importó nada.</string>
     <string name="status_mod_empty">Ese archivo .pak está vacío; no se importó nada.</string>
+    <string name="status_mod_low_space">No hay suficiente espacio libre para este mod; no se importó nada.</string>
     <string name="status_mods_removed">Se quitaron %1$d mod(s) importado(s).</string>
     <string name="status_mods_none_to_remove">No hay mods importados para quitar.</string>
     <string name="status_mods_remove_failed">No se pudieron quitar %1$d archivo(s) de mod; siguen en la lista para reintentarlo.</string>

@@ -149,8 +149,15 @@ static int collect_regions(void)
 {
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return -1;
-    g_regions = malloc(sizeof(scan_region_t) * HP_SCAN_MAX_REGIONS);
-    if (!g_regions) { fclose(f); return -1; }
+    /* 10107 (audit B7): reuse the region table across mark-1
+     * retries instead of leaking up to 512 KiB per retry. It is
+     * allocated once and kept for the process; g_nregions is
+     * reset before refilling, so a failed retry can never leave
+     * a stale count pointing at freed memory. */
+    if (!g_regions) {
+        g_regions = malloc(sizeof(scan_region_t) * HP_SCAN_MAX_REGIONS);
+        if (!g_regions) { fclose(f); g_nregions = 0; return -1; }
+    }
     g_nregions = 0;
     char line[1024];
     int overflow = 0;
@@ -177,9 +184,7 @@ static int collect_regions(void)
     if (overflow) {
         w64_log("[scan] ABORT: more than %d eligible regions",
                 HP_SCAN_MAX_REGIONS);
-        free(g_regions);
-        g_regions = NULL;
-        g_nregions = 0;
+        g_nregions = 0; /* table kept for reuse, see above */
         return -2;
     }
     return 0;
@@ -482,6 +487,24 @@ static int scan_filter(int memfd, int mark)
         if (in) fclose(in);
         if (out) fclose(out);
         return -1;
+    }
+    /* 10107 (audit B7): a candidate file truncated mid-record
+     * (crash/power loss during the previous mark) must abort the
+     * filter and keep the previous file, not silently drop the
+     * partial tail record and rename over it. fread of a partial
+     * final record does not set ferror, so check the size. */
+    {
+        struct stat st;
+        long long cand_size = fstat(fileno(in), &st) == 0
+                                  ? (long long)st.st_size : -1;
+        if (cand_size < 0 ||
+            cand_size % (long long)sizeof(hp_scan_candidate_t) != 0) {
+            w64_log("[scan] ABORT mark%d: candidate file truncated"
+                    " (size %lld, record %zu; previous file kept)",
+                    mark, cand_size, sizeof(hp_scan_candidate_t));
+            fclose(in); fclose(out); unlink(g_tmp_path);
+            return -1;
+        }
     }
     cand_writer_t w = { .f = out };
     value_reader_t r = { .memfd = memfd, .buf = malloc(SCAN_WINDOW) };

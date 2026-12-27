@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <setjmp.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -24,6 +25,7 @@ static void scalable_malloc_(CPU *c)
 {
     size_t n = (size_t)A(0);
     if (!n) n = 1;
+    if (n > SIZE_MAX - TBB_HDR) RET(0); /* audit B3: no wrap to a tiny block */
     uint8_t *p = malloc(n + TBB_HDR);
     if (!p) RET(0);
     memcpy(p, &n, sizeof n);
@@ -42,6 +44,7 @@ static void scalable_realloc_(CPU *c)
     size_t n = (size_t)A(1);
     if (!p) { c->rcx = A(1); scalable_malloc_(c); return; }
     if (!n) { free(p - TBB_HDR); RET(0); }
+    if (n > SIZE_MAX - TBB_HDR) RET(0); /* audit B3; old block kept, as realloc failure requires */
     uint8_t *np = realloc(p - TBB_HDR, n + TBB_HDR);
     if (!np) RET(0);
     memcpy(np, &n, sizeof n);
