@@ -1083,7 +1083,7 @@ public class Launcher extends Activity {
         bg.addState(new int[] { -android.R.attr.state_enabled },
                 heroBg(COL_PANEL_ALT, COL_LINE, 20));
         bg.addState(new int[0], filled
-                ? heroBg(COL_AMBER, 0, 20)
+                ? heroBg(COL_AMBER, COL_AMBER2, 20)
                 : heroBg(Color.TRANSPARENT, COL_AMBER2, 20));
         btn.setBackground(bg);
         btn.setTextColor(new android.content.res.ColorStateList(
@@ -5898,7 +5898,7 @@ public class Launcher extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout headerTexts = new LinearLayout(this);
         headerTexts.setOrientation(LinearLayout.VERTICAL);
-        settingsHeaderTitle = jklText(0, 23, COL_TEXT, true);
+        settingsHeaderTitle = jklText(0, 21, COL_TEXT, true);
         settingsHeaderTitle.setSingleLine(true);
         settingsHeaderTitle.setEllipsize(
                 android.text.TextUtils.TruncateAt.END);
@@ -6027,7 +6027,7 @@ public class Launcher extends Activity {
         }
         importScreen.addView(importTabs, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
-        TextView importTitle = jklText(R.string.jkl_import_title, 20,
+        TextView importTitle = jklText(R.string.jkl_import_title, 21,
                 COL_TEXT, true);
         importTitle.setPadding(0, dp(14), 0, 0);
         importScreen.addView(importTitle);
@@ -6117,7 +6117,11 @@ public class Launcher extends Activity {
             moreToggle.setText(getString(R.string.jkl_more_options)
                     + (show ? " \u25B4" : " \u25BE"));
         });
-        tabPages[1].addView(moreToggle, new LinearLayout.LayoutParams(
+        // Owner order: Graficos stays exactly like the print (four
+        // headline rows). The toggle and the box with every other
+        // option live at the top of Sistema, so nothing is lost and
+        // nothing extra shows on the Graficos board.
+        tabPages[3].addView(moreToggle, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // Box: guide, profile card, Graficos and Desempenho sections
@@ -6275,7 +6279,7 @@ public class Launcher extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         summaryLp.topMargin = dp(10);
         moreBox.addView(summaryCard, summaryLp);
-        tabPages[1].addView(moreBox, new LinearLayout.LayoutParams(
+        tabPages[3].addView(moreBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // Audio: launcher music + vibration.

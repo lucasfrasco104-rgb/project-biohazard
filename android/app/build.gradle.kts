@@ -99,8 +99,13 @@ android {
         // pref, listener or stored value changed). See
         // OTIMIZACOES_JIT_RUNTIME_REPORT.md. Owner order: "pode
         // subir a build se acabou com tudo feito ate agora".
-        versionCode = 10113
-        versionName = "1.0.41-aot.1"
+        // Run 120 was cancelled before building, so 10113 is not
+        // reused: 10114 = 10113 + fine visual fixes from the print
+        // review (filled pill ring #C9A959, both headers sp 21)
+        // and "Mais opcoes" moved to Sistema so Graficos shows
+        // only the four rows of the print.
+        versionCode = 10114
+        versionName = "1.0.41-aot.2"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
