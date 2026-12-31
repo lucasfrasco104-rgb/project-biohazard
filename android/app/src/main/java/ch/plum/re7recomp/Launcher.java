@@ -22,6 +22,7 @@ import android.database.Cursor;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputFilter;
@@ -177,6 +178,18 @@ public class Launcher extends Activity {
     static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
     static final String PREF_TSO_FAST = "tso_fast"; // opt-in, default OFF: SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
     static final String PREF_WORKER_YIELD = "worker_yield"; // opt-in, default OFF (10111, weeks-plan item 2): HP_WORKER_YIELD=1 naps a tight worker poll loop 100 us instead of every 32nd sched_yield; off exports HP_WORKER_YIELD=0, the proven default; read at game-process boot, applies next game start
+    // Owner order 2026-12-31 ("coloque um botão pra todas as novas otimizações"):
+    // the seven opt-ins of the 10113/10114 wave get a launcher toggle in
+    // Mais opções. All opt-in, default OFF, exported by Re7Activity at
+    // game-process boot (applies next game start); debug.re7recomp.env
+    // still wins natively.
+    static final String PREF_JIT_L1_SECPU = "jit_l1_secpu"; // HP_JIT_L1_SECPU=2 (SeCpu L1, 64B aligned) | off exports 0 (TLS L1)
+    static final String PREF_JIT_L1_ONCE = "jit_l1_once"; // HP_JIT_L1_ONCE=1 (reuse ThreadL1 in the CALL lookup) | off exports 0
+    static final String PREF_JIT_PAUSE = "jit_pause"; // HP_JIT_PAUSE=nop (PAUSE without DMB ISH; AOT -p1- bundle or lazy) | off exports 0
+    static final String PREF_JIT_FLAGS = "jit_flags"; // HP_JIT_FLAGS=live (extended dead-flag gating; AOT -f1-/-p1f1- or lazy) | off exports 0
+    static final String PREF_JIT_TSO_RMW = "jit_tso_rmw"; // HP_JIT_TSO_RMW=merge (one alignment check per non-LOCK RMW; AOT -m1- or lazy) | off exports 0
+    static final String PREF_YIELD_FUTEX = "yield_futex"; // HP_YIELD_FUTEX=1 (tight worker yield waits on a futex up to 200 us) | off exports 0
+    static final String PREF_PRESENT_PROBE = "present_probe"; // HP_DXVK_PRESENT_PROBE=1 (DXVK 3.2.1 present timing every 150 presents; measurement only) | off exports 0
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -204,6 +217,7 @@ public class Launcher extends Activity {
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
+    private Button jitL1SecpuBtn, jitL1OnceBtn, jitPauseBtn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -719,6 +733,20 @@ public class Launcher extends Activity {
         if (tsoFastBtn != null) tsoFastBtn.setText(getString(R.string.setting_tso_fast, getString(tsoFast ? R.string.opt_on : R.string.opt_off)));
         boolean workerYield = p.getBoolean(PREF_WORKER_YIELD, false);
         if (workerYieldBtn != null) workerYieldBtn.setText(getString(R.string.setting_worker_yield, getString(workerYield ? R.string.opt_on : R.string.opt_off)));
+        boolean jitL1Secpu = p.getBoolean(PREF_JIT_L1_SECPU, false);
+        if (jitL1SecpuBtn != null) jitL1SecpuBtn.setText(getString(R.string.setting_jit_l1_secpu, getString(jitL1Secpu ? R.string.opt_on : R.string.opt_off)));
+        boolean jitL1Once = p.getBoolean(PREF_JIT_L1_ONCE, false);
+        if (jitL1OnceBtn != null) jitL1OnceBtn.setText(getString(R.string.setting_jit_l1_once, getString(jitL1Once ? R.string.opt_on : R.string.opt_off)));
+        boolean jitPause = p.getBoolean(PREF_JIT_PAUSE, false);
+        if (jitPauseBtn != null) jitPauseBtn.setText(getString(R.string.setting_jit_pause, getString(jitPause ? R.string.opt_on : R.string.opt_off)));
+        boolean jitFlags = p.getBoolean(PREF_JIT_FLAGS, false);
+        if (jitFlagsBtn != null) jitFlagsBtn.setText(getString(R.string.setting_jit_flags, getString(jitFlags ? R.string.opt_on : R.string.opt_off)));
+        boolean jitTsoRmw = p.getBoolean(PREF_JIT_TSO_RMW, false);
+        if (jitTsoRmwBtn != null) jitTsoRmwBtn.setText(getString(R.string.setting_jit_tso_rmw, getString(jitTsoRmw ? R.string.opt_on : R.string.opt_off)));
+        boolean yieldFutex = p.getBoolean(PREF_YIELD_FUTEX, false);
+        if (yieldFutexBtn != null) yieldFutexBtn.setText(getString(R.string.setting_yield_futex, getString(yieldFutex ? R.string.opt_on : R.string.opt_off)));
+        boolean presentProbe = p.getBoolean(PREF_PRESENT_PROBE, false);
+        if (presentProbeBtn != null) presentProbeBtn.setText(getString(R.string.setting_present_probe, getString(presentProbe ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -3299,6 +3327,13 @@ public class Launcher extends Activity {
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
           .append(" tsoFast=").append(p.getBoolean(PREF_TSO_FAST, false))
           .append(" workerYield=").append(p.getBoolean(PREF_WORKER_YIELD, false))
+          .append(" jitL1Secpu=").append(p.getBoolean(PREF_JIT_L1_SECPU, false))
+          .append(" jitL1Once=").append(p.getBoolean(PREF_JIT_L1_ONCE, false))
+          .append(" jitPause=").append(p.getBoolean(PREF_JIT_PAUSE, false))
+          .append(" jitFlags=").append(p.getBoolean(PREF_JIT_FLAGS, false))
+          .append(" jitTsoRmw=").append(p.getBoolean(PREF_JIT_TSO_RMW, false))
+          .append(" yieldFutex=").append(p.getBoolean(PREF_YIELD_FUTEX, false))
+          .append(" presentProbe=").append(p.getBoolean(PREF_PRESENT_PROBE, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -5345,6 +5380,20 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_WORKER_YIELD, !p.getBoolean(PREF_WORKER_YIELD, false)).apply();
             updateSettingButtons();
         });
+        // Owner order 2026-12-31 ("coloque um botão pra todas as
+        // novas otimizações"): one toggle per opt-in of the
+        // 10113/10114 wave, all default OFF, exported by Re7Activity
+        // as env at game-process boot (next game start). The three
+        // codegen ones (PAUSE, FLAGS, TSO_RMW) use a dedicated JIT
+        // cache/bundle, so their first enabled session recompiles;
+        // captions say so.
+        jitL1SecpuBtn = makeOptInButton(PREF_JIT_L1_SECPU);
+        jitL1OnceBtn = makeOptInButton(PREF_JIT_L1_ONCE);
+        jitPauseBtn = makeOptInButton(PREF_JIT_PAUSE);
+        jitFlagsBtn = makeOptInButton(PREF_JIT_FLAGS);
+        jitTsoRmwBtn = makeOptInButton(PREF_JIT_TSO_RMW);
+        yieldFutexBtn = makeOptInButton(PREF_YIELD_FUTEX);
+        presentProbeBtn = makeOptInButton(PREF_PRESENT_PROBE);
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
@@ -6230,6 +6279,14 @@ public class Launcher extends Activity {
         addSettingRow(moreBox, resIdxFixBtn,
                 R.string.caption_res_idx_fix);
         addSettingRow(moreBox, hudBtn, R.string.caption_fps_hud);
+        addJklSection(moreBox, R.string.jkl_section_new_opts);
+        addSettingRow(moreBox, jitL1SecpuBtn, R.string.caption_jit_l1_secpu);
+        addSettingRow(moreBox, jitL1OnceBtn, R.string.caption_jit_l1_once);
+        addSettingRow(moreBox, jitPauseBtn, R.string.caption_jit_pause);
+        addSettingRow(moreBox, jitFlagsBtn, R.string.caption_jit_flags);
+        addSettingRow(moreBox, jitTsoRmwBtn, R.string.caption_jit_tso_rmw);
+        addSettingRow(moreBox, yieldFutexBtn, R.string.caption_yield_futex);
+        addSettingRow(moreBox, presentProbeBtn, R.string.caption_present_probe);
         // Live active-config summary, compact until tapped.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -6533,6 +6590,17 @@ public class Launcher extends Activity {
         }, "shader-warmup").start();
     }
 
+    /** Opt-in toggle button bound to one boolean pref: tap flips
+     *  it (default OFF) and refreshes every label/summary. */
+    private Button makeOptInButton(String prefKey) {
+        Button b = new Button(this);
+        b.setOnClickListener(v -> {
+            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+            p.edit().putBoolean(prefKey, !p.getBoolean(prefKey, false)).apply();
+            updateSettingButtons();
+        });
+        return b;
+    }
     /** K option row: P card (r18 model), sage/amber marker,
      *  label+value and caption on the left, the existing button
      *  reparented as the pill action on the right. Same button,
@@ -7702,6 +7770,13 @@ public class Launcher extends Activity {
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
             i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, false));
             i.putExtra("worker_yield", p.getBoolean(PREF_WORKER_YIELD, false));
+            i.putExtra("jit_l1_secpu", p.getBoolean(PREF_JIT_L1_SECPU, false));
+            i.putExtra("jit_l1_once", p.getBoolean(PREF_JIT_L1_ONCE, false));
+            i.putExtra("jit_pause", p.getBoolean(PREF_JIT_PAUSE, false));
+            i.putExtra("jit_flags", p.getBoolean(PREF_JIT_FLAGS, false));
+            i.putExtra("jit_tso_rmw", p.getBoolean(PREF_JIT_TSO_RMW, false));
+            i.putExtra("yield_futex", p.getBoolean(PREF_YIELD_FUTEX, false));
+            i.putExtra("present_probe", p.getBoolean(PREF_PRESENT_PROBE, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.
@@ -7779,6 +7854,21 @@ public class Launcher extends Activity {
     private void pickFolder() {
         if (blockIfUpdateBusy()) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        // Open the picker at the internal storage root instead of
+        // whatever folder it remembered last (e.g. a private app
+        // folder such as save_backups, where Android 11+ disables
+        // "Use this folder" with "Can't use this folder / To
+        // protect your privacy, choose another folder"). Same extras
+        // StorageVolume.createOpenDocumentTreeIntent() uses. The
+        // picker may still ignore it and reopen at its last location;
+        // the user then browses with the menu (hamburger) to the
+        // folder that holds re7.exe and re_chunk_000.pak.
+        i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                DocumentsContract.buildRootUri(
+                        "com.android.externalstorage.documents", "primary"));
+        // System API constant (no public SDK field): same literal
+        // value StorageVolume.createOpenDocumentTreeIntent() puts.
+        i.putExtra("android.content.extra.SHOW_ADVANCED", true);
         startActivityForResult(i, PICK_FOLDER);
     }
 

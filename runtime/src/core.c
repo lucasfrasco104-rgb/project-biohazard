@@ -501,7 +501,13 @@ void w64_topo_adapt_boost_self(const char *role)
     if (aff && *aff && atoi(aff) == 0) refuse = "HP_AFFINITY=0";
     else if (!hp_sched_env_on(getenv("HP_TOPO"))) refuse = "HP_TOPO_off";
     else if (dynp_off) refuse = "HP_DYNPRIO_off";
-    else if (!hp_topo_is_2plus6(cap, 64, allowed_bits)) refuse = "not_2plus6";
+    /* Log 10114: Android 17/HyperOS put the app in a top-app cpuset with
+     * only the 2 A76 (allowed=0xc0). Workers run on the big cores there,
+     * so the same nice hierarchy (main/present -12 > workers capped) is
+     * required: accept a proven big-only cpuset as well as a full 2+6. */
+    else if (!hp_topo_is_2plus6(cap, 64, allowed_bits)
+             && !hp_topo_is_big_only(cap, 64, allowed_bits))
+        refuse = "not_2plus6";
     if (refuse) {
         atomic_store_explicit(&g_adapt_disabled, 1, memory_order_relaxed);
         w64_log("[affinity] role=%s adapt=off reason=%s nice=%d (HP_TOPO_ADAPT=1 requested; worker mask normal, sem boost)",
@@ -543,7 +549,7 @@ void w64_topo_adapt_boost_self(const char *role)
                       memory_order_relaxed, memory_order_relaxed))
             ;
     }
-    w64_log("[affinity] role=%s adapt=on nice_achieved=%d worker_cap=%d errno=%d (HP_TOPO_ADAPT=1 2+6: workers podem usar nucleos fortes, capados abaixo de main/present)",
+    w64_log("[affinity] role=%s adapt=on nice_achieved=%d worker_cap=%d errno=%d (HP_TOPO_ADAPT=1: workers capados abaixo de main/present)",
             role, achieved, w64_topo_adapt_worker_cap(), err);
 }
 
@@ -581,18 +587,19 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
                 role, big_pref ? "big" : "little", aff_nice_now(), e);
         return;
     }
-    long pref_cap = big_pref ? mx : mn;
-    int escape = -1;
-    for (int cpu = 0; cpu < 64; cpu++) {
-        if (cap[cpu] == pref_cap && CPU_ISSET(cpu, &allowed))
-            CPU_SET(cpu, &want);
-        /* Escape core: last allowed core of the other cluster for a big
-         * preference, first for a little preference (deterministic). */
-        if (cap[cpu] > 0 && cap[cpu] != pref_cap && CPU_ISSET(cpu, &allowed) &&
-            (escape < 0 || big_pref))
-            escape = cpu;
+    /* Legacy mask: preferred cluster + one escape core of the other
+     * cluster. When the allowed cpuset has no core of the preferred class
+     * (big-only cpuset 0xc0, little-pref thread) the old loop pinned to
+     * the single escape core: all 33 guest workers on cpu6, cpu7 idle
+     * (log 10114). hp_topo_legacy_mask returns 0 there = no narrowing. */
+    {
+        uint64_t abits = 0;
+        for (int cpu = 0; cpu < 64; cpu++)
+            if (CPU_ISSET(cpu, &allowed)) abits |= 1ull << cpu;
+        uint64_t lb = hp_topo_legacy_mask(cap, 64, abits, big_pref);
+        for (int cpu = 0; cpu < 64; cpu++)
+            if (lb & (1ull << cpu)) CPU_SET(cpu, &want);
     }
-    if (escape >= 0) CPU_SET(escape, &want);
     /* HP_TOPO=1 (hp_sched.h item 2): disjoint masks instead of the
      * escape-core legacy above. Class by role: big roles keep only
      * the big cluster, audio/IO host threads take the first two
@@ -608,7 +615,8 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
         for (int cpu = 0; cpu < 64; cpu++)
             if (CPU_ISSET(cpu, &allowed)) allowed_bits0 |= 1ull << cpu;
         adapt = w64_topo_adapt_session_on()
-            && hp_topo_is_2plus6(cap, 64, allowed_bits0);
+            && (hp_topo_is_2plus6(cap, 64, allowed_bits0)
+                || hp_topo_is_big_only(cap, 64, allowed_bits0));
         int cls = big_pref ? HP_TOPO_BIG
             : (strstr(role, "audio") || strstr(role, "xaudio") ||
                strstr(role, "wasapi") || strstr(role, "prefetch") ||
@@ -1872,7 +1880,7 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_spin_stats(uint64_t out[6]);
     uint64_t spin_st[6] = { 0 };
     w64_spin_stats(spin_st);
-    char extra[640] = "";
+    char extra[800] = "";
     size_t pos = 0;
     pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
                             " | jitdeep link=%llu/%llu pub=%llu tail=%llu direct=%llu flags_dead=%llu/%llu (%.1f%%) pause=%llu/%llu tso_rmw=%llu/%llu compile_avg_us=%llu",
@@ -1908,6 +1916,42 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     if (pos >= sizeof extra) pos = sizeof extra - 1;
     if (tz > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
+    if (pos >= sizeof extra) pos = sizeof extra - 1;
+    /* Current affinity of the calling (profiler) thread, sampled every
+     * [sys] dump, plus the cluster frequency caps: tells whether the
+     * top-app cpuset stays big-only (0xc0, log 10114) for the whole
+     * session or changes under heat, and whether the thermal throttle
+     * acts on the frequency cap instead of the mask (lulu review). */
+    {
+        cpu_set_t cur;
+        uint64_t cm = 0;
+        if (sched_getaffinity(0, sizeof cur, &cur) == 0) {
+            for (int c = 0; c < 64; c++)
+                if (CPU_ISSET(c, &cur)) cm |= 1ull << c;
+        }
+        long f0max = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
+        long f7max = read_sysfs_long("/sys/devices/system/cpu/cpu7/cpufreq/scaling_max_freq");
+        /* cgroup cpuset of top-app as the kernel sees it ("0-7", "6-7"):
+         * a widened or narrowed cpuset shows up here even though the
+         * thread mask (captured at boot) stays the same. */
+        char cs[32] = "";
+        FILE *cf = fopen("/dev/cpuset/top-app/cpus", "r");
+        if (!cf) cf = fopen("/sys/fs/cgroup/cpuset.top-app/cpus", "r"); /* cgroup v2 */
+        if (!cf) cf = fopen("/sys/fs/cgroup/cpuset/cpuset.cpus.effective", "r");
+        if (cf) {
+            if (fgets(cs, sizeof cs, cf)) {
+                size_t n = strlen(cs);
+                while (n && (cs[n - 1] == '\n' || cs[n - 1] == ' ')) cs[--n] = 0;
+            }
+            fclose(cf);
+        }
+        pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                                " | curmask=0x%llx maxmhz=%ld/%ld cpuset_top=%s",
+                                (unsigned long long)cm,
+                                f0max > 0 ? f0max / 1000 : -1,
+                                f7max > 0 ? f7max / 1000 : -1,
+                                cs[0] ? cs : "?");
+    }
     (void)pos;
     /* weak: host harnesses that include core.c without
      * k32_sync.c still link; the real build always has it. */

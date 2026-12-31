@@ -95,6 +95,13 @@
     <string name="setting_topo_adapt">Workers on Big Cores (experimental): %1$s</string>
     <string name="setting_tso_fast">Fast TSO (LDAPR, experimental): %1$s</string>
     <string name="setting_worker_yield">Worker Busy-Wait Nap (experimental): %1$s</string>
+    <string name="setting_jit_l1_secpu">JIT L1 in SeCpu (experimental): %1$s</string>
+    <string name="setting_jit_l1_once">JIT L1 once per call (experimental): %1$s</string>
+    <string name="setting_jit_pause">PAUSE without barrier (recompiles cache on first use): %1$s</string>
+    <string name="setting_jit_flags">Live flags in the JIT (recompiles cache on first use): %1$s</string>
+    <string name="setting_jit_tso_rmw">Merged TSO RMW (recompiles cache on first use): %1$s</string>
+    <string name="setting_yield_futex">Futex wait on yield (experimental): %1$s</string>
+    <string name="setting_present_probe">Present timing probe (measurement only): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -440,6 +447,13 @@
     <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
     <string name="caption_tso_fast">Test only: lighter CPU memory ordering (LDAPR instead of LDAR). Off by default; applies on next game start. The first session with it on recompiles the JIT cache, so do not measure FPS in that session; measure from the second session on. Turning it off returns to the proven default.</string>
     <string name="caption_worker_yield">Test only: a worker thread spinning in a tight wait loop naps 0.1 ms instead of every 32nd yield, freeing its core. Off by default; applies on next game start. It can help or make frame time worse, so measure the same heavy stretch with it off and on. Turning it off returns to the proven default.</string>
+    <string name="caption_jit_l1_secpu">Keeps the JIT dispatch shortcut in the CPU core instead of the thread memory. Off by default; applies on next game start. If the game gets slower, turn it off.</string>
+    <string name="caption_jit_l1_once">Looks up the JIT shortcut once per call instead of every time. Off by default; applies on next game start.</string>
+    <string name="caption_jit_pause">The CPU PAUSE stops emitting a memory barrier. Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_jit_flags">Lets the JIT drop more useless instructions (dead flags). Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_jit_tso_rmw">Merges the two alignment checks of each TSO memory operation into one. Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_yield_futex">A worker thread in a short wait sleeps up to 0.2 ms on a futex instead of calling sched_yield. Off by default; applies on next game start.</string>
+    <string name="caption_present_probe">Measures only: every 150 frames it writes to the log how long each present step took. It does not change the game. Off by default; applies on next game start.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>
@@ -664,4 +678,5 @@
     <string name="jkl_telemetry_sub_off">Off · turn on only to measure</string>
     <string name="jkl_telemetry_sub_on">On · writing frame time to the log</string>
     <string name="jkl_more_options">More options</string>
+    <string name="jkl_section_new_opts">New optimizations (experimental)</string>
 </resources>

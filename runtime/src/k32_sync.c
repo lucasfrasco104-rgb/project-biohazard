@@ -2346,7 +2346,7 @@ static void dynp_apply_locked(dynp_ent_t *e, int want)
                     w64_topo_adapt_session_on() ? "on" : "off",
                     want, ktid_nice_now(e->ktid), cap_buf,
                     e->base_nice,
-                    w64_topo_adapt_session_on() ? "workers|big" : "0x3c");
+                    w64_topo_adapt_session_on() ? "workers|big (2+6) ou 0xc0 (so-big)" : "0x3c");
         }
         return;
     }

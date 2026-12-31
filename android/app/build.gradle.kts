@@ -104,8 +104,18 @@ android {
         // review (filled pill ring #C9A959, both headers sp 21)
         // and "Mais opcoes" moved to Sistema so Graficos shows
         // only the four rows of the print.
-        versionCode = 10114
-        versionName = "1.0.41-aot.2"
+        // 10115 = 10114 + affinity fix for the big-only top-app
+        // cpuset (log 10114: 33 guest-workers pinned to cpu6,
+        // mask=0x40 was 0xc0; now workers keep both A76 and
+        // main/present -12 > workers capped -8), the folder-picker
+        // fix (EXTRA_INITIAL_URI + SHOW_ADVANCED) and the 7 new
+        // opt-in toggles in Mais opcoes (all default OFF, exported
+        // by Re7Activity; captions/rotulos say the 3 codegen ones
+        // recompile the JIT cache on first use). Plus [sys]
+        // curmask/maxmhz/cpuset_top logging. Owner order: "pode
+        // subir quando concluir".
+        versionCode = 10115
+        versionName = "1.0.41-aot.3"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

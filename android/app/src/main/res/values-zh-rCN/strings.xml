@@ -95,6 +95,13 @@
     <string name="setting_topo_adapt">工作线程使用大核（实验性）: %1$s</string>
     <string name="setting_tso_fast">快速 TSO（LDAPR，实验性）: %1$s</string>
     <string name="setting_worker_yield">工作线程忙等待暂停（实验性）: %1$s</string>
+    <string name="setting_jit_l1_secpu">JIT L1 存于 SeCpu（实验性）: %1$s</string>
+    <string name="setting_jit_l1_once">每次调用只查一次 JIT L1（实验性）: %1$s</string>
+    <string name="setting_jit_pause">PAUSE 不带屏障（首次会重编译缓存）: %1$s</string>
+    <string name="setting_jit_flags">JIT 活跃标志优化（首次会重编译缓存）: %1$s</string>
+    <string name="setting_jit_tso_rmw">TSO RMW 合并（首次会重编译缓存）: %1$s</string>
+    <string name="setting_yield_futex">yield 改用 futex 等待（实验性）: %1$s</string>
+    <string name="setting_present_probe">Present 计时探针（仅测量）: %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -440,6 +447,13 @@
     <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。默认开启；下次启动游戏时生效；请在同一场景对比开关效果。</string>
     <string name="caption_tso_fast">仅供测试：更轻的 CPU 内存排序（用 LDAPR 代替 LDAR）。默认关闭；下次启动游戏时生效。开启后的第一次运行会重新编译 JIT 缓存，不要在那次测 FPS；从第二次起再测。关闭即恢复已验证的默认设置。</string>
     <string name="caption_worker_yield">仅供测试：在紧密等待循环中空转的工作线程，每第 32 次 yield 改为休眠 0.1 ms，释放其核心。默认关闭；下次启动游戏时生效。它可能有帮助，也可能让帧时间变差，所以请在同一重负载场景下分别关闭和开启测量。关闭即恢复已验证的默认设置。</string>
+    <string name="caption_jit_l1_secpu">把 JIT 分派快捷指针放在 CPU 核内而不是线程内存里。默认关闭；下次启动游戏时生效。如果游戏变慢，请关闭。</string>
+    <string name="caption_jit_l1_once">每次调用只查找一次 JIT 快捷指针，而不是每次都查。默认关闭；下次启动游戏时生效。</string>
+    <string name="caption_jit_pause">CPU 的 PAUSE 不再发出内存屏障。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_jit_flags">让 JIT 去掉更多无用指令（死标志）。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_jit_tso_rmw">把每条 TSO 内存操作的两个对齐检查合并成一个。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_yield_futex">短等待中的工作线程在 futex 上最多休眠 0.2 ms，而不是调用 sched_yield。默认关闭；下次启动游戏时生效。</string>
+    <string name="caption_present_probe">仅测量：每 150 帧在日志里记录 present 每一步花了多久。不改变游戏。默认关闭；下次启动游戏时生效。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>
@@ -664,4 +678,5 @@
     <string name="jkl_telemetry_sub_off">已关闭 · 仅在测量时开启</string>
     <string name="jkl_telemetry_sub_on">已开启 · 正在把帧时间写入日志</string>
     <string name="jkl_more_options">更多选项</string>
+    <string name="jkl_section_new_opts">新优化（实验性）</string>
 </resources>

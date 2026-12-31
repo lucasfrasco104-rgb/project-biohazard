@@ -125,6 +125,79 @@ static inline int hp_topo_is_2plus6(const long *cap, int ncpu,
     return nbig == 2 && nlittle >= 4 && nother == 0;
 }
 
+/* Allowed cpuset holds a single capacity class (e.g. the top-app cpuset
+ * restricted to the 2 big cores of the G99: allowed=0xc0, log 10114).
+ * There is no little cluster inside it, so no placement may narrow the
+ * mask: every thread keeps the whole allowed set. */
+/* Test-only helper: asserted in tools/test_sched.c to document the
+ * single-class cpuset detection; the runtime never calls it (it uses
+ * hp_topo_is_big_only / hp_topo_legacy_mask below). */
+static inline int hp_topo_allowed_single_class(const long *cap, int ncpu,
+                                               uint64_t allowed)
+{
+    long c0 = -1;
+    if (!cap || ncpu <= 0 || ncpu > 64 || !allowed) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (!(allowed & (1ull << cpu)) || cap[cpu] <= 0) continue;
+        if (c0 < 0) c0 = cap[cpu];
+        else if (cap[cpu] != c0) return 0;
+    }
+    return c0 > 0;
+}
+/* Allowed cpuset is a homogeneous slice of the BIG cluster: every allowed
+ * core has the SoC's maximum capacity and the SoC has slower cores outside
+ * the cpuset. Same purpose as hp_topo_is_2plus6 for the adapt session:
+ * when guest workers run on the big cores, game-main/present-submit must
+ * ladder deeper (-12) and workers must be capped (achieved+4) so they
+ * never outrank the serial frame path they share a core with. */
+static inline int hp_topo_is_big_only(const long *cap, int ncpu,
+                                      uint64_t allowed)
+{
+    long mx = -1, c0 = -1;
+    int n = 0, slower = 0;
+    if (!cap || ncpu <= 0 || ncpu > 64 || !allowed) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++)
+        if (cap[cpu] > mx) mx = cap[cpu];
+    if (mx <= 0) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (cap[cpu] > 0 && cap[cpu] < mx) slower = 1;
+        if (!(allowed & (1ull << cpu))) continue;
+        if (cap[cpu] <= 0 || cap[cpu] != mx) return 0;
+        c0 = cap[cpu];
+        n++;
+    }
+    return n > 0 && c0 == mx && slower;
+}
+/* Legacy (HP_TOPO off) preferential mask: preferred cluster + one escape
+ * core of the other cluster. When the allowed cpuset has no core of the
+ * preferred class (big-only cpuset, little-pref thread), return 0 = "do
+ * not narrow": the old loop still pinned to the single escape core,
+ * trapping all 33 guest workers on one A76 while the other idled
+ * (log 10114: mask=0x40 was 0xc0; cpu6 28.9 s vs cpu7 2.9 s). */
+static inline uint64_t hp_topo_legacy_mask(const long *cap, int ncpu,
+                                           uint64_t allowed, int big_pref)
+{
+    long mn = -1, mx = -1;
+    if (!cap || ncpu <= 0 || ncpu > 64 || !allowed) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (!(allowed & (1ull << cpu)) || cap[cpu] <= 0) continue;
+        if (mn < 0 || cap[cpu] < mn) mn = cap[cpu];
+        if (cap[cpu] > mx) mx = cap[cpu];
+    }
+    if (mn < 0 || mn == mx) return 0; /* homogeneous: nothing to prefer */
+    long pref = big_pref ? mx : mn;
+    uint64_t want = 0;
+    int hit = 0, escape = -1;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        if (!(allowed & (1ull << cpu)) || cap[cpu] <= 0) continue;
+        if (cap[cpu] == pref) { want |= 1ull << cpu; hit = 1; }
+        else if (escape < 0 || big_pref) escape = cpu;
+    }
+    if (!hit || escape < 0) return 0; /* nothing to add: no narrowing */
+    want |= 1ull << escape;
+    return want;
+}
+
 static inline uint64_t hp_topo_mask(const long *cap, int ncpu,
                                     uint64_t allowed, int cls)
 {

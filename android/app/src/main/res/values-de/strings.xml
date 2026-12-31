@@ -95,6 +95,13 @@
     <string name="setting_topo_adapt">Worker auf starken Kernen (experimentell): %1$s</string>
     <string name="setting_tso_fast">Schnelles TSO (LDAPR, experimentell): %1$s</string>
     <string name="setting_worker_yield">Worker-Busy-Wait-Pause (experimentell): %1$s</string>
+    <string name="setting_jit_l1_secpu">JIT-L1 im SeCpu (experimentell): %1$s</string>
+    <string name="setting_jit_l1_once">JIT-L1 einmal pro Aufruf (experimentell): %1$s</string>
+    <string name="setting_jit_pause">PAUSE ohne Barriere (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
+    <string name="setting_jit_flags">Live-Flags im JIT (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
+    <string name="setting_jit_tso_rmw">Zusammengeführtes TSO-RMW (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
+    <string name="setting_yield_futex">Futex-Warten beim Yield (experimentell): %1$s</string>
+    <string name="setting_present_probe">Present-Zeitmessung (nur Messung): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -440,6 +447,13 @@
     <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
     <string name="caption_tso_fast">Nur zum Testen: leichtere CPU-Speicherordnung (LDAPR statt LDAR). Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit wird der JIT-Cache neu kompiliert, also keine FPS in dieser Sitzung messen; erst ab der zweiten messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
     <string name="caption_worker_yield">Nur zum Testen: Ein Worker-Thread, der in einer engen Warteschleife kreist, pausiert 0,1 ms statt jedes 32. Yields und gibt seinen Kern frei. Standardmäßig aus; gilt ab dem nächsten Spielstart. Es kann helfen oder die Frame-Zeit verschlechtern, also dieselbe schwere Stelle aus und an messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
+    <string name="caption_jit_l1_secpu">Hält die JIT-Dispatch-Abkürzung im CPU-Kern statt im Thread-Speicher. Standardmäßig aus; gilt ab dem nächsten Spielstart. Wenn das Spiel langsamer wird, ausschalten.</string>
+    <string name="caption_jit_l1_once">Sucht die JIT-Abkürzung einmal pro Aufruf statt jedes Mal. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_jit_pause">Das CPU-PAUSE gibt keine Speicherbarriere mehr aus. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_jit_flags">Lässt den JIT mehr nutzlose Befehle (tote Flags) weglassen. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_jit_tso_rmw">Führt die zwei Ausrichtungsprüfungen jeder TSO-Speicheroperation zu einer zusammen. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_yield_futex">Ein Worker-Thread in kurzer Wartezeit schläft bis zu 0,2 ms an einem Futex statt sched_yield aufzurufen. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_present_probe">Misst nur: Alle 150 Frames schreibt es ins Log, wie lange jeder Present-Schritt gedauert hat. Es ändert das Spiel nicht. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>
@@ -664,4 +678,5 @@
     <string name="jkl_telemetry_sub_off">Aus · nur zum Messen einschalten</string>
     <string name="jkl_telemetry_sub_on">An · schreibt Frame-Zeit ins Log</string>
     <string name="jkl_more_options">Weitere Optionen</string>
+    <string name="jkl_section_new_opts">Neue Optimierungen (experimentell)</string>
 </resources>

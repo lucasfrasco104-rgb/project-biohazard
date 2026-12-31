@@ -278,6 +278,13 @@ public class Re7Activity extends SDLActivity {
         boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", true) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, true);
         boolean tsoFast = (in != null && in.hasExtra("tso_fast")) ? in.getBooleanExtra("tso_fast", false) : prefs.getBoolean(Launcher.PREF_TSO_FAST, false);
         boolean workerYield = (in != null && in.hasExtra("worker_yield")) ? in.getBooleanExtra("worker_yield", false) : prefs.getBoolean(Launcher.PREF_WORKER_YIELD, false);
+        boolean jitL1Secpu = (in != null && in.hasExtra("jit_l1_secpu")) ? in.getBooleanExtra("jit_l1_secpu", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_SECPU, false);
+        boolean jitL1Once = (in != null && in.hasExtra("jit_l1_once")) ? in.getBooleanExtra("jit_l1_once", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_ONCE, false);
+        boolean jitPause = (in != null && in.hasExtra("jit_pause")) ? in.getBooleanExtra("jit_pause", false) : prefs.getBoolean(Launcher.PREF_JIT_PAUSE, false);
+        boolean jitFlags = (in != null && in.hasExtra("jit_flags")) ? in.getBooleanExtra("jit_flags", false) : prefs.getBoolean(Launcher.PREF_JIT_FLAGS, false);
+        boolean jitTsoRmw = (in != null && in.hasExtra("jit_tso_rmw")) ? in.getBooleanExtra("jit_tso_rmw", false) : prefs.getBoolean(Launcher.PREF_JIT_TSO_RMW, false);
+        boolean yieldFutex = (in != null && in.hasExtra("yield_futex")) ? in.getBooleanExtra("yield_futex", false) : prefs.getBoolean(Launcher.PREF_YIELD_FUTEX, false);
+        boolean presentProbe = (in != null && in.hasExtra("present_probe")) ? in.getBooleanExtra("present_probe", false) : prefs.getBoolean(Launcher.PREF_PRESENT_PROBE, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -398,6 +405,34 @@ public class Re7Activity extends SDLActivity {
         // this), same contract as HP_CS_STATS above. Applies
         // next game start; measure frame ms, no FPS claim.
         nativeSetenv("HP_WORKER_YIELD", workerYield ? "1" : "0");
+        // New opt-ins of the 10113/10114 wave (owner order 2026-12-31:
+        // a launcher button for each, Mais opções). All default OFF;
+        // off exports an explicit value that the parser rejects (0),
+        // the proven default. debug.re7recomp.env still wins natively
+        // (env_from_property runs after this). Applies next game start.
+        // HP_JIT_L1_SECPU: 2 = SeCpu L1 with the 64-byte aligned
+        // SeCpu (10112+); 0 = TLS L1 (proven 10104 default).
+        nativeSetenv("HP_JIT_L1_SECPU", jitL1Secpu ? "2" : "0");
+        // HP_JIT_L1_ONCE: 1 = reuse the bump() ThreadL1 in the CALL
+        // lookup (one pthread_getspecific less); 0 = off.
+        nativeSetenv("HP_JIT_L1_ONCE", jitL1Once ? "1" : "0");
+        // HP_JIT_PAUSE=nop: PAUSE without DMB ISH; uses the AOT -p1-
+        // bundle if present, otherwise compiles lazy. Any other value
+        // (0) = proven default (DMB ISH kept).
+        nativeSetenv("HP_JIT_PAUSE", jitPause ? "nop" : "0");
+        // HP_JIT_FLAGS=live: extended dead-flag gating only; AOT
+        // -f1-/-p1f1- bundle if present, otherwise lazy. 0 = off.
+        nativeSetenv("HP_JIT_FLAGS", jitFlags ? "live" : "0");
+        // HP_JIT_TSO_RMW=merge: one alignment check per non-LOCK
+        // memory RMW in TSO 3/4; AOT -m1- bundle if present,
+        // otherwise lazy. 0 = off (two checks, proven default).
+        nativeSetenv("HP_JIT_TSO_RMW", jitTsoRmw ? "merge" : "0");
+        // HP_YIELD_FUTEX=1: tight worker yield (gap <= 2 ms) waits on
+        // a private futex up to 200 us instead of sched_yield. 0 = off.
+        nativeSetenv("HP_YIELD_FUTEX", yieldFutex ? "1" : "0");
+        // HP_DXVK_PRESENT_PROBE=1: measurement only (DXVK 3.2.1 logs
+        // present phase avg/max ms every 150 presents). 0 = off.
+        nativeSetenv("HP_DXVK_PRESENT_PROBE", presentProbe ? "1" : "0");
         nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
         nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
         nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");

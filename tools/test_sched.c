@@ -103,6 +103,45 @@ int main(void)
         assert(hp_topo_is_2plus6(caphole, 8, 0xfd) == 1);
         assert(hp_topo_is_2plus6(NULL, 8, 0xff) == 0);
         assert(hp_topo_is_2plus6(cap, 8, 0) == 0);
+        /* Log 10114: top-app cpuset with only the 2 A76 (allowed=0xc0).
+         * HP_TOPO must not narrow: every class keeps the whole allowed
+         * set (mask 0 = "no narrowing"), and adapt is proven big-only so
+         * the nice hierarchy (main -12 > workers cap) stays on. */
+        assert(hp_topo_allowed_single_class(cap, 8, 0xc0) == 1);
+        assert(hp_topo_allowed_single_class(cap, 8, 0xfc) == 0);
+        assert(hp_topo_allowed_single_class(cap, 8, 0) == 0);
+        assert(hp_topo_allowed_single_class(NULL, 8, 0xc0) == 0);
+        assert(hp_topo_is_big_only(cap, 8, 0xc0) == 1);
+        assert(hp_topo_is_big_only(cap, 8, 0xff) == 0);
+        assert(hp_topo_is_big_only(cap, 8, 0x40) == 1);
+        assert(hp_topo_is_big_only(cap, 8, 0x3c) == 0);
+        assert(hp_topo_is_big_only(flat, 4, 0xf) == 0);
+        assert(hp_topo_is_big_only(NULL, 8, 0xc0) == 0);
+        assert(hp_topo_is_big_only(caphole, 8, 0xc0) == 1);
+        assert(hp_topo_is_big_only(cap44, 8, 0xf0) == 1);
+        assert(hp_topo_is_big_only(capmid, 8, 0xc0) == 1);
+        assert(hp_topo_is_big_only(capmid, 8, 0x30) == 0);
+        assert(hp_topo_mask(cap, 8, 0xc0, HP_TOPO_WORKER) == 0);
+        assert(hp_topo_mask(cap, 8, 0xc0, HP_TOPO_AUDIO_IO) == 0);
+        /* BIG on a homogeneous cpuset: 0 = no narrowing (keeps 0xc0). */
+        assert(hp_topo_mask(cap, 8, 0xc0, HP_TOPO_BIG) == 0);
+        /* Legacy (HP_TOPO off) placement on the big-only cpuset: a
+         * little-pref worker keeps BOTH A76 (0 = no narrowing) instead
+         * of being pinned to the single escape core (0x40). Big-pref
+         * has no core to add (0 = keep the whole allowed set too).
+         * Full 2+6 masks unchanged. */
+        assert(hp_topo_legacy_mask(cap, 8, 0xc0, 0) == 0);
+        assert(hp_topo_legacy_mask(cap, 8, 0xc0, 1) == 0);
+        assert(hp_topo_legacy_mask(cap, 8, 0xff, 1) == 0xe0);
+        assert(hp_topo_legacy_mask(cap, 8, 0xff, 0) == 0x7f);
+        assert(hp_topo_legacy_mask(cap, 8, 0x7f, 1) == 0x60);
+        /* Allowed set = little only (0x3f) and a big-pref thread: the
+         * old loop pinned it to the last allowed core (one A55).
+         * New rule: no core of the preferred class -> do not narrow. */
+        assert(hp_topo_legacy_mask(cap, 8, 0x3f, 1) == 0);
+        assert(hp_topo_legacy_mask(cap, 8, 0x3f, 0) == 0);
+        assert(hp_topo_legacy_mask(flat, 4, 0xf, 0) == 0);
+        assert(hp_topo_legacy_mask(cap, 8, 0, 0) == 0);
     }
 
     /* Spin cap + uclamp parse. */
