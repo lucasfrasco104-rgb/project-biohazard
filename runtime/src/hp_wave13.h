@@ -89,14 +89,18 @@ static inline void hp_w13_flags_reset(void);
 #define HP_W13_NEON_MAX 4096u
 
 static _Atomic int hp_w13_neon_flag = -1;   /* -1 unknown, 0 off, 1 on */
+static __attribute__((noinline, cold)) int hp_w13_neon_init(void)
+{
+    const char *e = getenv("HP_NEON_COPY");
+    int v = (!e || atoi(e) != 0) ? 1 : 0;
+    atomic_store_explicit(&hp_w13_neon_flag, v, memory_order_relaxed);
+    return v;
+}
 static inline int hp_w13_neon_enabled(void)
 {
     int v = atomic_load_explicit(&hp_w13_neon_flag, memory_order_relaxed);
-    if (v < 0) {
-        const char *e = getenv("HP_NEON_COPY");
-        v = (!e || atoi(e) != 0) ? 1 : 0;
-        atomic_store_explicit(&hp_w13_neon_flag, v, memory_order_relaxed);
-    }
+    if (__builtin_expect(v < 0, 0))
+        v = hp_w13_neon_init();
     return v;
 }
 
@@ -123,16 +127,18 @@ static inline void hp_w13_fill64(uint8_t *d, uint8x16_t v)
  * the block loop (stores end at dst+i, next load starts at src+i,
  * dst+i <= src+i) and the overlapping tail block at n-64 (prior
  * stores end at dst+i <= src-64+i < src+n-64... i<n) read original
- * bytes. For 17..63 B two 16 B copies at 0 and n-16 cover the range
- * (loads of the second happen after the first store, but with the
- * caller's guarantee dst+16 <= src+n-16 or disjoint). */
+ * bytes. For 17..63 B 16 B blocks cover the whole range and a final
+ * overlapping 16 B block at n-16 fills the tail (with the caller's
+ * guarantee: disjoint, dst+16 <= src, or overlap with dist >= 64,
+ * every load still reads original bytes). */
 static inline void hp_w13_copy_fwd(uint8_t *d, const uint8_t *s, size_t n)
 {
     if (n < 64) {
-        uint8x16_t a = vld1q_u8(s);
-        uint8x16_t b = vld1q_u8(s + n - 16);
-        vst1q_u8(d, a);
-        vst1q_u8(d + n - 16, b);
+        size_t i = 0;
+        for (; i + 16 <= n; i += 16)
+            vst1q_u8(d + i, vld1q_u8(s + i));
+        if (i < n)
+            vst1q_u8(d + n - 16, vld1q_u8(s + n - 16));
         return;
     }
     size_t i = 0;
@@ -145,10 +151,13 @@ static inline void hp_w13_copy_fwd(uint8_t *d, const uint8_t *s, size_t n)
 static inline void hp_w13_copy_bwd(uint8_t *d, const uint8_t *s, size_t n)
 {
     if (n < 64) {
-        uint8x16_t a = vld1q_u8(s + n - 16);
-        uint8x16_t b = vld1q_u8(s);
-        vst1q_u8(d + n - 16, a);
-        vst1q_u8(d, b);
+        size_t i = n;
+        while (i >= 16) {
+            i -= 16;
+            vst1q_u8(d + i, vld1q_u8(s + i));
+        }
+        if (i)
+            vst1q_u8(d, vld1q_u8(s));
         return;
     }
     size_t i = n;
@@ -229,8 +238,9 @@ static inline int hp_w13_memset_ex(void *dst, int v, size_t n)
         uint8_t *d = (uint8_t *)dst;
         uint8x16_t pat = vdupq_n_u8((uint8_t)v);
         if (n < 64) {
-            vst1q_u8(d, pat);
-            vst1q_u8(d + n - 16, pat);
+            size_t i = 0;
+            for (; i + 16 <= n; i += 16) vst1q_u8(d + i, pat);
+            if (i < n) vst1q_u8(d + n - 16, pat);
             return 1;
         }
         size_t i = 0;

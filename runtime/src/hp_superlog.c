@@ -640,18 +640,24 @@ static void dump_map_block(const sl_map_block_t *b, int final)
         }
         w64_log("mapa espera_sono_yield janela sleep_req_ms=%llu "
                 "sleep_inf_calls_sessao=%llu yield_paused=%llu "
-                "yield_yielded=%llu yield_napped=%llu | sessao "
+                "yield_yielded=%llu yield_napped=%llu "
+                "yield_futex_slept=%llu yield_futex_yielded=%llu | sessao "
                 "sleep_req_ms=%llu yield_paused=%llu "
-                "yield_yielded=%llu yield_napped=%llu",
+                "yield_yielded=%llu yield_napped=%llu "
+                "yield_futex_slept=%llu yield_futex_yielded=%llu",
                 (unsigned long long)d->sleep_req_ms,
                 (unsigned long long)w->sleep_inf_calls,
                 (unsigned long long)d->yield_paused,
                 (unsigned long long)d->yield_yielded,
                 (unsigned long long)d->yield_napped,
+                (unsigned long long)d->yield_futex_slept,
+                (unsigned long long)d->yield_futex_yielded,
                 (unsigned long long)w->sleep_req_ms,
                 (unsigned long long)w->yield_paused,
                 (unsigned long long)w->yield_yielded,
-                (unsigned long long)w->yield_napped);
+                (unsigned long long)w->yield_napped,
+                (unsigned long long)w->yield_futex_slept,
+                (unsigned long long)w->yield_futex_yielded);
     }
     {
         hp_gs_map_t gs;
@@ -1267,6 +1273,15 @@ static void dump_window(unsigned long presents_from,
                                   ? clamp_delta(q->yield_napped,
                                                 w->yield_napped)
                                   : w->yield_napped;
+            d->yield_futex_slept = g_prev_wait_valid
+                                       ? clamp_delta(q->yield_futex_slept,
+                                                     w->yield_futex_slept)
+                                       : w->yield_futex_slept;
+            d->yield_futex_yielded = g_prev_wait_valid
+                                         ? clamp_delta(
+                                               q->yield_futex_yielded,
+                                               w->yield_futex_yielded)
+                                         : w->yield_futex_yielded;
             g_prev_wait = blk.wait_now;
             g_prev_wait_valid = 1;
             w64_log("[superlog] waitmap lock_valid=%d "
@@ -1279,6 +1294,7 @@ static void dump_window(unsigned long presents_from,
                     "est_wait_ms=%.1f | sleep calls=%llu "
                     "req_ms=%llu est_actual_ms=%.1f | yield "
                     "paused=%llu yielded=%llu napped=%llu "
+                    "futex_slept=%llu futex_yielded=%llu "
                     "(janela; est=1/64 amostrado; lock=cs-stats; "
                     "obj inclui fatias MsgWait)",
                     w->lock_valid,
@@ -1314,7 +1330,9 @@ static void dump_window(unsigned long presents_from,
                                        d->sampled_ns[HP_WM_SLEEP]),
                     (unsigned long long)d->yield_paused,
                     (unsigned long long)d->yield_yielded,
-                    (unsigned long long)d->yield_napped);
+                    (unsigned long long)d->yield_napped,
+                    (unsigned long long)d->yield_futex_slept,
+                    (unsigned long long)d->yield_futex_yielded);
         }
         g_last_block = blk;
         g_last_block_valid = 1;

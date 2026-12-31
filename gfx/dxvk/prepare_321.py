@@ -119,7 +119,11 @@ replace(
     "  void Logger::emitMsg(LogLevel level, const std::string& message) {",
     '  extern "C" void hp_dxvk_log(int level, const char* line);\n\n'
     '  void Logger::emitMsg(LogLevel level, const std::string& message) {\n'
-    '    if (level >= LogLevel::Warn)\n'
+    # [present-probe] lines are emitted with Logger::info (level 2) by the
+    # opt-in presenter probe; forward only those info lines (plus Warn and
+    # above as before) so HP_DXVK_PRESENT_PROBE=1 alone reaches the runtime
+    # log. hp_dxvk_log still filters by HP_DXVK_LOG / the probe env.
+    '    if (level >= LogLevel::Warn || (level == LogLevel::Info && message.find("[present-probe]") != std::string::npos))\n'
     '      hp_dxvk_log(int(level), message.c_str());\n',
 )
 
@@ -1248,6 +1252,240 @@ replace(
     "src/d3d11/d3d11_view_uav.cpp",
     HP_UAV_OLD_WARN,
     HP_UAV_NEW_WARN,
+)
+
+# 19. Opt-in read-only acquire/present latency probe in dxvk_presenter.cpp
+# (HP_DXVK_PRESENT_PROBE=1, default OFF). Logs avg/max ms over 150 presents
+# via Logger::info (hp_dxvk_log) without touching swapchain, HP_SWAPCHAIN_MAX3,
+# ResizeBuffers, resolution, or present mode.
+HP_PRES_PROBE_HELPER = """  namespace {
+    struct HpPresProbeStat {
+      std::atomic<uint64_t> n{0};
+      std::atomic<uint64_t> sumUs{0};
+      std::atomic<uint64_t> maxUs{0};
+
+      void add(uint64_t us) {
+        n.fetch_add(1u, std::memory_order_relaxed);
+        sumUs.fetch_add(us, std::memory_order_relaxed);
+        uint64_t prev = maxUs.load(std::memory_order_relaxed);
+        while (us > prev && !maxUs.compare_exchange_weak(
+            prev, us, std::memory_order_relaxed)) {}
+      }
+
+      void take(uint64_t& outN, uint64_t& outSum, uint64_t& outMax) {
+        outN = n.exchange(0u, std::memory_order_relaxed);
+        outSum = sumUs.exchange(0u, std::memory_order_relaxed);
+        outMax = maxUs.exchange(0u, std::memory_order_relaxed);
+      }
+    };
+
+    struct HpPresProbeState {
+      HpPresProbeStat waitPend;
+      HpPresProbeStat preWf;
+      HpPresProbeStat acq;
+      HpPresProbeStat acqRec;
+      HpPresProbeStat qpres;
+      HpPresProbeStat postWf;
+      HpPresProbeStat postAcq;
+      std::atomic<uint64_t> frames{0};
+    };
+
+    HpPresProbeState g_hpPresProbe;
+
+    bool hpPresProbeEnabled() {
+      static const bool on = []() {
+        const char* e = std::getenv("HP_DXVK_PRESENT_PROBE");
+        return e && e[0] == '1' && e[1] == '\\0';
+      }();
+      return on;
+    }
+
+    const char* hpPresModeName(VkPresentModeKHR mode) {
+      switch (mode) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR:    return "IMMEDIATE";
+        case VK_PRESENT_MODE_MAILBOX_KHR:      return "MAILBOX";
+        case VK_PRESENT_MODE_FIFO_KHR:         return "FIFO";
+        case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+        default:                               return "OTHER";
+      }
+    }
+
+    uint64_t hpPresProbeUsSince(std::chrono::steady_clock::time_point t0) {
+      int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+      return us > 0 ? uint64_t(us) : 0u;
+    }
+
+    void hpPresProbeMaybeLog(VkPresentModeKHR mode, size_t imageCount) {
+      uint64_t f = g_hpPresProbe.frames.fetch_add(1u, std::memory_order_relaxed) + 1u;
+      if (f % 150u != 0u)
+        return;
+
+      auto fmt = [](HpPresProbeStat& s, char* buf, size_t cap) {
+        uint64_t n = 0, sum = 0, mx = 0;
+        s.take(n, sum, mx);
+        if (n == 0u) {
+          std::snprintf(buf, cap, "0.00/0.00(0)");
+        } else {
+          double avgMs = (double(sum) / double(n)) / 1000.0;
+          double maxMs = double(mx) / 1000.0;
+          std::snprintf(buf, cap, "%.2f/%.2f(%llu)",
+            avgMs, maxMs, (unsigned long long)n);
+        }
+      };
+
+      char bWp[48], bPw[48], bAc[48], bAr[48], bQp[48], bFw[48], bFa[48];
+      fmt(g_hpPresProbe.waitPend, bWp, sizeof(bWp));
+      fmt(g_hpPresProbe.preWf,    bPw, sizeof(bPw));
+      fmt(g_hpPresProbe.acq,      bAc, sizeof(bAc));
+      fmt(g_hpPresProbe.acqRec,   bAr, sizeof(bAr));
+      fmt(g_hpPresProbe.qpres,    bQp, sizeof(bQp));
+      fmt(g_hpPresProbe.postWf,   bFw, sizeof(bFw));
+      fmt(g_hpPresProbe.postAcq,  bFa, sizeof(bFa));
+
+      Logger::info(str::format(
+        "Presenter: [present-probe] 150f mode=", hpPresModeName(mode),
+        " imgs=", imageCount,
+        " wait_pend=", bWp,
+        " pre_wf=", bPw,
+        " acq=", bAc,
+        " acq_rec=", bAr,
+        " qpres=", bQp,
+        " post_wf=", bFw,
+        " post_acq=", bFa,
+        " (avg/max ms)"));
+    }
+  }
+
+"""
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    'extern "C" uint64_t hp_wsi_surface_gen(void);',
+    '#include <atomic>\n'
+    '#include <chrono>\n'
+    '#include <cstdint>\n'
+    '#include <cstdio>\n'
+    'extern "C" uint64_t hp_wsi_surface_gen(void);',
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    "namespace dxvk {\n",
+    "namespace dxvk {\n\n" + HP_PRES_PROBE_HELPER,
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    """    // Don't acquire more than one image at a time
+    VkResult status = VK_SUCCESS;
+
+    m_surfaceCond.wait(lock, [this, &status] {
+      status = m_device->getDeviceStatus();
+      return !m_presentPending || status < 0;
+    });""",
+    """    // Don't acquire more than one image at a time
+    VkResult status = VK_SUCCESS;
+    const bool hpProbeOn = hpPresProbeEnabled();
+    std::chrono::steady_clock::time_point hpWpT0;
+    if (hpProbeOn)
+      hpWpT0 = std::chrono::steady_clock::now();
+
+    m_surfaceCond.wait(lock, [this, &status] {
+      status = m_device->getDeviceStatus();
+      return !m_presentPending || status < 0;
+    });
+    if (hpProbeOn)
+      g_hpPresProbe.waitPend.add(hpPresProbeUsSince(hpWpT0));""",
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    """      waitForSwapchainFence(sync);
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);""",
+    """      std::chrono::steady_clock::time_point hpT0;
+      if (hpProbeOn)
+        hpT0 = std::chrono::steady_clock::now();
+      waitForSwapchainFence(sync);
+      if (hpProbeOn) {
+        g_hpPresProbe.preWf.add(hpPresProbeUsSince(hpT0));
+        hpT0 = std::chrono::steady_clock::now();
+      }
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+      if (hpProbeOn)
+        g_hpPresProbe.acq.add(hpPresProbeUsSince(hpT0));""",
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    """      PresenterSync sync = m_semaphores.at(m_frameIndex);
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);""",
+    """      PresenterSync sync = m_semaphores.at(m_frameIndex);
+      std::chrono::steady_clock::time_point hpRecT0;
+      if (hpProbeOn)
+        hpRecT0 = std::chrono::steady_clock::now();
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+      if (hpProbeOn)
+        g_hpPresProbe.acqRec.add(hpPresProbeUsSince(hpRecT0));""",
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    """    VkResult status = m_vkd->vkQueuePresentKHR(
+      m_device->queues().graphics.queueHandle, &info);""",
+    """    const bool hpProbeOn = hpPresProbeEnabled();
+    std::chrono::steady_clock::time_point hpQpT0;
+    if (hpProbeOn)
+      hpQpT0 = std::chrono::steady_clock::now();
+    VkResult status = m_vkd->vkQueuePresentKHR(
+      m_device->queues().graphics.queueHandle, &info);
+    if (hpProbeOn)
+      g_hpPresProbe.qpres.add(hpPresProbeUsSince(hpQpT0));""",
+)
+replace(
+    "src/dxvk/dxvk_presenter.cpp",
+    """    if (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR) {
+      PresenterSync& nextSync = m_semaphores.at(m_frameIndex);
+      waitForSwapchainFence(nextSync);
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+    }
+
+    // Recreate the swapchain on the next acquire, even if we get suboptimal.
+    // There is no guarantee that suboptimal state is returned by both functions.
+    std::lock_guard lock(m_surfaceMutex);""",
+    """    if (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR) {
+      PresenterSync& nextSync = m_semaphores.at(m_frameIndex);
+      std::chrono::steady_clock::time_point hpPostT0;
+      if (hpProbeOn)
+        hpPostT0 = std::chrono::steady_clock::now();
+      waitForSwapchainFence(nextSync);
+      if (hpProbeOn) {
+        g_hpPresProbe.postWf.add(hpPresProbeUsSince(hpPostT0));
+        hpPostT0 = std::chrono::steady_clock::now();
+      }
+
+      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+        m_swapchain, std::numeric_limits<uint64_t>::max(),
+        nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+      if (hpProbeOn)
+        g_hpPresProbe.postAcq.add(hpPresProbeUsSince(hpPostT0));
+    }
+
+    if (hpProbeOn)
+      hpPresProbeMaybeLog(m_presentMode, m_images.size());
+
+    // Recreate the swapchain on the next acquire, even if we get suboptimal.
+    // There is no guarantee that suboptimal state is returned by both functions.
+    std::lock_guard lock(m_surfaceMutex);""",
 )
 
 # Final sweep: no vkCreate*Pipelines site may still pass VK_NULL_HANDLE

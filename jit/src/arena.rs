@@ -73,6 +73,7 @@ pub fn aligned_offset(cursor: usize, len: usize) -> usize {
     align_up(cursor, entry_align(len))
 }
 
+#[repr(align(64))]
 pub(crate) struct ThreadL1 {
     gen: u64,
     entries: [(u64, usize); L1_SLOTS],
@@ -129,7 +130,8 @@ impl ThreadL1 {
 /// touched by its owning thread -- exactly the old TLS
 /// guarantee. The allocation is leaked like the SeCpu itself
 /// (calloc, never freed today).
-/// 10106: SeCpu L1 is OPT-IN (HP_JIT_L1_SECPU=1 exactly).
+/// 10106: SeCpu L1 is OPT-IN (HP_JIT_L1_SECPU=1, or =2 with the
+/// 64-byte aligned SeCpu from 10112+).
 /// The 10105 phone log showed arena::l1_for at 13-30% of
 /// sampler samples in every window and heavy-window p50 up
 /// (77.9 -> 100.0 ms, draws>700) vs 10104, so the default is
@@ -138,7 +140,32 @@ impl ThreadL1 {
 /// old TLS path. The env is only read while the slot is null,
 /// so the opt-in hot path is one load + null check.
 fn l1_secpu_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim() == "1" || s.trim() == "2")
+}
+/// 10112+: opt-in `HP_JIT_L1_ONCE=1`. The caller resolves the
+/// ThreadL1 once per guest call (bump already needs it) and
+/// passes it into the lookup, so the default TLS path pays one
+/// pthread_getspecific per call instead of one per lookup.
+/// Default (unset/0) keeps the old path untouched. Ignored while
+/// the direct-link site cache is active (it owns its own lookup).
+fn l1_once_opt_in(v: Option<&str>) -> bool {
     matches!(v, Some(s) if s.trim() == "1")
+}
+pub(crate) fn l1_once_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = l1_once_opt_in(std::env::var("HP_JIT_L1_ONCE").ok().as_deref());
+        if on {
+            eprintln!("[jit] L1 once-per-call lookup on (HP_JIT_L1_ONCE=1)");
+        }
+        on
+    })
+}
+/// 10112+: combined flag for the hot CALL path: one OnceLock load
+/// per call (HP_JIT_L1_ONCE=1 and the direct-link site cache off).
+pub(crate) fn l1_once_active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| l1_once_enabled() && !direct_link_enabled())
 }
 
 #[inline(always)]
@@ -152,7 +179,7 @@ pub(crate) unsafe fn l1_for(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 
         let on = *ON.get_or_init(|| {
             let on = l1_secpu_opt_in(std::env::var("HP_JIT_L1_SECPU").ok().as_deref());
             eprintln!(
-                "[jit] dispatcher L1 in SeCpu {} (default TLS L1; HP_JIT_L1_SECPU=1 opts in)",
+                "[jit] dispatcher L1 in SeCpu {} (default TLS L1; HP_JIT_L1_SECPU=1 or 2 opts in)",
                 if on { "on" } else { "off" }
             );
             on
@@ -258,12 +285,28 @@ impl CodeTable {
         target: u64,
         slot: *mut *mut core::ffi::c_void,
     ) -> Option<(SeNtFn64, bool)> {
+        unsafe { self.get_tagged_at(target, l1_for(slot)) }
+    }
+    /// 10112+: same lookup with the caller's already-resolved ThreadL1
+    /// (`l1_for` paid once per guest call instead of once per lookup;
+    /// on Android each l1_for on the TLS path is a pthread_getspecific).
+    ///
+    /// SAFETY: `l1` must be non-null, valid for the duration of the
+    /// call and owned by the calling thread (the same pointer `l1_for`
+    /// returns for this thread); this method writes the L1 entry and
+    /// the pending counters through it.
+    #[inline(always)]
+    pub(crate) unsafe fn get_tagged_at(
+        &self,
+        target: u64,
+        l1: *mut ThreadL1,
+    ) -> Option<(SeNtFn64, bool)> {
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::l1_idx(target);
         // Returns (hit, hits_to_flush, miss_to_flush): pending counters
         // are drained inside the same L1 access that did the probe.
-        let (hit, flush_hits, flush_miss, global_mode) = unsafe {
-            let l1 = &mut *l1_for(slot);
+        let (hit, flush_hits, flush_miss, global_mode) = {
+            let l1 = &mut *l1;
             if !l1.mode_known {
                 l1.global_mode = global_counters_mode();
                 l1.mode_known = true;
@@ -325,10 +368,10 @@ impl CodeTable {
         } else if k0 == 0 {
             return None;
         } else {
-            self.get_slow_raw(target, h, slot)?
+            self.get_slow_raw_at(target, h, l1)?
         };
-        unsafe {
-            let l1 = &mut *l1_for(slot);
+        {
+            let l1 = &mut *l1;
             *l1.entries.get_unchecked_mut(idx) = (target, raw);
         }
         Some(Self::unpack(raw))
@@ -336,12 +379,12 @@ impl CodeTable {
 
     #[cold]
     #[inline(never)]
-    fn get_slow_raw(&self, target: u64, h: usize, slot: *mut *mut core::ffi::c_void) -> Option<usize> {
+    fn get_slow_raw_at(&self, target: u64, h: usize, l1: *mut ThreadL1) -> Option<usize> {
         if global_counters_mode() {
             self.slow_probes.fetch_add(1, Ordering::Relaxed);
         } else {
             let flush = unsafe {
-                let l1 = &mut *l1_for(slot);
+                let l1 = &mut *l1;
                 l1.slow_pending += 1;
                 if l1.slow_pending >= COUNTER_FLUSH_BATCH {
                     let n = l1.slow_pending;
@@ -899,8 +942,14 @@ mod tests {
         // Parse proof first, then opt in for the slot path.
         assert!(!l1_secpu_opt_in(None));
         assert!(!l1_secpu_opt_in(Some("0")));
-        assert!(!l1_secpu_opt_in(Some("2")));
+        assert!(l1_secpu_opt_in(Some("2")));
         assert!(l1_secpu_opt_in(Some("1")));
+        // 10112+: HP_JIT_L1_ONCE opt-in parser (default off).
+        assert!(!l1_once_opt_in(None));
+        assert!(!l1_once_opt_in(Some("0")));
+        assert!(!l1_once_opt_in(Some("2")));
+        assert!(l1_once_opt_in(Some("1")));
+        assert!(l1_once_opt_in(Some(" 1 ")));
         // The env is read once per process (OnceLock in l1_for)
         // and this is the only test passing a non-null slot, so
         // setting it here deterministically opts this process in.
@@ -928,6 +977,43 @@ mod tests {
         assert_eq!(l1 as *mut ThreadL1 as *mut core::ffi::c_void, stored);
         l1.tail_pending += 1;
         assert_eq!(l1.tail_pending, 1);
+    }
+
+    #[test]
+    fn get_tagged_at_uses_the_given_l1_and_records_the_entry() {
+        // 10112+: functional proof of the HP_JIT_L1_ONCE lookup path.
+        // No env is touched here; the L1 is the TLS one, resolved once.
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x2000usize) };
+        table.insert_tagged(0x14000_5000, func, false);
+        let l1 = unsafe { l1_for(core::ptr::null_mut()) };
+        assert!(!l1.is_null());
+        // Cold L1: the call fills the entry for the target.
+        let idx = CodeTable::l1_idx(0x14000_5000);
+        unsafe {
+            (*l1).entries[idx] = (0, 0);
+            let hit = table.get_tagged_at(0x14000_5000, l1).unwrap();
+            assert_eq!(hit.0 as usize, 0x2000);
+            assert!(!hit.1);
+            let (k, raw) = (*l1).entries[idx];
+            assert_eq!(k, 0x14000_5000);
+            assert_ne!(raw, 0);
+            // Second call: hit straight from the L1 entry.
+            let hit2 = table.get_tagged_at(0x14000_5000, l1).unwrap();
+            assert_eq!(hit2.0 as usize, 0x2000);
+            // Miss: None and the L1 is untouched for that target's slot
+            // (the miss path must not write another entry's tag).
+            let other = 0x14000_6000u64;
+            let oidx = CodeTable::l1_idx(other);
+            (*l1).entries[oidx] = (0, 0);
+            assert!(table.get_tagged_at(other, l1).is_none());
+            assert_eq!((*l1).entries[oidx], (0, 0));
+            // Different L1 objects are independent: the hit entry of the
+            // first L1 does not leak into a fresh one.
+            let mut fresh = Box::new(ThreadL1::new());
+            assert!(table.get_tagged_at(0x14000_5000, &mut *fresh as *mut ThreadL1).is_some());
+            assert_eq!(fresh.entries[idx].0, 0x14000_5000);
+        }
     }
 
     #[test]

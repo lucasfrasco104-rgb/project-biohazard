@@ -71,9 +71,10 @@ struct SeCpu {
     void    *region_gate;
     size_t  *region_count_shared;
     void    *l1_cache; /* 10105: Rust dispatcher ThreadL1 (arena.rs), appended last */
-};
-
-_Static_assert(sizeof(SeCpu) == 6712, "SeCpu size mismatch with jit/src/cpu.rs");
+    uint8_t  _pad_l1[72]; /* 10112+: 64-byte align/pad (6784 B) so l1_cache never shares a cache line with the next thread's SeCpu.r[0..] */
+} __attribute__((aligned(64)));
+_Static_assert(sizeof(SeCpu) == 6784, "SeCpu size mismatch with jit/src/cpu.rs");
+_Static_assert(_Alignof(SeCpu) == 64, "SeCpu must be 64-byte aligned");
 _Static_assert(offsetof(SeCpu, l1_cache) == 6704, "SeCpu.l1_cache offset mismatch");
 _Static_assert(offsetof(SeCpu, rip) == 128, "SeCpu.rip offset mismatch");
 _Static_assert(offsetof(SeCpu, xmm) == 152, "SeCpu.xmm offset mismatch");
@@ -189,7 +190,7 @@ static int32_t se_xgetbv_cb(void *ctx, uint32_t xcr, uint64_t *out)
 /* wave13 item 6 telemetry: medium NEON copies/fills, one log line
  * per 8192 ops. Relaxed atomics; only the medium path pays. */
 static _Atomic uint64_t hp_w13_neon_ops, hp_w13_neon_bytes;
-static inline void hp_w13_neon_note(uint64_t len)
+static __attribute__((noinline, cold, unused)) void hp_w13_neon_note(uint64_t len)
 {
     uint64_t ops = atomic_fetch_add_explicit(&hp_w13_neon_ops, 1, memory_order_relaxed) + 1;
     uint64_t bytes = atomic_fetch_add_explicit(&hp_w13_neon_bytes, len, memory_order_relaxed) + len;
@@ -208,9 +209,13 @@ static inline void hp_w13_neon_note(uint64_t len)
  * still read from the TEB itself, so guest gs: writes to TLS
  * slots / last-error stay visible -- only the pointer is cached,
  * never the contents. */
+static __attribute__((noinline, cold)) uint64_t se_teb_fallback(void)
+{
+    return (uint64_t)(uintptr_t)w64_teb;
+}
 static inline uint64_t se_teb(const SeCpu *sc)
 {
-    return sc->gs_base ? sc->gs_base : (uint64_t)(uintptr_t)w64_teb;
+    return __builtin_expect(sc->gs_base != 0, 1) ? sc->gs_base : se_teb_fallback();
 }
 static inline uint64_t se_tid(const SeCpu *sc)
 {
@@ -668,48 +673,56 @@ int w64_jit_setup(const char *userdir)
     return 0;
 }
 
-static __thread SeCpu *t_secpu;
-static __thread SeCpu *t_active_secpu;
-
 typedef struct w64_sj_frame {
     struct w64_sj_frame *prev;
     jmp_buf jb;
     es3_ehframe_t *saved_eh;
     uint64_t resume_pc;
 } w64_sj_frame_t;
-static __thread w64_sj_frame_t *t_sj_frame;
+/* One TLS block for the per-thread JIT state: on Android (-fPIC) each
+ * separate __thread variable costs its own TLSDESC resolver call per
+ * access, so the three pointers share one block resolved once. */
+static __thread struct {
+    SeCpu *secpu;
+    SeCpu *active_secpu;
+    w64_sj_frame_t *sj_frame;
+} se_tls;
 
 int w64_jit_longjmp(CPU *c, uint64_t target_rip)
 {
     (void)c;
-    if (!t_sj_frame) return 0;
-    t_sj_frame->resume_pc = target_rip;
-    _longjmp(t_sj_frame->jb, 1);
+    if (!se_tls.sj_frame) return 0;
+    se_tls.sj_frame->resume_pc = target_rip;
+    _longjmp(se_tls.sj_frame->jb, 1);
     return 1;
 }
 
 void w64_jit_sync_fault(CPU *c)
 {
-    if (c && t_active_secpu) sync_se_to_w64(c, t_active_secpu);
+    if (c && se_tls.active_secpu) sync_se_to_w64(c, se_tls.active_secpu);
 }
 
 int w64_jit_dispatch(CPU *c, uint64_t target)
 {
     if (!g_jit_ready) return 0;
-    SeCpu *sc = t_secpu;
-    SeCpu *volatile prev_active = t_active_secpu;
+    SeCpu *sc = se_tls.secpu;
+    SeCpu *volatile prev_active = se_tls.active_secpu;
     int nested = (sc != NULL);
     SeCpu local_sc;
     if (!sc) {
-        sc = calloc(1, sizeof(SeCpu));
-        t_secpu = sc;
+        /* SeCpu is 64-byte aligned (align(64), 6784 B): glibc calloc only
+         * guarantees 16 B, so allocate with aligned_alloc and zero it. */
+        sc = (SeCpu *)aligned_alloc(64, sizeof(SeCpu));
+        if (!sc) { w64_log("[jit] SeCpu alloc failed"); return 0; }
+        memset(sc, 0, sizeof(SeCpu));
+        se_tls.secpu = sc;
     } else {
         /* Nested host->guest callback (e.g. WndProc, TLS callback, catch funclet):
          * use a fresh frame-local SeCpu so outer SeCpu call_depth/error stay intact. */
         memset(&local_sc, 0, sizeof local_sc);
         /* Same thread: share the outer SeCpu's dispatcher L1
          * (10105) instead of falling back to the TLS L1. */
-        local_sc.l1_cache = t_secpu->l1_cache;
+        local_sc.l1_cache = se_tls.secpu->l1_cache;
         sc = &local_sc;
     }
     SeCpu *volatile sc_v = sc;
@@ -724,13 +737,13 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
     sc->error = SE_OK;
     sc->execution_context = c;
     sync_w64_to_se(sc, c);
-    t_active_secpu = sc;
+    se_tls.active_secpu = sc;
 
     w64_sj_frame_t sj;
-    sj.prev = t_sj_frame;
+    sj.prev = se_tls.sj_frame;
     sj.saved_eh = es3_eh_get_top();
     sj.resume_pc = 0;
-    t_sj_frame = &sj;
+    se_tls.sj_frame = &sj;
 
     int32_t rc;
     if (_setjmp(sj.jb) == 0) {
@@ -746,7 +759,7 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
         sc_v->error = SE_OK;
         sc_v->return_prediction_depth = 0;
         sync_w64_to_se(sc_v, c_v);
-        t_active_secpu = sc_v;
+        se_tls.active_secpu = sc_v;
         uint64_t next_pc = sj.resume_pc;
         rc = SE_OK;
         while (rc == SE_OK && next_pc != entry_ret && next_pc != 0) {
@@ -755,8 +768,8 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
         }
     }
 
-    t_sj_frame = sj.prev;
-    t_active_secpu = prev_active;
+    se_tls.sj_frame = sj.prev;
+    se_tls.active_secpu = prev_active;
     sync_se_to_w64(c_v, sc_v);
     /* 10105: if the dispatcher L1 was first allocated inside
      * this nested callback (outer slot was still null at entry,
@@ -767,9 +780,9 @@ int w64_jit_dispatch(CPU *c, uint64_t target)
      * nesting): that L1 stays canonical, this one is dropped
      * (telemetry pending in it is lost, as with a dying thread).
      * 10106 default (unset/0) leaves both slots null: no-op;
-     * HP_JIT_L1_SECPU=1 opts into the SeCpu L1. */
-    if (nested && t_secpu && local_sc.l1_cache && !t_secpu->l1_cache)
-        t_secpu->l1_cache = local_sc.l1_cache;
+     * HP_JIT_L1_SECPU=1 (or 2, 64-byte aligned SeCpu) opts into the SeCpu L1. */
+    if (nested && se_tls.secpu && local_sc.l1_cache && !se_tls.secpu->l1_cache)
+        se_tls.secpu->l1_cache = local_sc.l1_cache;
     if (rc != SE_OK) {
         w64_fatal(c_v, "[jit] execution error rc=%d err=%d target=%#llx rip=%#llx",
                   rc, sc_v->error, (unsigned long long)target, (unsigned long long)sc_v->rip);

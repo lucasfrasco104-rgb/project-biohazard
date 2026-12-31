@@ -35,6 +35,101 @@ const ALL_ARITH_FLAGS: u32 =
 static FLAG_WRITES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FLAG_WRITES_DEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Compile-time telemetry for x86 PAUSE instructions (zero hot-path cost):
+/// `PAUSE_SITES_TOTAL` counts lowered PAUSE instructions; `PAUSE_FENCES_SKIPPED`
+/// counts the subset where `HP_JIT_PAUSE=nop` omitted emitting `fence()` (`DMB ISH`).
+static PAUSE_SITES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAUSE_FENCES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn pause_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        PAUSE_SITES_TOTAL.load(Ordering::Relaxed),
+        PAUSE_FENCES_SKIPPED.load(Ordering::Relaxed),
+    )
+}
+
+/// Opt-in `HP_JIT_PAUSE=nop` (default off): on x86-64, PAUSE is a spin-loop
+/// hint with no memory-ordering semantics, yet Cranelift 0.138 has no YIELD IR
+/// and lowers `fence()` to `DMB ISH` (0xD5033BBF). When enabled, PAUSE skips
+/// emitting `fence()` while MFENCE/SFENCE/LFENCE keep their full `DMB ISH`.
+/// `compute_sync_profile` still keeps PAUSE as a sync marker so TSO modes 1-2
+/// remain conservative.
+pub(crate) fn pause_no_fence_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim().eq_ignore_ascii_case("nop"))
+}
+
+pub fn pause_no_fence_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pause_no_fence_opt_in(std::env::var("HP_JIT_PAUSE").ok().as_deref());
+        if on {
+            eprintln!("[jit] PAUSE fence omitted (HP_JIT_PAUSE=nop; MFENCE/SFENCE/LFENCE unchanged)");
+        }
+        on
+    })
+}
+
+/// Opt-in `HP_JIT_FLAGS=live`: enables only the extended dead-flag gating
+/// (`flag_live()` + the 11 extra mnemonics in `is_live_flag_gated_mnemonic`),
+/// without turning on the rest of `W64_JIT_DEEP=1` (extended arith/logic
+/// fusion, `Imul` 1-op usage gating, or direct-link). Default OFF.
+pub(crate) fn flags_live_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim().eq_ignore_ascii_case("live"))
+}
+
+pub fn flags_live_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flags_live_opt_in(std::env::var("HP_JIT_FLAGS").ok().as_deref());
+        if on {
+            eprintln!(
+                "[jit] extended dead-flag gating ON (HP_JIT_FLAGS=live; fusion/direct-link/Imul1 unchanged)"
+            );
+        }
+        on
+    })
+}
+
+/// Compile-time telemetry for ARM64 TSO alignment branches (zero hot-path cost):
+/// `TSO_ALIGN_BRANCHES_TOTAL` counts every emitted alignment check branch;
+/// `TSO_RMW_MERGED_SITES` counts non-LOCK memory RMW instructions merged by
+/// `HP_JIT_TSO_RMW=merge` (each merged site replaces 2 branches + 2 cold
+/// blocks + 4 `DMB ISH` fences with 1 branch + 1 cold block + 3 fences).
+static TSO_ALIGN_BRANCHES_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TSO_RMW_MERGED_SITES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn tso_align_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        TSO_ALIGN_BRANCHES_TOTAL.load(Ordering::Relaxed),
+        TSO_RMW_MERGED_SITES.load(Ordering::Relaxed),
+    )
+}
+
+/// Opt-in `HP_JIT_TSO_RMW=merge` (default off): merges load+ALU+store of
+/// non-LOCK memory RMW instructions (`ADD/SUB/INC/DEC/NEG/NOT/AND/OR/XOR`,
+/// size 2/4/8, non-RSP, non-RO) under a single alignment check in ARM64 TSO
+/// modes 3/4.
+pub(crate) fn tso_rmw_merge_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim().eq_ignore_ascii_case("merge"))
+}
+
+pub fn tso_rmw_merge_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = tso_rmw_merge_opt_in(std::env::var("HP_JIT_TSO_RMW").ok().as_deref());
+        if on {
+            eprintln!(
+                "[jit] TSO RMW alignment merge ON (HP_JIT_TSO_RMW=merge; single align check per non-LOCK memory RMW)"
+            );
+        }
+        on
+    })
+}
+
 pub fn flag_dead_stats() -> (u64, u64) {
     use std::sync::atomic::Ordering;
     (
@@ -125,7 +220,7 @@ pub fn jit_deep_enabled() -> bool {
     })
 }
 
-fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
+fn is_live_flag_gated_mnemonic(m: Mnemonic, flags_live_gating: bool) -> bool {
     matches!(
         m,
         Mnemonic::Add
@@ -154,15 +249,15 @@ fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
             | Mnemonic::Ucomiss
             | Mnemonic::Comisd
             | Mnemonic::Ucomisd
-    ) || (jit_deep_enabled()
+    ) || (flags_live_gating
         && matches!(
             m,
             // jit-deep: these used to compute/def flag vars unconditionally
             // even when liveness proved every written bit dead. Their
             // lowering gates each def on cur_live_flags (ADC/SBB/RCL/
             // RCR/CMC still *read* CF, which rflags_read accounts for).
-            // Gated only under W64_JIT_DEEP=1; suspect isolation keeps the
-            // unconditional 0.5.13 defs (see flag_live).
+            // Gated under W64_JIT_DEEP=1 or HP_JIT_FLAGS=live; default keeps
+            // the unconditional 0.5.13 defs (see flag_live).
             Mnemonic::Adc
                 | Mnemonic::Sbb
                 | Mnemonic::Mul
@@ -180,6 +275,7 @@ fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
 fn compute_function_usage(
     decoded: &DecodedFunction,
     live_flags: &HashMap<u64, u32>,
+    flags_live_gating: bool,
 ) -> FunctionUsage {
     let mut factory = InstructionInfoFactory::new();
     let mut used_gprs = 0u16;
@@ -336,7 +432,7 @@ fn compute_function_usage(
         }
         let rmod = ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined();
         if (rmod & ALL_ARITH_FLAGS) != 0 {
-            if is_live_flag_gated_mnemonic(m)
+            if is_live_flag_gated_mnemonic(m, flags_live_gating)
                 || (jit_deep_enabled()
                     && matches!(m, Mnemonic::Imul)
                     && ins.op_count() == 1)
@@ -1142,6 +1238,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) blocks: HashMap<u64, Block>,
     pub(crate) identity_mem: bool,
     pub(crate) narrow_reload: bool,
+    pub(crate) pause_no_fence: bool,
+    pub(crate) flags_live_gating: bool,
+    pub(crate) tso_rmw_merge: bool,
     pub(crate) arm_tso_mode: u32,
     /// TSO `atomic_load`s emitted by `mem_load_ex` for this function; the
     /// expected LDAR count for the mode-4 LDAR->LDAPR rewrite.
@@ -1510,6 +1609,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let mask_v = self.and_imm(addr, (size - 1) as u64);
                 let aligned = self.b.ins().icmp_imm(IntCC::Equal, mask_v, 0);
+                TSO_ALIGN_BRANCHES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
                 self.b.set_cold_block(slow_blk);
@@ -1586,6 +1686,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let mask_v = self.and_imm(addr, (size - 1) as u64);
                 let aligned = self.b.ins().icmp_imm(IntCC::Equal, mask_v, 0);
+                TSO_ALIGN_BRANCHES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fast_blk = self.b.create_block();
                 let slow_blk = self.b.create_block();
                 self.b.set_cold_block(slow_blk);
@@ -1632,6 +1733,114 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let fn_addr = self.helper_ptr(HelperId::StoreU64);
         let sz = self.b.ins().iconst(types::I32, size as i64);
         self.b.ins().call_indirect(self.sig_store_u64, fn_addr, &[self.cpu, addr, val, sz]);
+    }
+
+    #[inline]
+    fn can_merge_mem_rmw(&self, ins: &Instruction, width: u32) -> bool {
+        if !self.tso_rmw_merge
+            || !self.identity_mem
+            || self.arm_tso_mode == 0
+            || ins.op0_kind() != OpKind::Memory
+            || !matches!(width, 2 | 4 | 8)
+        {
+            return false;
+        }
+        let (ord_l, aln_l) = self.tso_for_mem(ins, width, false);
+        let (ord_s, aln_s) = self.tso_for_mem(ins, width, true);
+        ord_l && ord_s && !aln_l && !aln_s
+    }
+
+    /// Emit a single-alignment-check ARM64 TSO memory RMW for non-LOCK ops:
+    /// fast path = `atomic_load -> op -> atomic_store`;
+    /// cold path = `fence -> load -> fence -> op -> store -> fence` (3 fences
+    /// instead of 4; pure register ALU sits between load and store).
+    /// The ALU runs in the narrow operand type so the fast path has no
+    /// reduce/extend around the store; results are zero-extended for flags.
+    /// Returns `(old_val_i64, new_val_i64)` when `need_out` is true.
+    fn emit_mem_rmw_merged(
+        &mut self,
+        ins: &Instruction,
+        width: u32,
+        op_code: u8,
+        rhs: Value,
+        need_out: bool,
+    ) -> Option<(Value, Value)> {
+        let addr = self.effective_addr(ins);
+        let ty = match width {
+            2 => types::I16,
+            4 => types::I32,
+            8 => types::I64,
+            _ => unreachable!(),
+        };
+        let rhs_ty = if width == 8 { rhs } else { self.b.ins().ireduce(ty, rhs) };
+        let zero_ty = if op_code == 2 { Some(self.b.ins().iconst(ty, 0)) } else { None };
+        let apply = |b: &mut FunctionBuilder, code: u8, a: Value, rhs: Value, zero: Option<Value>| -> Value {
+            match code {
+                0 => b.ins().iadd(a, rhs),        // ADD / INC
+                1 => b.ins().isub(a, rhs),        // SUB / DEC
+                2 => b.ins().isub(zero.unwrap(), a), // NEG (0 - a)
+                3 => b.ins().bnot(a),             // NOT
+                4 => b.ins().band(a, rhs),        // AND
+                5 => b.ins().bor(a, rhs),         // OR
+                6 => b.ins().bxor(a, rhs),        // XOR
+                _ => unreachable!(),
+            }
+        };
+        // Exactly one `atomic_load` is emitted (in fast_blk), keeping the
+        // mode-4 LDAR->LDAPR rewrite count exact.
+        self.tso_atomic_loads += 1;
+        TSO_ALIGN_BRANCHES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TSO_RMW_MERGED_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mask_v = self.and_imm(addr, (width - 1) as u64);
+        let aligned = self.b.ins().icmp_imm(IntCC::Equal, mask_v, 0);
+        let fast_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        self.b.set_cold_block(slow_blk);
+        let merge_blk = self.b.create_block();
+        if need_out {
+            self.b.append_block_param(merge_blk, types::I64);
+            self.b.append_block_param(merge_blk, types::I64);
+        }
+        self.b.ins().brif(aligned, fast_blk, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        let fv = self.b.ins().atomic_load(ty, MachMemFlags::new(), addr);
+        let fr = apply(self.b, op_code, fv, rhs_ty, zero_ty);
+        self.b.ins().atomic_store(MachMemFlags::new(), fr, addr);
+        if need_out {
+            let fv64 = if width == 8 { fv } else { self.b.ins().uextend(types::I64, fv) };
+            let fr64 = if width == 8 { fr } else { self.b.ins().uextend(types::I64, fr) };
+            self.b.ins().jump(merge_blk, &[fv64.into(), fr64.into()]);
+        } else {
+            self.b.ins().jump(merge_blk, &[]);
+        }
+        self.b.seal_block(fast_blk);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.ins().fence();
+        let sv = self.b.ins().load(ty, MachMemFlags::new(), addr, 0);
+        self.b.ins().fence();
+        let sr = apply(self.b, op_code, sv, rhs_ty, zero_ty);
+        self.b.ins().store(MachMemFlags::new(), sr, addr, 0);
+        self.b.ins().fence();
+        if need_out {
+            let sv64 = if width == 8 { sv } else { self.b.ins().uextend(types::I64, sv) };
+            let sr64 = if width == 8 { sr } else { self.b.ins().uextend(types::I64, sr) };
+            self.b.ins().jump(merge_blk, &[sv64.into(), sr64.into()]);
+        } else {
+            self.b.ins().jump(merge_blk, &[]);
+        }
+        self.b.seal_block(slow_blk);
+
+        self.b.switch_to_block(merge_blk);
+        self.b.seal_block(merge_blk);
+        if need_out {
+            let ps = self.b.block_params(merge_blk);
+            Some((ps[0], ps[1]))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn op_size(&self, ins: &Instruction, op: u32) -> u32 {
@@ -1720,11 +1929,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     #[inline]
     pub(crate) fn flag_live(&self, bit: u32) -> bool {
-        // Suspect isolation (jit-deep off): every flag def gated through this
-        // helper is emitted unconditionally, exactly like the proven
-        // 0.5.13 lowering. Basic DFE in set_*_flags reads cur_live_flags
-        // directly and is unaffected.
-        !jit_deep_enabled() || (self.cur_live_flags & bit) != 0
+        // Default (jit-deep and HP_JIT_FLAGS=live both off): every flag def
+        // gated through this helper is emitted unconditionally, exactly like
+        // the proven 0.5.13 lowering. Basic DFE in set_*_flags reads
+        // cur_live_flags directly and is unaffected.
+        !self.flags_live_gating || (self.cur_live_flags & bit) != 0
     }
 
     fn set_zsp_flags(&mut self, res: Value, width: u32) {
@@ -2479,7 +2688,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1
             | Mnemonic::Prefetcht2 | Mnemonic::Prefetchnta | Mnemonic::Prefetchw
             | Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence => {
-                if matches!(m, Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
+                if m == Mnemonic::Pause {
+                    PAUSE_SITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if self.pause_no_fence {
+                        PAUSE_FENCES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.b.ins().fence();
+                    }
+                } else if matches!(m, Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
                     self.b.ins().fence();
                 }
                 return Ok(false);
@@ -2652,6 +2868,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let _ = self.emit_lock_rmw(addr, b, w, 0);
                     return Ok(false);
                 }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let b = self.read_op(ins, 1, w);
+                    let (a, r) = self.emit_mem_rmw_merged(ins, w, 0, b, true).unwrap();
+                    self.set_add_flags(a, b, r, w, true);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
                 let r = self.b.ins().iadd(a, b);
@@ -2688,6 +2910,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let addr = self.effective_addr(ins);
                     let b = self.read_op(ins, 1, w);
                     let _ = self.emit_lock_rmw(addr, b, w, 1);
+                    return Ok(false);
+                }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let b = self.read_op(ins, 1, w);
+                    let (a, r) = self.emit_mem_rmw_merged(ins, w, 1, b, true).unwrap();
+                    self.set_sub_flags(a, b, r, w, true);
                     return Ok(false);
                 }
                 let a = self.read_op(ins, 0, w);
@@ -2735,6 +2963,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let _ = self.emit_lock_rmw(addr, one, w, 5);
                     return Ok(false);
                 }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let (a, r) = self.emit_mem_rmw_merged(ins, w, 0, one, true).unwrap();
+                    self.set_add_flags(a, one, r, w, false);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let one = self.b.ins().iconst(types::I64, 1);
                 let r = self.b.ins().iadd(a, one);
@@ -2750,6 +2984,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let _ = self.emit_lock_rmw(addr, one, w, 6);
                     return Ok(false);
                 }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let (a, r) = self.emit_mem_rmw_merged(ins, w, 1, one, true).unwrap();
+                    self.set_sub_flags(a, one, r, w, false);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let one = self.b.ins().iconst(types::I64, 1);
                 let r = self.b.ins().isub(a, one);
@@ -2759,6 +2999,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Neg => {
                 let w = self.op_size(ins, 0);
+                if self.can_merge_mem_rmw(ins, w) {
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let (a, r) = self.emit_mem_rmw_merged(ins, w, 2, zero, true).unwrap();
+                    self.set_sub_flags(zero, a, r, w, true);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let zero = self.b.ins().iconst(types::I64, 0);
                 let r = self.b.ins().isub(zero, a);
@@ -2768,6 +3014,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Not => {
                 let w = self.op_size(ins, 0);
+                if self.can_merge_mem_rmw(ins, w) {
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let _ = self.emit_mem_rmw_merged(ins, w, 3, zero, false);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let r = self.b.ins().bnot(a);
                 self.write_op(ins, 0, r, w);
@@ -2779,6 +3030,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let addr = self.effective_addr(ins);
                     let b = self.read_op(ins, 1, w);
                     let _ = self.emit_lock_rmw(addr, b, w, 2);
+                    return Ok(false);
+                }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let b = self.read_op(ins, 1, w);
+                    let (_a, r) = self.emit_mem_rmw_merged(ins, w, 4, b, true).unwrap();
+                    self.set_logic_flags(r, w);
                     return Ok(false);
                 }
                 let a = self.read_op(ins, 0, w);
@@ -2796,6 +3053,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let _ = self.emit_lock_rmw(addr, b, w, 3);
                     return Ok(false);
                 }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let b = self.read_op(ins, 1, w);
+                    let (_a, r) = self.emit_mem_rmw_merged(ins, w, 5, b, true).unwrap();
+                    self.set_logic_flags(r, w);
+                    return Ok(false);
+                }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
                 let r = self.b.ins().bor(a, b);
@@ -2809,6 +3072,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let addr = self.effective_addr(ins);
                     let b = self.read_op(ins, 1, w);
                     let _ = self.emit_lock_rmw(addr, b, w, 4);
+                    return Ok(false);
+                }
+                if self.can_merge_mem_rmw(ins, w) {
+                    let b = self.read_op(ins, 1, w);
+                    let (_a, r) = self.emit_mem_rmw_merged(ins, w, 6, b, true).unwrap();
+                    self.set_logic_flags(r, w);
                     return Ok(false);
                 }
                 let a = self.read_op(ins, 0, w);
@@ -4080,6 +4349,77 @@ pub fn compile_function_for_isa_with_tso(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     tso_mode: u32,
 ) -> Result<CompiledCode, String> {
+    compile_function_for_isa_with_opts(
+        decoded,
+        stop_pc,
+        identity_mem,
+        isa,
+        tso_mode,
+        pause_no_fence_enabled(),
+    )
+}
+
+/// Same as `compile_function_for_isa_with_tso` with an explicit PAUSE policy
+/// (used by tests to verify both default `fence()` and opt-in `nop` lowering
+/// without mutating process env vars).
+pub fn compile_function_for_isa_with_opts(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    tso_mode: u32,
+    pause_no_fence: bool,
+) -> Result<CompiledCode, String> {
+    compile_function_for_isa_with_opts_all(
+        decoded,
+        stop_pc,
+        identity_mem,
+        isa,
+        tso_mode,
+        pause_no_fence,
+        jit_deep_enabled() || flags_live_enabled(),
+        tso_rmw_merge_enabled(),
+    )
+}
+
+/// Same as `compile_function_for_isa_with_opts` with explicit PAUSE and
+/// extended dead-flag gating policies (used by offline AOT compilation and
+/// unit tests to control both independently of process env vars).
+pub fn compile_function_for_isa_with_opts_ex(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    tso_mode: u32,
+    pause_no_fence: bool,
+    flags_live_gating: bool,
+) -> Result<CompiledCode, String> {
+    compile_function_for_isa_with_opts_all(
+        decoded,
+        stop_pc,
+        identity_mem,
+        isa,
+        tso_mode,
+        pause_no_fence,
+        flags_live_gating,
+        false,
+    )
+}
+
+/// Full explicit-policy compile entry point (used by offline AOT compilation
+/// and unit tests to control PAUSE, extended dead-flag gating, and TSO RMW
+/// merge independently of process env vars).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_function_for_isa_with_opts_all(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    tso_mode: u32,
+    pause_no_fence: bool,
+    flags_live_gating: bool,
+    tso_rmw_merge: bool,
+) -> Result<CompiledCode, String> {
     // Modes 3 and 4 order every non-RSP/non-RO access, so the sync/spin
     // profile that modes 1-2 need to pick out ordered accesses is unused.
     let (is_sync_func, spin_blocks) = if tso_mode != 0 && tso_mode < 3 {
@@ -4089,7 +4429,7 @@ pub fn compile_function_for_isa_with_tso(
     };
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
     record_flag_dead_stats(decoded, &live_flags);
-    let usage = compute_function_usage(decoded, &live_flags);
+    let usage = compute_function_usage(decoded, &live_flags, flags_live_gating);
     let cc = CallConv::triple_default(isa.triple());
 
     let mut sig = Signature::new(cc);
@@ -4168,6 +4508,9 @@ pub fn compile_function_for_isa_with_tso(
             blocks,
             identity_mem,
             narrow_reload: narrow_reload_enabled(),
+            pause_no_fence,
+            flags_live_gating,
+            tso_rmw_merge,
             arm_tso_mode: tso_mode,
             tso_atomic_loads: 0,
             is_sync_func,
@@ -5639,5 +5982,273 @@ mod tests {
             }
         }
         assert!(checked > 5_000, "shift/rotate sweep too small: {checked}");
+    }
+
+    #[test]
+    fn pause_no_fence_opt_in_parser_and_codegen() {
+        assert!(!pause_no_fence_opt_in(None));
+        assert!(!pause_no_fence_opt_in(Some("")));
+        assert!(!pause_no_fence_opt_in(Some("0")));
+        assert!(!pause_no_fence_opt_in(Some("fence")));
+        assert!(!pause_no_fence_opt_in(Some("1")));
+        assert!(pause_no_fence_opt_in(Some("nop")));
+        assert!(pause_no_fence_opt_in(Some(" NOP ")));
+
+        // Explicit aarch64 ISA so the codegen assertions run on any host
+        // (x86-64 included), not only on an aarch64 CI runner.
+        let isa = make_arm64_isa(false);
+        const DMB_ISH: u32 = 0xD503_3BBF;
+        let count_dmb_ish = |bytes: &[u8]| -> usize {
+            bytes
+                .chunks_exact(4)
+                .filter(|c| u32::from_le_bytes((*c).try_into().unwrap()) == DMB_ISH)
+                .count()
+        };
+
+        // pause; ret -> F3 90 C3
+        let pause_dec = decode_snippet(&[0xF3, 0x90, 0xC3]);
+        let (sites_before, skipped_before) = pause_stats();
+        let with_fence = compile_function_for_isa_with_opts(&pause_dec, 0, true, &*isa, 0, false).unwrap();
+        let no_fence = compile_function_for_isa_with_opts(&pause_dec, 0, true, &*isa, 0, true).unwrap();
+        let (sites_after, skipped_after) = pause_stats();
+        assert!(sites_after >= sites_before + 2, "PAUSE sites must increment on both compiles");
+        assert!(skipped_after >= skipped_before + 1, "PAUSE skipped must increment when pause_no_fence=true");
+        assert!(count_dmb_ish(&with_fence.bytes) >= 1, "default PAUSE must still emit DMB ISH");
+        assert_eq!(count_dmb_ish(&no_fence.bytes), 0, "HP_JIT_PAUSE=nop must omit DMB ISH for PAUSE");
+
+        // mfence; ret -> 0F AE F0 C3 (must keep DMB ISH even with pause_no_fence=true)
+        let mfence_dec = decode_snippet(&[0x0F, 0xAE, 0xF0, 0xC3]);
+        let mfence_code = compile_function_for_isa_with_opts(&mfence_dec, 0, true, &*isa, 0, true).unwrap();
+        assert!(count_dmb_ish(&mfence_code.bytes) >= 1, "MFENCE must keep DMB ISH even under HP_JIT_PAUSE=nop");
+    }
+
+    #[test]
+    fn flags_live_opt_in_parser_and_codegen() {
+        assert!(!flags_live_opt_in(None));
+        assert!(!flags_live_opt_in(Some("")));
+        assert!(!flags_live_opt_in(Some("0")));
+        assert!(!flags_live_opt_in(Some("1")));
+        assert!(!flags_live_opt_in(Some("all")));
+        assert!(flags_live_opt_in(Some("live")));
+        assert!(flags_live_opt_in(Some(" LIVE ")));
+
+        assert!(!is_live_flag_gated_mnemonic(Mnemonic::Adc, false));
+        assert!(is_live_flag_gated_mnemonic(Mnemonic::Adc, true));
+        assert!(!is_live_flag_gated_mnemonic(Mnemonic::Clc, false));
+        assert!(is_live_flag_gated_mnemonic(Mnemonic::Clc, true));
+        assert!(!is_live_flag_gated_mnemonic(Mnemonic::Ptest, false));
+        assert!(is_live_flag_gated_mnemonic(Mnemonic::Ptest, true));
+        assert!(is_live_flag_gated_mnemonic(Mnemonic::Add, false));
+
+        let isa = aarch64_android_isa();
+        // clc; xor eax, eax; ret -> F8 31 C0 C3 (CF from clc is dead; xor writes flags)
+        let clc_dead = decode_snippet(&[0xF8, 0x31, 0xC0, 0xC3]);
+        let off_code = compile_function_for_isa_with_opts_ex(&clc_dead, 0, true, &*isa, 0, false, false).unwrap();
+        let on_code = compile_function_for_isa_with_opts_ex(&clc_dead, 0, true, &*isa, 0, false, true).unwrap();
+        assert!(on_code.bytes.len() <= off_code.bytes.len());
+
+        // stc; ret -> F9 C3 (RET is a barrier so CF is live in both modes)
+        let stc_ret = decode_snippet(&[0xF9, 0xC3]);
+        let live_off = compile_function_for_isa_with_opts_ex(&stc_ret, 0, true, &*isa, 0, false, false).unwrap();
+        let live_on = compile_function_for_isa_with_opts_ex(&stc_ret, 0, true, &*isa, 0, false, true).unwrap();
+        assert_eq!(live_off.bytes, live_on.bytes, "live CF before RET barrier must emit identical code");
+    }
+
+    #[test]
+    fn tso_rmw_merge_opt_in_codegen_and_exec() {
+        assert!(!tso_rmw_merge_opt_in(None));
+        assert!(!tso_rmw_merge_opt_in(Some("")));
+        assert!(!tso_rmw_merge_opt_in(Some("0")));
+        assert!(!tso_rmw_merge_opt_in(Some("1")));
+        assert!(tso_rmw_merge_opt_in(Some("merge")));
+        assert!(tso_rmw_merge_opt_in(Some(" MERGE ")));
+
+        // All 9 non-LOCK memory RMWs on dword [rcx], then ret:
+        //   add [rcx], eax      (01 01)
+        //   sub [rcx], edx      (29 11)
+        //   inc dword [rcx]     (FF 01)
+        //   dec dword [rcx]     (FF 09)
+        //   neg dword [rcx]     (F7 19)
+        //   not dword [rcx]     (F7 11)
+        //   and [rcx], esi      (21 31)
+        //   or  [rcx], edi      (09 39)
+        //   xor [rcx], r8d      (44 31 01)
+        //   ret                 (C3)
+        let code: &[u8] = &[
+            0x01, 0x01,
+            0x29, 0x11,
+            0xFF, 0x01,
+            0xFF, 0x09,
+            0xF7, 0x19,
+            0xF7, 0x11,
+            0x21, 0x31,
+            0x09, 0x39,
+            0x44, 0x31, 0x01,
+            0xC3,
+        ];
+        let decoded = decode_snippet(code);
+        let isa = make_arm64_isa(false);
+        let (br_before, merged_before) = tso_align_stats();
+        let off3 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 3, false, false, false,
+        )
+        .unwrap();
+        let on3 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 3, false, false, true,
+        )
+        .unwrap();
+        let on4 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 4, false, false, true,
+        )
+        .unwrap();
+        let (br_after, merged_after) = tso_align_stats();
+        assert!(merged_after >= merged_before + 18, "9 merged RMWs in mode 3 + 9 in mode 4");
+        assert!(br_after >= br_before + 18 + 18, "unmerged emits 18, merged emits 9 each");
+        assert!(
+            on3.bytes.len() < off3.bytes.len(),
+            "merged RMW must shrink code (off={} on={})",
+            off3.bytes.len(),
+            on3.bytes.len()
+        );
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let is_ldar = |w: u32| w & 0x3FFF_FC00 == 0x08DF_FC00;
+        let is_ldapr = |w: u32| w & 0x3FFF_FC00 == 0x38BF_C000;
+        let dmb_cnt = |b: &[u8]| words(b).into_iter().filter(|&w| w == 0xD503_3BBF).count();
+        assert!(
+            dmb_cnt(&on3.bytes) < dmb_cnt(&off3.bytes),
+            "merged cold paths must have fewer DMB ISH (off={} on={})",
+            dmb_cnt(&off3.bytes),
+            dmb_cnt(&on3.bytes)
+        );
+        assert_eq!(words(&on3.bytes).into_iter().filter(|&w| is_ldar(w)).count(), 9);
+        assert_eq!(words(&on4.bytes).into_iter().filter(|&w| is_ldar(w)).count(), 0);
+        assert_eq!(words(&on4.bytes).into_iter().filter(|&w| is_ldapr(w)).count(), 9);
+        assert_eq!(on3.bytes.len(), on4.bytes.len());
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Execute both off3 and on3/on4 on aligned AND unaligned addresses
+            // and verify identical final memory and RFLAGS.
+            let run = |cc: &CompiledCode, init_val: u32, offset: usize| -> (u32, u64) {
+                let mut patched = cc.bytes.clone();
+                patch_relocs(&mut patched, &cc.relocs).expect("patch_relocs failed");
+                let arena = WxArena::new();
+                let ptr = arena.emit_live(&patched).expect("emit_live failed");
+                let fp: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
+                let mut mem = [0u8; 32];
+                mem[offset..offset + 4].copy_from_slice(&init_val.to_le_bytes());
+                let mut stack = vec![0u64; 64];
+                let stack_top = (stack.as_mut_ptr() as u64) + 40 * 8;
+                let ret_addr = 0xDEAD_BEEF_0000_0000u64;
+                unsafe { *(stack_top as *mut u64) = ret_addr; }
+                let mut cpu: SeCpu = unsafe { core::mem::zeroed() };
+                cpu.r[0] = 0x1234_5678; // eax
+                cpu.r[2] = 0x0000_00F0; // edx
+                cpu.r[6] = 0xFFFF_FFF5; // esi
+                cpu.r[7] = 0x00AA_0055; // edi
+                cpu.r[8] = 0x0F0F_0F0F; // r8d
+                cpu.r[1] = mem.as_mut_ptr() as u64 + offset as u64; // rcx
+                cpu.r[4] = stack_top; // rsp
+                cpu.step_limit = u64::MAX;
+                let rc = unsafe { fp(&mut cpu) };
+                assert_eq!(rc, SE_OK, "rc={rc} err={}", cpu.error);
+                assert_eq!(cpu.rip, ret_addr);
+                let out = u32::from_le_bytes(mem[offset..offset + 4].try_into().unwrap());
+                (out, cpu.flags)
+            };
+            for &offset in &[0usize, 1usize, 2usize, 3usize] {
+                let exp = run(&off3, 0x8000_0010, offset);
+                assert_eq!(run(&on3, 0x8000_0010, offset), exp, "mode3 mismatch off={offset}");
+                assert_eq!(run(&on4, 0x8000_0010, offset), exp, "mode4 mismatch off={offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn tso_rmw_merge_word_and_qword_codegen_and_exec() {
+        // 2-byte and 8-byte non-LOCK memory RMWs, then ret:
+        //   add word [rcx], ax   (66 01 01)
+        //   sub word [rcx], dx   (66 29 11)
+        //   inc word [rcx]       (66 FF 01)
+        //   xor qword [rcx], rax (48 31 01)
+        //   or  qword [rcx], rdi (48 09 39)
+        //   dec qword [rcx]      (48 FF 09)
+        //   ret                  (C3)
+        let code: &[u8] = &[
+            0x66, 0x01, 0x01,
+            0x66, 0x29, 0x11,
+            0x66, 0xFF, 0x01,
+            0x48, 0x31, 0x01,
+            0x48, 0x09, 0x39,
+            0x48, 0xFF, 0x09,
+            0xC3,
+        ];
+        let decoded = decode_snippet(code);
+        let isa = make_arm64_isa(false);
+        let (br_before, merged_before) = tso_align_stats();
+        let off3 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 3, false, false, false,
+        )
+        .unwrap();
+        let on3 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 3, false, false, true,
+        )
+        .unwrap();
+        let on4 = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 4, false, false, true,
+        )
+        .unwrap();
+        let (br_after, merged_after) = tso_align_stats();
+        assert!(merged_after >= merged_before + 12, "6 merged RMWs in mode 3 + 6 in mode 4");
+        assert!(br_after >= br_before + 12 + 12, "unmerged emits 12, merged emits 6 each");
+        assert!(on3.bytes.len() < off3.bytes.len(), "merged word/qword must shrink code");
+        assert_eq!(on3.bytes.len(), on4.bytes.len());
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let is_ldar = |w: u32| w & 0x3FFF_FC00 == 0x08DF_FC00;
+        let is_ldapr = |w: u32| w & 0x3FFF_FC00 == 0x38BF_C000;
+        assert_eq!(words(&on3.bytes).into_iter().filter(|&w| is_ldar(w)).count(), 6);
+        assert_eq!(words(&on4.bytes).into_iter().filter(|&w| is_ldapr(w)).count(), 6);
+        assert_eq!(words(&on3.bytes).into_iter().filter(|&w| is_ldapr(w)).count(), 0);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let run = |cc: &CompiledCode, init_val: u64, offset: usize| -> ([u8; 16], u64) {
+                let mut patched = cc.bytes.clone();
+                patch_relocs(&mut patched, &cc.relocs).expect("patch_relocs failed");
+                let arena = WxArena::new();
+                let ptr = arena.emit_live(&patched).expect("emit_live failed");
+                let fp: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
+                let mut mem = [0u8; 32];
+                mem[offset..offset + 8].copy_from_slice(&init_val.to_le_bytes());
+                let mut stack = vec![0u64; 64];
+                let stack_top = (stack.as_mut_ptr() as u64) + 40 * 8;
+                let ret_addr = 0xDEAD_BEEF_0000_0000u64;
+                unsafe { *(stack_top as *mut u64) = ret_addr; }
+                let mut cpu: SeCpu = unsafe { core::mem::zeroed() };
+                cpu.r[0] = 0x1234_5678_9ABC_DEF0; // rax / ax
+                cpu.r[2] = 0x0000_00F0_0000_00F5; // rdx / dx
+                cpu.r[7] = 0x00AA_0055_FF00_0F0F; // rdi
+                cpu.r[1] = mem.as_mut_ptr() as u64 + offset as u64; // rcx
+                cpu.r[4] = stack_top; // rsp
+                cpu.step_limit = u64::MAX;
+                let rc = unsafe { fp(&mut cpu) };
+                assert_eq!(rc, SE_OK, "rc={rc} err={}", cpu.error);
+                assert_eq!(cpu.rip, ret_addr);
+                let mut out = [0u8; 16];
+                out.copy_from_slice(&mem[offset..offset + 16]);
+                (out, cpu.flags)
+            };
+            for &offset in &[0usize, 1usize, 2usize, 3usize] {
+                let exp = run(&off3, 0x8000_0000_0000_0010, offset);
+                assert_eq!(run(&on3, 0x8000_0000_0000_0010, offset), exp, "mode3 mismatch off={offset}");
+                assert_eq!(run(&on4, 0x8000_0000_0000_0010, offset), exp, "mode4 mismatch off={offset}");
+            }
+        }
     }
 }

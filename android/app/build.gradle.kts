@@ -92,8 +92,15 @@ android {
         // window. All behind the perf_log telemetry toggle,
         // default OFF. No default perf change. Local only until
         // the owner orders the upload. See MAPA_DO_PESO.md.
-        versionCode = 10112
-        versionName = "1.0.40-aot.1"
+        // 10113 = runtime/JIT rodadas 1-20 (all opt-in/OFF by
+        // default, default identical to 10112) + Launcher visual
+        // J/K/L fita identical to the owner's three prints
+        // (Launcher.java + 52 jkl_* strings in the 5 locales; no
+        // pref, listener or stored value changed). See
+        // OTIMIZACOES_JIT_RUNTIME_REPORT.md. Owner order: "pode
+        // subir a build se acabou com tudo feito ate agora".
+        versionCode = 10113
+        versionName = "1.0.41-aot.1"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

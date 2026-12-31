@@ -7,10 +7,11 @@
 //! (< 2 GB RAM), and pairs seamlessly with the embedded `re2jit-v4` Cranelift Lazy-JIT fallback
 //! for any unharvested functions or older-CPU fallback.
 
-use re2jit::cache::{AotBundleWriter, CACHE_VERSION, FLAG_EH};
+use re2jit::cache::{aot_codegen_marker, AotBundleWriter, CACHE_VERSION, FLAG_EH};
 use re2jit::decoder::{decode_function, MappedPe};
 use re2jit::lower::{
-    aarch64_android_isa_with_caps, compile_function_for_isa_with_tso, narrow_reload_enabled, CompiledCode,
+    aarch64_android_isa_with_caps, compile_function_for_isa_with_opts_all, narrow_reload_enabled,
+    CompiledCode,
 };
 use re2jit::sha256::sha256_hex_prefix;
 use std::collections::BTreeSet;
@@ -175,7 +176,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <RE2_game_dir_or_re7.exe> <out_dir> [--jobs N] [--caps 0..7] [--tso 0..4] [--limit N]",
+            "Usage: {} <RE2_game_dir_or_re7.exe> <out_dir> [--jobs N] [--caps 0..7] [--tso 0..4] [--limit N] [--pause fence|nop] [--flags default|live]",
             args[0]
         );
         std::process::exit(2);
@@ -192,6 +193,13 @@ fn main() {
     // -t4- and a device only looks for it when SE64_JIT_TSO=4 resolves to
     // mode 4, which arm_tso_mode() gates on HWCAP_LRCPC (else mode 3/-t3-).
     let mut limit: Option<usize> = None;
+    // Codegen markers: default bundle (no suffix) keeps PAUSE fence and the
+    // 0.5.13 dead-flag gating. `--pause nop` / `--flags live` write the
+    // matching `-p1` / `-f1` suffix into the bundle name; a device only looks
+    // for those bundles when HP_JIT_PAUSE=nop / HP_JIT_FLAGS=live is set.
+    let mut pause_nop = false;
+    let mut flags_live = false;
+    let mut tso_rmw_merge = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -212,11 +220,54 @@ fn main() {
                 limit = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--pause" if i + 1 < args.len() => {
+                match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "nop" => pause_nop = true,
+                    "fence" | "default" => pause_nop = false,
+                    other => {
+                        eprintln!("Unknown --pause value: {other} (expected fence|nop)");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--flags" if i + 1 < args.len() => {
+                match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "live" => flags_live = true,
+                    "default" | "off" => flags_live = false,
+                    other => {
+                        eprintln!("Unknown --flags value: {other} (expected default|live)");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--tso-rmw" if i + 1 < args.len() => {
+                match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "merge" => tso_rmw_merge = true,
+                    "default" | "off" => tso_rmw_merge = false,
+                    other => {
+                        eprintln!("Unknown --tso-rmw value: {other} (expected default|merge)");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("Unknown argument: {other}");
                 std::process::exit(2);
             }
         }
+    }
+    // W64_JIT_DEEP is a device bisect flag (one of the black-screen suspects)
+    // and has no bundle-name marker; parts of the lowering (fusion, direct
+    // link, Imul 1-op) still read it directly from the environment. Refuse to
+    // build so a bundle never carries deep code under a default-looking name.
+    if re2jit::lower::jit_deep_enabled() {
+        eprintln!(
+            "[re2-aot] ERROR: W64_JIT_DEEP=1 is set in the build environment; AOT bundles are never deep-compiled (unset it and rebuild)"
+        );
+        std::process::exit(2);
     }
 
     let exe_path = if input.is_dir() {
@@ -253,8 +304,9 @@ fn main() {
         targets.truncate(lim);
     }
     let total = targets.len();
+    let marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge);
     eprintln!(
-        "[re2-aot] mapped re7.exe base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} sha16={} caps={} tso={} targets={} jobs={}",
+        "[re2-aot] mapped re7.exe base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} sha16={} caps={} tso={} pause={} flags={} tso_rmw={} marker={} targets={} jobs={}",
         pe.base,
         pe.size,
         pe.code_lo,
@@ -264,14 +316,25 @@ fn main() {
         pe_sha16,
         caps,
         tso,
+        if pause_nop { "nop" } else { "fence" },
+        if flags_live { "live" } else { "default" },
+        if tso_rmw_merge { "merge" } else { "default" },
+        if marker.is_empty() { "none" } else { &marker },
         total,
         jobs
     );
 
-    let out_file = out_dir.join(format!(
-        "re2jit-v{CACHE_VERSION}-aarch64-aot-c{caps}-t{tso}-r{}-{pe_sha16}.bin",
-        u32::from(narrow_reload_enabled())
-    ));
+    let out_file = out_dir.join(if marker.is_empty() {
+        format!(
+            "re2jit-v{CACHE_VERSION}-aarch64-aot-c{caps}-t{tso}-r{}-{pe_sha16}.bin",
+            u32::from(narrow_reload_enabled())
+        )
+    } else {
+        format!(
+            "re2jit-v{CACHE_VERSION}-aarch64-aot-c{caps}-t{tso}-r{}-{marker}-{pe_sha16}.bin",
+            u32::from(narrow_reload_enabled())
+        )
+    });
     let writer = Mutex::new(AotBundleWriter::create(&out_file, pe_size).unwrap_or_else(|e| {
         eprintln!("[re2-aot] ERROR creating {}: {e}", out_file.display());
         std::process::exit(1);
@@ -310,7 +373,21 @@ fn main() {
                             skip_count.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        match compile_function_for_isa_with_tso(&decoded, 0, true, isa, tso) {
+                        // Codegen policy comes only from the explicit CLI flags
+                        // (default: PAUSE fence kept, extended dead-flag gating
+                        // off), independent of HP_JIT_PAUSE / HP_JIT_FLAGS in
+                        // the build shell's environment. A non-default policy
+                        // writes p1/f1/p1f1 into the bundle name.
+                        match compile_function_for_isa_with_opts_all(
+                            &decoded,
+                            0,
+                            true,
+                            isa,
+                            tso,
+                            pause_nop,
+                            flags_live,
+                            tso_rmw_merge,
+                        ) {
                             Ok(code) => {
                                 let flags = if pe.is_eh_entry(va) { FLAG_EH } else { 0 };
                                 local.push((va, flags, code));
@@ -346,12 +423,22 @@ fn main() {
             std::process::exit(1);
         });
 
+    let (pause_sites, pause_skipped) = re2jit::lower::pause_stats();
+    let (flag_total, flag_dead) = re2jit::lower::flag_dead_stats();
+    let (tso_align_br, tso_rmw_merged) = re2jit::lower::tso_align_stats();
     eprintln!(
-        "[re2-aot] DONE: compiled={} skipped={} (Lazy-JIT fallback) size={:.2} MiB time={:.1}s -> {}",
+        "[re2-aot] DONE: compiled={} skipped={} (Lazy-JIT fallback) size={:.2} MiB time={:.1}s pause={}/{} flags_dead={}/{} tso_align_br={} rmw_merged={} marker={} -> {}",
         written_recs,
         skip_count.load(Ordering::Relaxed),
         (bytes as f64) / (1024.0 * 1024.0),
         t0.elapsed().as_secs_f64(),
+        pause_skipped,
+        pause_sites,
+        flag_dead,
+        flag_total,
+        tso_align_br,
+        tso_rmw_merged,
+        if marker.is_empty() { "none" } else { &marker },
         out_file.display()
     );
 }

@@ -8,8 +8,8 @@
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::SeNtFn64;
 use crate::lower::{
-    arm_tso_mode, host_arm64_caps, jit_deep_enabled, narrow_reload_enabled, patch_relocs,
-    CompiledCode,
+    arm_tso_mode, flags_live_enabled, host_arm64_caps, jit_deep_enabled, narrow_reload_enabled,
+    patch_relocs, pause_no_fence_enabled, tso_rmw_merge_enabled, CompiledCode,
 };
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
@@ -57,12 +57,40 @@ pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 /// Bump when helper semantics change without HELPER_COUNT changing. The mutable
 /// cache filename carries both values so incompatible caches never share a file.
 pub const HELPER_ABI: u32 = 1;
-/// Mutable-cache filename marker for jit-deep compiles. Suspect isolation (the
-/// default) keeps the plain v8 name; a W64_JIT_DEEP=1 bisect session
-/// gets its own `d1` file so deep-compiled records can never be loaded
-/// by a later suspect-isolation session (and vice versa).
-fn deep_marker() -> &'static str {
-    if jit_deep_enabled() { "d1" } else { "" }
+/// Mutable-cache filename marker for non-default codegen compiles. Default
+/// suspect isolation keeps the plain v8 name; opt-ins (`W64_JIT_DEEP=1`,
+/// `HP_JIT_PAUSE=nop`, `HP_JIT_FLAGS=live`) each get a distinct suffix so
+/// variants never share a cache file. `d1` already includes extended
+/// dead-flag gating, so `d1`/`d1p1` do not add `f1`.
+fn codegen_marker(deep: bool, pause_nop: bool, flags_live: bool, tso_rmw_merge: bool) -> String {
+    let mut s = String::new();
+    if deep {
+        s.push_str("d1");
+    }
+    if pause_nop {
+        s.push_str("p1");
+    }
+    if flags_live && !deep {
+        s.push_str("f1");
+    }
+    if tso_rmw_merge {
+        s.push_str("m1");
+    }
+    s
+}
+fn deep_marker() -> String {
+    codegen_marker(
+        jit_deep_enabled(),
+        pause_no_fence_enabled(),
+        flags_live_enabled(),
+        tso_rmw_merge_enabled(),
+    )
+}
+/// Codegen marker carried in the AOT bundle filename for the opt-in gates
+/// that can be compiled into a bundle (`--pause nop` / `--flags live`).
+/// Default lowering has an empty marker, matching the existing bundle name.
+pub fn aot_codegen_marker(pause_nop: bool, flags_live: bool, tso_rmw_merge: bool) -> String {
+    codegen_marker(false, pause_nop, flags_live, tso_rmw_merge)
 }
 /// Stop persisting new functions past this size instead of growing without bound.
 /// Explicit full-precompile mode may raise it via W64_JIT_CACHE_MAX_MB
@@ -524,23 +552,26 @@ fn write_cache_header(file: &mut File, pe_size: u64) -> std::io::Result<()> {
 }
 
 /// Find the highest-capability compatible bundled AOT file in `dir`:
-/// `re2jit-v{CACHE_VERSION}-{arch}-aot-c{aot_caps}-t{tso}-r{reload}-{pe_sha16}.bin`
+/// `re2jit-v{CACHE_VERSION}-{arch}-aot-c{aot_caps}-t{tso}-r{reload}[-{marker}]-{pe_sha16}.bin`
 /// where `(aot_caps & host_caps) == aot_caps` (so portable `c0` bundles load on all ARM64 devices,
 /// while `c7` bundles load on LSE+FP16+DotProd devices and fall back cleanly on older CPUs).
+/// `marker` is empty for the default lowering and `p1`/`f1`/`p1f1` for bundles
+/// built with `--pause nop` / `--flags live` so codegen variants never mix.
 fn find_compatible_aot_bundle(
     dir: &Path,
     arch: &str,
     host_caps: u32,
     tso: u32,
     pe_sha16: &str,
+    marker: &str,
 ) -> Option<(PathBuf, u32)> {
     // Current generation first; a seeded previous-generation bundle is
     // still correct code (same helper ABI) and loads as fallback so an
     // embedded cache survives the version bump.
-    find_aot_bundle_version(dir, arch, host_caps, tso, pe_sha16, CACHE_VERSION)
+    find_aot_bundle_version(dir, arch, host_caps, tso, pe_sha16, CACHE_VERSION, marker)
         .map(|p| (p, CACHE_VERSION))
         .or_else(|| {
-            find_aot_bundle_version(dir, arch, host_caps, tso, pe_sha16, PREV_CACHE_VERSION)
+            find_aot_bundle_version(dir, arch, host_caps, tso, pe_sha16, PREV_CACHE_VERSION, marker)
                 .map(|p| (p, PREV_CACHE_VERSION))
         })
 }
@@ -552,9 +583,14 @@ fn find_aot_bundle_version(
     tso: u32,
     pe_sha16: &str,
     version: u32,
+    marker: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("re2jit-v{version}-{arch}-aot-c");
-    let suffix = format!("-t{tso}-r{}-{pe_sha16}.bin", u32::from(narrow_reload_enabled()));
+    let suffix = if marker.is_empty() {
+        format!("-t{tso}-r{}-{pe_sha16}.bin", u32::from(narrow_reload_enabled()))
+    } else {
+        format!("-t{tso}-r{}-{marker}-{pe_sha16}.bin", u32::from(narrow_reload_enabled()))
+    };
     let mut best: Option<(u32, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -830,6 +866,16 @@ fn maybe_migrate_cache(
     legacy_path: &Path,
     enabled: bool,
 ) {
+    // A session with a non-default codegen marker (d1/p1) must never be
+    // seeded from a plain v5/v4 cache: those records were compiled with the
+    // default lowering and would silently mix codegen variants in one file.
+    if !deep_marker().is_empty() {
+        eprintln!(
+            "[jit] cache migrate refused reason=codegen_marker marker={} (target has non-default codegen; no seeding from plain caches)",
+            deep_marker()
+        );
+        return;
+    }
     let candidates = migration_candidates(arch, caps, tso, target_reload, pe_sha16);
     let existing: Vec<&(String, &'static [u8; 8], u32)> = candidates
         .iter()
@@ -1047,7 +1093,23 @@ impl DiskCache {
         }
 
         // 1. Load optional read-only Self-Build AOT bundle first (if seeded from APK assets/aot/).
-        let aot_loaded = if let Some((aot_path, aot_version)) = find_compatible_aot_bundle(&dir, arch, caps, tso, pe_sha16) {
+        // Non-default codegen opt-ins (`W64_JIT_DEEP=1`, `HP_JIT_PAUSE=nop`,
+        // `HP_JIT_FLAGS=live`): the prebuilt default bundle has no codegen
+        // marker, so loading it would mix codegen variants. `p1`/`f1` bundles
+        // (built with `aot_compile --pause nop` / `--flags live`) are matched
+        // by their own marker; if none is present the bundle is skipped for
+        // this session (file on disk untouched) and the lazy JIT compiles.
+        let deep = jit_deep_enabled();
+        let pause_nop = pause_no_fence_enabled();
+        let flags_live = flags_live_enabled();
+        let tso_rmw_merge = tso_rmw_merge_enabled();
+        let aot_marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge);
+        let aot_loaded = if deep {
+            eprintln!("[jit] aot bundle skipped reason=W64_JIT_DEEP (bundle has no d1 marker)");
+            0
+        } else if let Some((aot_path, aot_version)) =
+            find_compatible_aot_bundle(&dir, arch, caps, tso, pe_sha16, &aot_marker)
+        {
             let (magic, version) = if aot_version == CACHE_VERSION {
                 (CACHE_MAGIC, CACHE_VERSION)
             } else {
@@ -1069,8 +1131,20 @@ impl DiskCache {
                     res.detail
                 );
             }
+            if !aot_marker.is_empty() {
+                eprintln!(
+                    "[jit] aot bundle codegen marker={} loaded={} (matched {}-marked bundle)",
+                    aot_marker, res.loaded, aot_marker
+                );
+            }
             res.loaded
         } else {
+            if !aot_marker.is_empty() {
+                eprintln!(
+                    "[jit] aot bundle skipped reason=codegen_marker marker={} (no {}-marked bundle in {}; lazy JIT compiles this session)",
+                    aot_marker, aot_marker, dir.display()
+                );
+            }
             0
         };
 
@@ -1100,7 +1174,8 @@ impl DiskCache {
             cache_migrate_enabled(),
         );
         let skip_existing = aot_loaded > 0;
-        let res = if !path.exists() && legacy_path.exists() {
+        let allow_legacy_rename = deep_marker().is_empty();
+        let res = if allow_legacy_rename && !path.exists() && legacy_path.exists() {
             // One-time migration from the pre-helper-count filename. A compatible
             // legacy cache is renamed so the warm cache survives the update; an
             // incompatible one is preserved as .bad, never silently truncated.
@@ -1134,11 +1209,19 @@ impl DiskCache {
             }
         } else {
             if legacy_path.exists() {
-                let len = fs::metadata(&legacy_path).map(|m| m.len()).unwrap_or(0);
-                eprintln!(
-                    "[jit] cache legacy file ignored (new-name cache exists): {} ({len} bytes)",
-                    legacy_path.display()
-                );
+                if !allow_legacy_rename && !path.exists() {
+                    eprintln!(
+                        "[jit] cache legacy file not adopted (codegen marker {}): {}",
+                        deep_marker(),
+                        legacy_path.display()
+                    );
+                } else if path.exists() {
+                    let len = fs::metadata(&legacy_path).map(|m| m.len()).unwrap_or(0);
+                    eprintln!(
+                        "[jit] cache legacy file ignored (new-name cache exists): {} ({len} bytes)",
+                        legacy_path.display()
+                    );
+                }
             }
             load_cache_file(&path, pe_size, arena, nt_table, skip_existing)
         };
@@ -1401,8 +1484,18 @@ mod tests {
         // Caps compatibility logic: c7 requires host_caps & 7 == 7, c0 matches any host_caps
         let aot_c7 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c7-t{tso}-r{reload}-{sha16}.bin"));
         write_aot_bundle(&aot_c7, pe_size, &[(0x14000_3000, 0, mk_dummy())]).unwrap();
-        assert_eq!(find_compatible_aot_bundle(&dir, arch, 0, tso, sha16), Some((aot_c0.clone(), CACHE_VERSION)));
-        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16), Some((aot_c7.clone(), CACHE_VERSION)));
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 0, tso, sha16, ""), Some((aot_c0.clone(), CACHE_VERSION)));
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, ""), Some((aot_c7.clone(), CACHE_VERSION)));
+        // Marker-matched bundles never mix: a p1 request must not pick the
+        // default c0/c7 bundles, and vice versa.
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, "p1"), None);
+        let aot_p1 = dir.join(format!("re2jit-v{CACHE_VERSION}-{arch}-aot-c0-t{tso}-r{reload}-p1-{sha16}.bin"));
+        write_aot_bundle(&aot_p1, pe_size, &[(0x14000_5000, 0, mk_dummy())]).unwrap();
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, "p1"), Some((aot_p1.clone(), CACHE_VERSION)));
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, ""), Some((aot_c7.clone(), CACHE_VERSION)));
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, "f1"), None);
+        assert_eq!(find_compatible_aot_bundle(&dir, arch, 7, tso, sha16, "p1f1"), None);
+        let _ = fs::remove_file(&aot_p1);
         let _ = fs::remove_file(&aot_c7);
 
         let arena = WxArena::new();
@@ -1509,6 +1602,27 @@ mod tests {
             b"not a cache at all, preserve me"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codegen_marker_variants() {
+        assert_eq!(codegen_marker(false, false, false, false), "");
+        assert_eq!(codegen_marker(true, false, false, false), "d1");
+        assert_eq!(codegen_marker(false, true, false, false), "p1");
+        assert_eq!(codegen_marker(true, true, false, false), "d1p1");
+        assert_eq!(codegen_marker(false, false, true, false), "f1");
+        assert_eq!(codegen_marker(false, true, true, false), "p1f1");
+        assert_eq!(codegen_marker(true, false, true, false), "d1");
+        assert_eq!(codegen_marker(true, true, true, false), "d1p1");
+        assert_eq!(codegen_marker(false, false, false, true), "m1");
+        assert_eq!(codegen_marker(false, true, true, true), "p1f1m1");
+        assert_eq!(codegen_marker(true, true, true, true), "d1p1m1");
+        assert_eq!(aot_codegen_marker(false, false, false), "");
+        assert_eq!(aot_codegen_marker(true, false, false), "p1");
+        assert_eq!(aot_codegen_marker(false, true, false), "f1");
+        assert_eq!(aot_codegen_marker(true, true, false), "p1f1");
+        assert_eq!(aot_codegen_marker(false, false, true), "m1");
+        assert_eq!(aot_codegen_marker(true, true, true), "p1f1m1");
     }
     fn write_manual_cache_hdr(
         path: &Path,

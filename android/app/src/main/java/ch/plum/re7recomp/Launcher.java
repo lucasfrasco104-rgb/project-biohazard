@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -262,7 +263,7 @@ public class Launcher extends Activity {
     private Button saveProfileChangeBtn, saveProfileNewBtn;
     private Button saveProfileRenameBtn, saveProfileDeleteBtn;
     private Button heroProfileBtn, heroCacheBtn, heroMusicBtn, heroSettingsBtn, heroExportBtn;
-    private Button heroFilesBtn, heroPackBtn; // 1 - files (folder / ZIP), slim AAA home
+    private Button heroFilesBtn; // 1 - files (folder), slim AAA home
     private Button[] navBtns; // 01 home .. 08 quick menu (settings sidebar)
     private final java.util.Map<Button, View> settingRowContainers =
             new java.util.HashMap<>();
@@ -309,16 +310,36 @@ public class Launcher extends Activity {
     private boolean gameLaunchPaused;
     private Button[] settingsTabBtns;
     private View[] settingsPages;
-    private int[] settingsTabLabelRes;
-    private int[] settingsTabSubRes;
-    private int[] settingsHeaderSubRes;
     private TextView settingsHeaderTitle, settingsHeaderSub;
     private TextView settingsPresetPill, settingsProfileName, settingsProfileSummary;
     private TextView settingsSummaryBody; // live active-config summary card body
     private boolean settingsSummaryExpanded; // summary card: compact (2 lines) until tapped
     private volatile boolean logExportRunning;
     private final List<Button> settingRowBtns = new ArrayList<>();
-    private int selectedSettingsTab;
+    private int selectedSettingsTab = 1; // K default tab: Graficos
+    // ---- J/K/L shell state (criar-modelos-jkl-fita.js) ----
+    private static final int SCREEN_HOME = 0, SCREEN_SETTINGS = 1,
+            SCREEN_MODS = 2, SCREEN_SAVES = 3, SCREEN_UPDATES = 4,
+            SCREEN_IMPORT = 5;
+    private int currentScreen = SCREEN_HOME;
+    private View[] jklScreens;
+    private Button[] jklImportTabBtns;
+    private TextView jklHeroEyebrow, jklHeroSub, jklDataSub,
+            jklDriverSub, jklRailFoot, jklImportNote;
+    private Button jklContinueBtn, jklBackupBtn, repoBtn;
+    private final java.util.Map<Button, TextView> jklRowLabels =
+            new java.util.HashMap<>();
+    private final java.util.Map<Button, View> jklRowMarkers =
+            new java.util.HashMap<>();
+    // K row second line (value, muted) and the text column it lives
+    // in, so a row added without a caption can still get the value.
+    private final java.util.Map<Button, TextView> jklRowCaptions =
+            new java.util.HashMap<>();
+    private final java.util.Map<Button, LinearLayout> jklRowTexts =
+            new java.util.HashMap<>();
+    // "Jogo importado · 15 GB": measured once off the UI thread.
+    private String jklGameSizeLabel;
+    private boolean jklGameSizeBusy;
     private OnBackInvokedCallback backCallback;
     static final String PREF_HERO_PROFILE = "hero_profile"; // mali_low | mali_g99 (mid, proven) | mali_high | custom
     private android.os.ParcelFileDescriptor packFd;
@@ -759,7 +780,12 @@ public class Launcher extends Activity {
     }
 
     private static String rowText(Button btn) {
-        return (btn == null || btn.getText() == null) ? null : btn.getText().toString();
+        if (btn == null) return null;
+        // K rows: full "Label: value" lives in the tag (the
+        // button itself shows the Trocar/Abrir pill).
+        if (btn.getTag() instanceof String)
+            return (String) btn.getTag();
+        return btn.getText() == null ? null : btn.getText().toString();
     }
 
     /** Live summary of the active configuration, at the top of the
@@ -787,72 +813,404 @@ public class Launcher extends Activity {
         }));
     }
 
-    // Amarelo slim AAA palette (owner-approved direction, 2400x1080
-    // previews): ONE accent only -- Baker Lantern yellow
-    // #F5C518 -> #FFE45C. No red accent anywhere in the launcher.
-    // Neutrals are near-black warm greys so the house art on the
-    // right and the yellow carry the screen; rows are slim with
-    // hairlines, not heavy cards.
-    private static final int COL_CHARCOAL = 0xFF070706;
-    private static final int COL_SIDEBAR = 0xE60A0A09;
-    private static final int COL_PANEL = 0xFF100F0D;
-    private static final int COL_PANEL_ALT = 0xFF161410;
-    private static final int COL_MOSS = 0xFF3A2E08; // selected nav fill (dark yellow)
-    private static final int COL_AMBER = 0xFFF5C518;
-    private static final int COL_AMBER_LIGHT = 0xFFFFE45C;
-    private static final int COL_TEXT = 0xFFF5F2EA;
-    private static final int COL_MUTED = 0xFFCFC9BB;
-    private static final int COL_SUCCESS = 0xFFFFE45C;
-    private static final int COL_INK = 0xFF171204; // text on yellow
-    // Glass fills / strokes with alpha baked in.
-    private static final int COL_PILL_GLASS = 0xC70D0C0A;
-    private static final int COL_CARD_GLASS = 0xE014120E;
-    private static final int COL_PILL_STROKE = 0x59F5C518; // yellow @35%
-    private static final int COL_MOSS_STROKE = 0x33F5E9C8; // hairline @20%
+    // J/K/L palette, copied 1:1 from criar-modelos-jkl-fita.js
+    // (1280x720 boards): warm amber on near-black slate, cream
+    // text, sage/clay tape accents. No blue, no second accent.
+    private static final int COL_CHARCOAL = 0xFF101214; // K
+    private static final int COL_SIDEBAR = 0xFF101214;  // K
+    private static final int COL_PANEL = 0xFF1D2226;    // P
+    private static final int COL_PANEL_ALT = 0xFF272E33; // P2
+    private static final int COL_MOSS = 0xFF272E33;     // P2
+    private static final int COL_AMBER = 0xFFDFBD6B;    // AM
+    private static final int COL_AMBER2 = 0xFFC9A959;   // AM2
+    private static final int COL_AMBER_LIGHT = 0xFFDFBD6B;
+    private static final int COL_TEXT = 0xFFF2EAD8;     // CR
+    private static final int COL_MUTED = 0xFFA9B0AD;    // DIM
+    private static final int COL_SUCCESS = 0xFFDFBD6B;
+    private static final int COL_INK = 0xFF211A0D;      // INK
+    private static final int COL_SAGE = 0xFF7D8B6F;
+    private static final int COL_CLAY = 0xFFB87355;
+    private static final int COL_LINE = 0xFF3D454B;
+    private static final int COL_PILL_GLASS = 0xFF1D2226;
+    private static final int COL_CARD_GLASS = 0xFF1D2226;
+    private static final int COL_PILL_STROKE = 0xFF3D454B;
+    private static final int COL_MOSS_STROKE = 0xFF3D454B;
 
-    /** Slim procedural backdrop: thin dark gradient, faint diagonal
-     *  hairlines and fine grain, one yellow accent line. Replaces the
-     *  generated house photo/video (owner: too AI-looking). Drawn in
+    /** Flat J/K/L backdrop: board colour K with a faint amber
+     *  halo and sage spores, echoing the tape scene. Drawn in
      *  code, no image asset, no animation cost. */
     private final class SlimBackgroundView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
         SlimBackgroundView(Context ctx) { super(ctx); }
-
         @Override protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            paint.setShader(new LinearGradient(0, 0, w, h,
-                    new int[] { 0xFF17140C, 0xFF0B0A08, 0xFF050504 },
-                    new float[] { 0f, 0.55f, 1f }, Shader.TileMode.CLAMP));
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(COL_CHARCOAL);
             canvas.drawRect(0, 0, w, h, paint);
-            paint.setShader(null);
-            // Faint diagonal hairlines (subtle texture, not art).
-            paint.setStrokeWidth(Math.max(1f, dp(1) * 0.5f));
-            paint.setColor(0x07F5E9C8);
-            int step = dp(46);
-            for (int x = -h; x < w; x += step) {
-                canvas.drawLine(x, h, x + h * 0.45f, 0, paint);
-            }
-            // Fine deterministic grain.
-            paint.setColor(0x0AFFFFFF);
-            long seed = 0x5EEDB10C7L;
-            for (int i = 0; i < 900; i++) {
-                seed = seed * 6364136223846793005L + 1442695040888963407L;
-                float gx = ((seed >>> 33) % 10000) / 10000f * w;
-                seed = seed * 6364136223846793005L + 1442695040888963407L;
-                float gy = ((seed >>> 33) % 10000) / 10000f * h;
-                canvas.drawPoint(gx, gy, paint);
-            }
-            // One thin yellow accent line on the right third.
-            float ax = w * 0.78f;
-            paint.setShader(new LinearGradient(0, 0, 0, h,
-                    new int[] { 0x00F5C518, 0x66F5C518, 0x00F5C518 },
-                    new float[] { 0f, 0.5f, 1f }, Shader.TileMode.CLAMP));
-            paint.setStrokeWidth(Math.max(1f, dp(1) * 0.75f));
-            canvas.drawLine(ax, h * 0.08f, ax, h * 0.92f, paint);
-            paint.setShader(null);
+            paint.setColor(Color.argb(18, 223, 189, 107));
+            canvas.drawCircle(w * 0.82f, h * 0.16f, h * 0.34f, paint);
+            paint.setColor(Color.argb(90, 125, 139, 111));
+            float[][] spores = { {0.30f,0.10f,3f},{0.62f,0.86f,4f},
+                    {0.90f,0.72f,3f},{0.24f,0.92f,2.5f},{0.97f,0.30f,2f} };
+            for (float[] s : spores)
+                canvas.drawCircle(w * s[0], h * s[1], dp(1) * s[2], paint);
         }
+    }
+
+    /** VHS tape E-001 drawn on Canvas, geometry copied from
+     *  vhsScene()/tapeReel() in criar-modelos-jkl-fita.js and
+     *  scaled to the view box (model box 370x240, reel 180x64).
+     *  Pure decoration: no listener, no state. */
+    private final class VhsTapeView extends View {
+        private final boolean reelOnly;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        VhsTapeView(Context ctx, boolean reelOnly) {
+            super(ctx); this.reelOnly = reelOnly;
+            setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+        private void circ(Canvas c, float cx, float cy, float d,
+                          int fill, int stroke, float alpha) {
+            if (fill != 0) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(fill);
+                paint.setAlpha((int) (255 * alpha));
+                c.drawCircle(cx, cy, d / 2f, paint);
+            }
+            if (stroke != 0) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, d * 0.035f));
+                paint.setColor(stroke);
+                paint.setAlpha((int) (255 * alpha));
+                c.drawCircle(cx, cy, d / 2f, paint);
+            }
+            paint.setAlpha(255);
+        }
+        private void rrect(Canvas c, float x, float y, float w, float h,
+                           float r, int fill, int stroke, float alpha) {
+            RectF rect = new RectF(x, y, x + w, y + h);
+            if (fill != 0) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(fill);
+                paint.setAlpha((int) (255 * alpha));
+                c.drawRoundRect(rect, r, r, paint);
+            }
+            if (stroke != 0) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, h * 0.012f));
+                paint.setColor(stroke);
+                paint.setAlpha((int) (255 * alpha));
+                c.drawRoundRect(rect, r, r, paint);
+            }
+            paint.setAlpha(255);
+        }
+        private void seg(Canvas c, float x, float y, float len,
+                         float deg, float thick, int color, float alpha) {
+            double a = Math.toRadians(deg);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(thick);
+            paint.setColor(color);
+            paint.setAlpha((int) (255 * alpha));
+            c.drawLine(x, y, x + (float) (Math.cos(a) * len),
+                    y + (float) (Math.sin(a) * len), paint);
+            paint.setAlpha(255);
+        }
+        @Override protected void onDraw(Canvas c) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            if (reelOnly) { drawReel(c, w, h); return; }
+            // Model scene box: x -10..360, y -30..230 (370x260).
+            float s = Math.min(w / 370f, h / 260f);
+            float ox = (w - 370f * s) / 2f + 10f * s;
+            float oy = (h - 260f * s) / 2f + 30f * s;
+            circ(c, ox + 215 * s, oy + 65 * s, 190 * s, COL_AMBER, 0, .10f);
+            float[][] spores = {{20,-6,7},{52,18,5},{330,6,6},
+                    {356,42,4},{8,150,5},{348,176,7}};
+            for (float[] d : spores)
+                circ(c, ox + (d[0] + d[2] / 2) * s,
+                        oy + (d[1] + d[2] / 2) * s, d[2] * s,
+                        COL_SAGE, 0, .8f);
+            float[][] tendrils = {{-6,190,150,-24},{40,214,120,-12},
+                    {300,214,110,14},{336,186,120,26}};
+            for (float[] tn : tendrils)
+                seg(c, ox + tn[0] * s, oy + tn[1] * s, tn[2] * s,
+                        tn[3], Math.max(1f, 3 * s), COL_SAGE, .55f);
+            rrect(c, ox + 14 * s, oy + 18 * s, 340 * s, 196 * s,
+                    16 * s, 0xFF0B0D0E, 0, .65f);
+            rrect(c, ox, oy, 340 * s, 196 * s, 16 * s,
+                    0xFF23282C, COL_LINE, 1f);
+            rrect(c, ox, oy, 340 * s, 34 * s, 16 * s,
+                    0xFF2C3338, 0, 1f);
+            seg(c, ox + 18 * s, oy + 41 * s, 304 * s, 0,
+                    Math.max(1f, 2 * s), COL_AMBER2, .8f);
+            rrect(c, ox + 28 * s, oy + 56 * s, 284 * s, 86 * s,
+                    12 * s, 0xFF14181B, COL_LINE, 1f);
+            seg(c, ox + 126 * s, oy + 98 * s, 88 * s, 0,
+                    Math.max(1f, 4 * s), COL_CLAY, .9f);
+            for (float cx : new float[] {92f, 248f}) {
+                circ(c, ox + cx * s, oy + 100 * s, 68 * s, 0, COL_AMBER, 1f);
+                circ(c, ox + cx * s, oy + 100 * s, 44 * s, 0, COL_MUTED, .7f);
+                circ(c, ox + cx * s, oy + 100 * s, 16 * s, COL_AMBER, 0, 1f);
+                for (int a = 0; a < 3; a++) {
+                    double ang = Math.toRadians(a * 120 + 15);
+                    circ(c, ox + (cx + (float) Math.cos(ang) * 24) * s,
+                            oy + (100 + (float) Math.sin(ang) * 24) * s,
+                            12 * s, 0xFF14181B, COL_AMBER2, 1f);
+                }
+            }
+            rrect(c, ox + 28 * s, oy + 154 * s, 190 * s, 30 * s,
+                    4 * s, COL_TEXT, 0, .95f);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setTypeface(Typeface.DEFAULT_BOLD);
+            paint.setColor(COL_INK);
+            paint.setTextSize(17 * s);
+            c.drawText("E-001 \u00B7 MIA", ox + 42 * s, oy + 175 * s, paint);
+            paint.setColor(COL_AMBER);
+            paint.setTextSize(30 * s);
+            c.drawText("VII", ox + 272 * s, oy + 178 * s, paint);
+            float[][] screws = {{14,12},{318,12},{14,176},{318,176}};
+            for (float[] d : screws)
+                circ(c, ox + (d[0] + 3.5f) * s, oy + (d[1] + 3.5f) * s,
+                        7 * s, COL_MUTED, 0, .8f);
+            float[][] mold = {{322,178,26},{338,192,18},{306,194,14}};
+            for (float[] d : mold)
+                circ(c, ox + (d[0] + d[2] / 2) * s,
+                        oy + (d[1] + d[2] / 2) * s, d[2] * s,
+                        COL_SAGE, 0, .75f);
+            seg(c, ox - 10 * s, oy + 225 * s, 370 * s, 0,
+                    Math.max(1f, 2 * s), COL_AMBER2, .6f);
+        }
+        private void drawReel(Canvas c, int w, int h) {
+            // K header motif: clay tape line into one reel.
+            float d = Math.min(h, w * 0.42f);
+            float cx = w - d / 2f, cy = h / 2f;
+            seg(c, 0, cy, Math.max(0, cx - d / 2f), 0,
+                    Math.max(1f, d * 0.045f), COL_CLAY, .85f);
+            circ(c, cx, cy, d, 0, COL_AMBER2, 1f);
+            circ(c, cx, cy, d * .56f, 0, COL_LINE, 1f);
+            circ(c, cx, cy, d * .16f, COL_AMBER, 0, 1f);
+            for (int a = 0; a < 3; a++) {
+                double ang = Math.toRadians(a * 120 + 20);
+                circ(c, cx + (float) Math.cos(ang) * d * .31f,
+                        cy + (float) Math.sin(ang) * d * .31f,
+                        d * .19f, COL_PANEL_ALT, COL_AMBER2, 1f);
+            }
+        }
+    }
+
+    private GradientDrawable circleBg(int fill, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(fill);
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private TextView jklText(int res, float sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        if (res != 0) t.setText(res);
+        t.setTextColor(color);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    /** Rail item (J/K/L): selected = amber slab + ink text,
+     *  unselected = P card + LINE stroke + amber dot. */
+    private void styleRailButton(Button btn, int labelRes,
+                                 boolean selected) {
+        String label = getString(labelRes);
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        btn.setPadding(dp(14), 0, dp(8), 0);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setSelected(selected);
+        btn.setContentDescription(label);
+        if (selected) {
+            btn.setBackground(heroBg(COL_AMBER, 0, 9));
+            btn.setTextColor(COL_INK);
+            btn.setText(label);
+        } else {
+            btn.setBackground(heroBg(COL_PANEL, COL_LINE, 9));
+            android.text.SpannableString s =
+                    new android.text.SpannableString("\u25CF  " + label);
+            s.setSpan(new android.text.style.ForegroundColorSpan(
+                            COL_AMBER2), 0, 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            s.setSpan(new android.text.style.AbsoluteSizeSpan(
+                            (int) TypedValue.applyDimension(
+                                    TypedValue.COMPLEX_UNIT_SP, 8f,
+                                    getResources().getDisplayMetrics())),
+                    0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            s.setSpan(new android.text.style.ForegroundColorSpan(
+                            COL_TEXT), 3, s.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            btn.setText(s);
+        }
+    }
+
+    /** K/L tab: selected amber (K) or cream (L import row). */
+    private void styleTabButton(Button btn, int labelRes,
+                                boolean selected, boolean cream) {
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(6), 0, dp(6), 0);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setSelected(selected);
+        btn.setText(labelRes);
+        if (selected) {
+            btn.setBackground(heroBg(cream ? COL_TEXT : COL_AMBER, 0, 9));
+            btn.setTextColor(COL_INK);
+        } else {
+            btn.setBackground(heroBg(COL_PANEL, COL_LINE, 9));
+            btn.setTextColor(COL_TEXT);
+        }
+    }
+
+    /** Pill action on a K row / import card: outline amber, or
+     *  filled amber when the row value is ON (model Telemetria). */
+    private void styleJklPill(Button btn, boolean filled) {
+        android.graphics.drawable.StateListDrawable bg =
+                new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[] { -android.R.attr.state_enabled },
+                heroBg(COL_PANEL_ALT, COL_LINE, 20));
+        bg.addState(new int[0], filled
+                ? heroBg(COL_AMBER, 0, 20)
+                : heroBg(Color.TRANSPARENT, COL_AMBER2, 20));
+        btn.setBackground(bg);
+        btn.setTextColor(new android.content.res.ColorStateList(
+                new int[][] { { -android.R.attr.state_enabled }, {} },
+                new int[] { COL_MUTED, filled ? COL_INK : COL_AMBER }));
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setPadding(dp(18), 0, dp(18), 0);
+        btn.setMinWidth(dp(88));
+    }
+
+    private void addJklSection(LinearLayout page, int labelRes) {
+        TextView t = jklText(labelRes, 12, COL_AMBER, true);
+        t.setLetterSpacing(0.06f);
+        t.setPadding(dp(4), dp(12), dp(4), dp(2));
+        page.addView(t);
+    }
+
+    /** Single shell navigation: rail stays, one screen shows.
+     *  Import keeps the Inicio rail item lit, as in model L. */
+    private void showScreen(int screen) {
+        currentScreen = screen;
+        if (jklScreens != null) {
+            for (int i = 0; i < jklScreens.length; i++) {
+                if (jklScreens[i] != null)
+                    jklScreens[i].setVisibility(
+                            i == screen ? View.VISIBLE : View.GONE);
+            }
+        }
+        int[] railRes = new int[] { R.string.nav_home,
+                R.string.jkl_rail_settings, R.string.jkl_rail_mods,
+                R.string.jkl_rail_saves, R.string.jkl_rail_updates };
+        int lit = screen == SCREEN_IMPORT ? SCREEN_HOME : screen;
+        for (int i = 0; navBtns != null && i < navBtns.length
+                && i < railRes.length; i++) {
+            styleRailButton(navBtns[i], railRes[i], i == lit);
+        }
+        if (screen == SCREEN_IMPORT || screen == SCREEN_HOME)
+            updateJklState();
+        updateHeroAnimation();
+    }
+
+    private void showSettingsTab(int tab) {
+        selectSettingsTab(tab);
+        showScreen(SCREEN_SETTINGS);
+    }
+
+    /** State-dependent J/L bits: hero sub, data card, import
+     *  note and the CONTINUAR button (back home when there is
+     *  no game yet, start the game once imported). Display and
+     *  enablement only; PLAY gating stays in refresh/setBusy. */
+    private void updateJklState() {
+        boolean installed = false;
+        File gdir = gameDir(this);
+        try { installed = GameImporter.installed(gdir); }
+        catch (Exception ignored) { }
+        if (jklHeroSub != null) jklHeroSub.setText(installed
+                ? R.string.jkl_hero_sub_installed
+                : R.string.jkl_hero_sub_import);
+        if (jklDataSub != null) {
+            if (!installed) {
+                jklGameSizeLabel = null;
+                jklDataSub.setText(R.string.jkl_data_sub_missing);
+            } else if (jklGameSizeLabel != null) {
+                jklDataSub.setText(getString(
+                        R.string.jkl_data_sub_installed, jklGameSizeLabel));
+            } else {
+                // Size not measured yet: show the installed line
+                // right away and fill the real size when it lands.
+                jklDataSub.setText(R.string.jkl_hero_sub_installed);
+                measureJklGameSize(gdir);
+            }
+        }
+        if (jklImportNote != null) {
+            jklImportNote.setText(installed
+                    ? R.string.jkl_import_note_installed
+                    : R.string.jkl_import_note);
+            jklImportNote.setTextColor(installed ? COL_SAGE : COL_CLAY);
+        }
+        if (jklContinueBtn != null) {
+            boolean busy = importer != null || cacheImporting
+                    || updateBusy;
+            jklContinueBtn.setEnabled(!busy
+                    && (!installed || (play != null && play.isEnabled())));
+            jklContinueBtn.setTag(installed);
+        }
+        if (jklBackupBtn != null && backupSavesBtn != null)
+            jklBackupBtn.setEnabled(backupSavesBtn.isEnabled());
+    }
+
+    /** Size of the imported game folder, walked once on a worker
+     *  thread (metadata only) so the data card can read
+     *  "Jogo importado · 15 GB" like the board. Display only. */
+    private void measureJklGameSize(final File dir) {
+        if (jklGameSizeBusy || jklGameSizeLabel != null || dir == null)
+            return;
+        jklGameSizeBusy = true;
+        new Thread(() -> {
+            long total = 0L;
+            java.util.ArrayDeque<File> stack = new java.util.ArrayDeque<>();
+            stack.add(dir);
+            while (!stack.isEmpty()) {
+                File f = stack.removeLast();
+                File[] kids = f.listFiles();
+                if (kids == null) continue;
+                for (File k : kids) {
+                    if (k.isDirectory()) stack.add(k);
+                    else total += k.length();
+                }
+            }
+            final String label = total >= (1L << 30)
+                    ? String.format(Locale.ROOT, "%.0f GB",
+                            total / (double) (1L << 30))
+                    : String.format(Locale.ROOT, "%.0f MB",
+                            total / (1024.0 * 1024.0));
+            runOnUiThread(() -> {
+                jklGameSizeBusy = false;
+                jklGameSizeLabel = label;
+                if (jklDataSub != null)
+                    jklDataSub.setText(getString(
+                            R.string.jkl_data_sub_installed, label));
+            });
+        }, "jkl-game-size").start();
     }
 
     private GradientDrawable heroBg(int fill, int stroke, int radiusDp) {
@@ -888,103 +1246,35 @@ public class Launcher extends Activity {
         btn.setTextColor(COL_TEXT);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         btn.setAllCaps(false);
-        btn.setBackground(heroBg(fill, stroke, 4));
-        btn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        btn.setBackground(heroBg(fill, stroke, 9));
+        btn.setPadding(dp(14), dp(6), dp(14), dp(6));
     }
 
-    /** 3 - START / Done: off-white slim slab, ink text (preview:
-     *  white next to the yellow 1 and outlined 2; no red). */
+    /** J JOGAR / L CONTINUAR: flat amber slab, ink text. */
     private GradientDrawable playGradientBg(boolean enabled) {
-        GradientDrawable d = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                enabled
-                        ? new int[] { 0xFFF7F3E8, 0xFFFFFFFF }
-                        : new int[] { 0xFF4A463E, 0xFF5A554A });
-        d.setCornerRadius(dp(4));
-        d.setStroke(dp(1), Color.argb(160, 245, 197, 24));
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(enabled ? COL_AMBER : 0xFF4A463E);
+        d.setCornerRadius(dp(10));
         return d;
     }
 
     private void stylePlayButton(Button btn) {
         android.graphics.drawable.StateListDrawable bg =
                 new android.graphics.drawable.StateListDrawable();
-        bg.addState(new int[] { -android.R.attr.state_enabled }, playGradientBg(false));
+        bg.addState(new int[] { -android.R.attr.state_enabled },
+                playGradientBg(false));
         bg.addState(new int[0], playGradientBg(true));
         btn.setBackground(bg);
-        btn.setTextColor(COL_INK);
+        btn.setTextColor(new android.content.res.ColorStateList(
+                new int[][] { { -android.R.attr.state_enabled }, {} },
+                new int[] { COL_MUTED, COL_INK }));
         btn.setAllCaps(false);
-        btn.setElevation(dp(4));
-        btn.setOutlineAmbientShadowColor(Color.argb(120, 245, 197, 24));
-        btn.setOutlineSpotShadowColor(Color.argb(120, 245, 197, 24));
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
     }
 
-    /** 1 - SELECT GAME FILES: full Baker Lantern yellow gradient
-     *  #F5C518 -> #FFE45C, ink text. The first thing to tap. */
+    /** L folder/ZIP pill (Abrir): outline amber on transparent. */
     private void styleFilesButton(Button btn) {
-        GradientDrawable on = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[] { COL_AMBER, COL_AMBER_LIGHT });
-        on.setCornerRadius(dp(4));
-        GradientDrawable off = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[] { 0xFF6B5A1E, 0xFF8A742A });
-        off.setCornerRadius(dp(4));
-        android.graphics.drawable.StateListDrawable bg =
-                new android.graphics.drawable.StateListDrawable();
-        bg.addState(new int[] { -android.R.attr.state_enabled }, off);
-        bg.addState(new int[0], on);
-        btn.setBackground(bg);
-        btn.setTextColor(COL_INK);
-        btn.setAllCaps(false);
-        btn.setElevation(dp(4));
-        btn.setOutlineAmbientShadowColor(Color.argb(140, 245, 197, 24));
-        btn.setOutlineSpotShadowColor(Color.argb(140, 245, 197, 24));
-    }
-
-    /** Slim AAA nav row (01..08): number in yellow, label, thin
-     *  selected slab in dark yellow with a yellow left edge drawn
-     *  by the caller container. Styling only. */
-    private void styleNavButton(Button btn, int number, int labelRes,
-                                boolean selected) {
-        btn.setAllCaps(false);
-        btn.setSingleLine(true);
-        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        btn.setPadding(dp(8), dp(2), dp(4), dp(2));
-        btn.setBackground(selected
-                ? heroBg(COL_MOSS, COL_PILL_STROKE, 3)
-                : heroBg(Color.TRANSPARENT, 0, 3));
-        String num = String.format(Locale.US, "%02d  ", number);
-        String label = getString(labelRes);
-        android.text.SpannableString s =
-                new android.text.SpannableString(num + label);
-        s.setSpan(new android.text.style.ForegroundColorSpan(
-                        selected ? COL_AMBER_LIGHT : COL_MUTED),
-                0, num.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        s.setSpan(new android.text.style.AbsoluteSizeSpan(
-                        (int) TypedValue.applyDimension(
-                                TypedValue.COMPLEX_UNIT_SP, 10f,
-                                getResources().getDisplayMetrics())),
-                0, num.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        s.setSpan(new android.text.style.ForegroundColorSpan(
-                        selected ? COL_AMBER_LIGHT : COL_TEXT),
-                num.length(), num.length() + label.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        if (selected) {
-            s.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
-                    num.length(), num.length() + label.length(),
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        s.setSpan(new android.text.style.AbsoluteSizeSpan(
-                        (int) TypedValue.applyDimension(
-                                TypedValue.COMPLEX_UNIT_SP, 11f,
-                                getResources().getDisplayMetrics())),
-                num.length(), num.length() + label.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        btn.setText(s);
-        btn.setContentDescription(label);
+        styleJklPill(btn, false);
     }
 
     /** Two-line dock/profile text: bold warm first line, muted
@@ -1022,27 +1312,130 @@ public class Launcher extends Activity {
         return s;
     }
 
-    /** Option-row value emphasis: the buttons cycle values on tap
-     *  (there is no real segmented control to reparent), so the
-     *  value after "Label: " gets the spec amber/bold treatment
-     *  that the Figma segmented-active segment carries. */
+    /** Preset row pill (Abrir): single-choice list with the same
+     *  three values the old cycle used, so no preset is lost. Picks
+     *  PREF_PRESET ("low"/"balanced"/"high") and refreshes every
+     *  setting button, exactly like the cycle did. */
+    private void showPresetDialog() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        final String[] values = new String[] { "low", "balanced", "high" };
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.jkl_preset_title)
+                .setItems(new String[] {
+                        getString(R.string.preset_low),
+                        getString(R.string.preset_balanced),
+                        getString(R.string.preset_high) }, (d, which) -> {
+                    p.edit().putString(PREF_PRESET, values[which]).apply();
+                    updateSettingButtons();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    /** K row sync, as in the boards: the existing button keeps its
+     *  listener and becomes the pill on the right, the row label is
+     *  the bold cream name and the value is the muted caption under
+     *  it (model "Driver / Auto · PanVK FristOneRR v4.0.1"). Pills:
+     *  cycle rows say Trocar (outline; filled amber when the value
+     *  is ON), plain actions say Abrir, boolean rows say Ligar
+     *  (filled amber) when OFF and Desligar when ON. The full
+     *  "Label: value" text stays in the button tag so rowText() and
+     *  the config summary still read it whole; no pref, listener or
+     *  stored value is touched. */
     private void restyleSettingRows() {
+        String pillChange = getString(R.string.jkl_change);
+        String pillOpen = getString(R.string.jkl_open);
+        String pillTurnOn = getString(R.string.jkl_turn_on);
+        String pillTurnOff = getString(R.string.jkl_turn_off);
+        String optOn = getString(R.string.opt_on);
+        String optOff = getString(R.string.opt_off);
+        SharedPreferences prefs = null;
         for (Button btn : settingRowBtns) {
             if (btn == null) continue;
             View rowBox = settingRowContainers.get(btn);
             if (rowBox != null) rowBox.setVisibility(btn.getVisibility());
-            if (btn.getText() == null) continue;
+            TextView label = jklRowLabels.get(btn);
+            if (label == null || btn.getText() == null) continue;
             String text = btn.getText().toString();
+            // Already converted and nothing rewrote the button:
+            // the tag holds the full text, the pill its action.
+            if ((pillChange.equals(text) || pillOpen.equals(text)
+                    || pillTurnOn.equals(text) || pillTurnOff.equals(text))
+                    && btn.getTag() instanceof String) {
+                text = (String) btn.getTag();
+            }
+            btn.setTag(text);
+            btn.setContentDescription(text);
             int sep = text.indexOf(": ");
-            if (sep < 0 || sep + 2 >= text.length()) continue;
-            android.text.SpannableString s = new android.text.SpannableString(text);
-            s.setSpan(new android.text.style.ForegroundColorSpan(COL_AMBER_LIGHT),
-                    sep + 2, text.length(),
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            s.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
-                    sep + 2, text.length(),
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            btn.setText(s);
+            boolean hasValue = sep >= 0 && sep + 2 < text.length();
+            String value = hasValue ? text.substring(sep + 2) : "";
+            boolean isBool = hasValue
+                    && (value.equals(optOn) || value.equals(optOff));
+            boolean on = isBool && value.equals(optOn);
+            // Driver row reads like the board: "Auto · PanVK ...".
+            if (hasValue && btn == drvBtn) {
+                if (prefs == null)
+                    prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                value = getString(R.string.jkl_driver_sub,
+                        driverModeLabel(prefs), shortDriverName(prefs));
+            }
+            // The four Graphics rows of the board: Preset and
+            // Telemetria take the board names and the default DXVK
+            // reads "3.2.1 · padrão definitivo".
+            int labelRes = 0;
+            if (btn == drvBtn) labelRes = R.string.jkl_driver_title;
+            if (btn == presetBtn) {
+                if (prefs == null)
+                    prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                labelRes = R.string.jkl_preset_title;
+                String pv = prefs.getString(PREF_PRESET, defaultPreset());
+                int shortRes = "low".equals(pv) ? R.string.jkl_preset_low
+                        : "high".equals(pv) ? R.string.jkl_preset_high
+                        : R.string.jkl_preset_mid;
+                value = getString(R.string.jkl_preset_sub,
+                        getString(shortRes));
+                hasValue = true;
+            } else if (btn == perfLogBtn) {
+                labelRes = R.string.jkl_telemetry;
+                value = getString(on ? R.string.jkl_telemetry_sub_on
+                        : R.string.jkl_telemetry_sub_off);
+                hasValue = true;
+            } else if (btn == dxvkBtn
+                    && value.equals(getString(R.string.dxvk_321))) {
+                value = getString(R.string.jkl_dxvk_default_sub);
+            }
+            label.setText(labelRes != 0 ? getString(labelRes)
+                    : (hasValue && sep >= 0
+                            ? text.substring(0, sep) : text));
+            if (hasValue) {
+                TextView caption = jklRowCaptions.get(btn);
+                if (caption == null) {
+                    LinearLayout texts = jklRowTexts.get(btn);
+                    if (texts != null) {
+                        caption = jklText(0, 10, COL_MUTED, false);
+                        caption.setPadding(0, dp(2), dp(8), 0);
+                        texts.addView(caption);
+                        jklRowCaptions.put(btn, caption);
+                    }
+                }
+                if (caption != null) {
+                    caption.setText(value);
+                    caption.setTextColor(COL_MUTED);
+                    caption.setVisibility(View.VISIBLE);
+                }
+            }
+            View marker = jklRowMarkers.get(btn);
+            if (marker != null)
+                marker.setBackground(circleBg(
+                        btn == perfLogBtn || on ? COL_AMBER : COL_SAGE, 0));
+            if (btn == presetBtn) {
+                styleJklPill(btn, false);
+                btn.setText(pillOpen);
+            } else {
+                styleJklPill(btn, isBool || on);
+                btn.setText(isBool ? (on ? pillTurnOff : pillTurnOn)
+                        : (hasValue ? pillChange : pillOpen));
+            }
         }
     }
 
@@ -1094,17 +1487,13 @@ public class Launcher extends Activity {
         btn.setSelected(selected);
         btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         if (selected) {
-            // Dark amber slab + strong yellow edge: clearly armed,
-            // never looks disabled next to the white START.
-            GradientDrawable d = heroBg(0xFF2A2005, COL_AMBER, 4);
-            d.setStroke(dp(2), COL_AMBER);
-            btn.setBackground(d);
+            btn.setBackground(heroBg(COL_AMBER, 0, 10));
             btn.setText(twoLineText(label, getString(subRes),
-                    15f, 10f, COL_AMBER_LIGHT, COL_MUTED));
+                    13f, 10f, COL_INK, 0xFF5A4A22));
         } else {
-            btn.setBackground(heroBg(COL_CARD_GLASS, COL_PILL_STROKE, 4));
+            btn.setBackground(heroBg(COL_PANEL, COL_LINE, 10));
             btn.setText(twoLineText(label, getString(subRes),
-                    15f, 10f, COL_TEXT, COL_MUTED));
+                    13f, 10f, COL_TEXT, COL_MUTED));
         }
     }
 
@@ -1179,9 +1568,9 @@ public class Launcher extends Activity {
         String summary = heroFps == 0
                 ? getString(R.string.hero_profile_summary_free, heroRes, heroMode)
                 : getString(R.string.hero_profile_summary, heroRes, heroMode, heroFps);
-        heroProfileBtn.setText(twoLineText("✓  " + getString(name),
+        heroProfileBtn.setText(twoLineText(getString(name),
                 rec != 0 ? summary + "  ·  " + getString(rec) : summary,
-                17f, 11f, COL_TEXT));
+                14f, 10f, COL_TEXT));
         boolean all = p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false);
         updateHeroMusicButton(p);
         heroCacheBtn.setText(twoLineText(
@@ -1189,39 +1578,79 @@ public class Launcher extends Activity {
                 getString(all ? R.string.opt_on : R.string.opt_off)
                         + " · " + getString(R.string.qcap_pdata),
                 13f, 10f, COL_TEXT));
+        String shortDrv = shortDriverName(p);
         if (heroDriverPill != null) {
-            String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
-            VulkanDriverManager.CustomDriver sel =
-                    VulkanDriverManager.findSelected(this, p);
-            String shortDrv = VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode) ? "Turnip Gen8 V39"
-                    : VulkanDriverManager.MODE_TURNIP27.equals(mode) ? "Turnip v27 R3"
-                    : "turnip".equals(mode) ? "Turnip v26 R8"
-                    : VulkanDriverManager.MODE_QUALCOMM_886.equals(mode) ? "Qualcomm v886.6"
-                    : VulkanDriverManager.MODE_QUALCOMM_891.equals(mode) ? "Qualcomm v891.17"
-                    : "system".equals(mode) ? "System"
-                    : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR v4.0.1"
-                    : VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(mode) ? "PanVK FristOneRR v3.7.0 teste"
-                    : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
-                    : VulkanDriverManager.MODE_PANVK_JIM.equals(mode) ? "PanVK Jim r11"
-                    : VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode) ? "malisx2 Valkyrie"
-                    : "auto".equals(mode) && adrenoGeneration() == 8 ? "Turnip Gen8 V39"
-                    : "auto".equals(mode) && adrenoGeneration() == 6 ? "Turnip"
-                    : "auto".equals(mode) && adrenoGeneration() != 0 ? "Auto"
-                    : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
-                    : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
-                    : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK FristOneRR" : "Auto";
             heroDriverPill.setText(getString(R.string.hero_driver_pill, shortDrv));
         }
+        long cacheBytes = optimizedCacheBytes();
         if (heroCachePill != null) {
-            long bytes = optimizedCacheBytes();
-            heroCachePill.setText(getString(R.string.hero_cache_pill, cacheSizeLabel(bytes)));
+            heroCachePill.setText(getString(R.string.hero_cache_pill, cacheSizeLabel(cacheBytes)));
         }
+        // J hero/card + rail footer, from the same live values.
+        if (jklHeroEyebrow != null) jklHeroEyebrow.setText(getString(
+                cacheBytes > 0 ? R.string.jkl_hero_eyebrow_cache
+                        : R.string.jkl_hero_eyebrow_tape,
+                BuildConfig.VERSION_NAME));
+        if (jklDriverSub != null) jklDriverSub.setText(getString(
+                R.string.jkl_driver_sub,
+                driverModeLabel(p), shortDrv));
+        if (jklRailFoot != null) jklRailFoot.setText(
+                "Mali-G57 \u00B7 DXVK "
+                        + p.getString(PREF_DXVK_VER, "3.2.1"));
         if (settingsPresetPill != null) {
             settingsPresetPill.setText(
                     getString(R.string.settings_preset_pill, getString(name)));
         }
         if (settingsProfileName != null) settingsProfileName.setText(getString(name));
         if (settingsProfileSummary != null) settingsProfileSummary.setText(summary);
+    }
+
+    /** Short driver name shown in the hero pill, the rail footer
+     *  and the model subtitles ("PanVK FristOneRR v4.0.1"). Display
+     *  only: same mapping the hero pill always used. */
+    private String shortDriverName(SharedPreferences p) {
+        String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+        VulkanDriverManager.CustomDriver sel =
+                VulkanDriverManager.findSelected(this, p);
+        return VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode) ? "Turnip Gen8 V39"
+                : VulkanDriverManager.MODE_TURNIP27.equals(mode) ? "Turnip v27 R3"
+                : "turnip".equals(mode) ? "Turnip v26 R8"
+                : VulkanDriverManager.MODE_QUALCOMM_886.equals(mode) ? "Qualcomm v886.6"
+                : VulkanDriverManager.MODE_QUALCOMM_891.equals(mode) ? "Qualcomm v891.17"
+                : "system".equals(mode) ? "System"
+                : VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode) ? "PanVK FristOneRR v4.0.1"
+                : VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(mode) ? "PanVK FristOneRR v3.7.0 teste"
+                : VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode) ? "PanVK rc17"
+                : VulkanDriverManager.MODE_PANVK_JIM.equals(mode) ? "PanVK Jim r11"
+                : VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode) ? "malisx2 Valkyrie"
+                : "auto".equals(mode) && adrenoGeneration() == 8 ? "Turnip Gen8 V39"
+                : "auto".equals(mode) && adrenoGeneration() == 6 ? "Turnip"
+                : "auto".equals(mode) && adrenoGeneration() != 0 ? "Auto"
+                : sel != null ? (sel.name.contains("PanVK") ? "PanVK" : sel.name)
+                : VulkanDriverManager.findPanVk(this) != null ? "PanVK"
+                : !VulkanDriverManager.hasImportedDriver(this) ? "PanVK FristOneRR v4.0.1" : "Auto";
+    }
+
+    /** First half of the model subtitle "Auto · PanVK ...": the
+     *  driver mode family (Auto, Turnip, PanVK, ...). Display only. */
+    private String driverModeLabel(SharedPreferences p) {
+        String mode = p.getString(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
+        if ("auto".equals(mode)) return "Auto";
+        if (VulkanDriverManager.MODE_TURNIP_GEN8.equals(mode)
+                || VulkanDriverManager.MODE_TURNIP27.equals(mode)
+                || "turnip".equals(mode)) return "Turnip";
+        if (VulkanDriverManager.MODE_QUALCOMM_886.equals(mode)
+                || VulkanDriverManager.MODE_QUALCOMM_891.equals(mode))
+            return "Qualcomm";
+        if ("system".equals(mode)) return "System";
+        if (VulkanDriverManager.MODE_MALISX2_VALKYRIE.equals(mode))
+            return "Valkyrie";
+        if (VulkanDriverManager.MODE_BUNDLED_FRIST.equals(mode)
+                || VulkanDriverManager.MODE_BUNDLED_FRIST370.equals(mode)
+                || VulkanDriverManager.MODE_BUNDLED_RC17.equals(mode)
+                || VulkanDriverManager.MODE_PANVK_JIM.equals(mode))
+            return "PanVK";
+        return getString(R.string.hero_profile_custom);
     }
 
     /** Stored music volume, clamped to the dock button's steps. */
@@ -1438,6 +1867,7 @@ public class Launcher extends Activity {
         if (convertCutscenesBtn != null) {
             convertCutscenesBtn.setEnabled(false);
             convertCutscenesBtn.setText(msg);
+            restyleSettingRows();
         }
         setCutsceneCancelVisible(true);
         if (status != null) status.setText(msg);
@@ -1454,6 +1884,7 @@ public class Launcher extends Activity {
         convertCutscenesBtn.setText(getString(R.string.btn_convert_cutscenes,
                 st.pending.size(), st.ready, st.missing));
         convertCutscenesBtn.setEnabled(true);
+        restyleSettingRows();
     }
 
     private void convertCutscenes() {
@@ -1603,6 +2034,7 @@ public class Launcher extends Activity {
             clearMesaBtn.setText(getString(R.string.btn_clear_mesa_cache, cacheSizeLabel(mesaBytes)));
             clearMesaBtn.setEnabled(mesaBytes > 0L);
         }
+        restyleSettingRows();
     }
 
     private interface CacheSource {
@@ -3539,7 +3971,7 @@ public class Launcher extends Activity {
         saveProfileActiveText.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         saveProfileActiveText.setPadding(dp(12), dp(8), dp(12), dp(8));
         saveProfileActiveText.setBackground(
-                heroBg(COL_PANEL, COL_MOSS_STROKE, 4));
+                heroBg(COL_PANEL, COL_MOSS_STROKE, 10));
         activeRow.addView(saveProfileActiveText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         saveProfileChangeBtn = new Button(this);
@@ -3594,7 +4026,7 @@ public class Launcher extends Activity {
         saveProfileNoteText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         saveProfileNoteText.setPadding(dp(12), dp(8), dp(12), dp(8));
         saveProfileNoteText.setBackground(
-                heroBg(COL_PANEL, COL_MOSS_STROKE, 4));
+                heroBg(COL_PANEL, COL_MOSS_STROKE, 10));
         LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3606,7 +4038,7 @@ public class Launcher extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(10), dp(14), dp(10));
-        card.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        card.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3634,7 +4066,7 @@ public class Launcher extends Activity {
         btn.setTextColor(textColor);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         btn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        btn.setBackground(heroBg(COL_PANEL, COL_MOSS_STROKE, 4));
+        btn.setBackground(heroBg(COL_PANEL, COL_MOSS_STROKE, 10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3710,10 +4142,10 @@ public class Launcher extends Activity {
                     prof.name, prof.fileCount,
                     cacheSizeLabel(prof.bytes)));
             row.setBackground(isActive
-                    ? heroBg(COL_MOSS, COL_PILL_STROKE, 4)
+                    ? heroBg(COL_MOSS, COL_PILL_STROKE, 10)
                     : isSelected
-                            ? heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 4)
-                            : heroBg(COL_PANEL, COL_MOSS_STROKE, 4));
+                            ? heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 10)
+                            : heroBg(COL_PANEL, COL_MOSS_STROKE, 10));
             row.setEnabled(!blocked);
             final String id = prof.id;
             row.setOnClickListener(v -> {
@@ -4052,7 +4484,7 @@ public class Launcher extends Activity {
         input.setTextColor(COL_TEXT);
         input.setHintTextColor(COL_MUTED);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        input.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        input.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 10));
         input.setPadding(dp(12), dp(8), dp(12), dp(8));
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -4612,13 +5044,7 @@ public class Launcher extends Activity {
         settingsRow1.setOrientation(LinearLayout.HORIZONTAL);
         settingsRow1.setPadding(0, dp(8), 0, 0);
         presetBtn = new Button(this);
-        presetBtn.setOnClickListener(v -> {
-            SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String cur = p.getString(PREF_PRESET, defaultPreset());
-            String next = "low".equals(cur) ? "balanced" : "balanced".equals(cur) ? "high" : "low";
-            p.edit().putString(PREF_PRESET, next).apply();
-            updateSettingButtons();
-        });
+        presetBtn.setOnClickListener(v -> showPresetDialog());
         resBtn = new Button(this);
         resBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -5115,394 +5541,75 @@ public class Launcher extends Activity {
         helpView.setPadding(0, dp(14), 0, 0);
         col.addView(helpView);
 
-        // ---- Model 2: Hero Banner (cinematic, single screen) ----
-        // The original column above (every setting button, ID and listener)
-        // becomes the Advanced Settings overlay unchanged; only Play,
-        // status, progress and Cancel are reparented onto the hero layer.
+        // ---- J/K/L shell (criar-modelos-jkl-fita.js) ----
+        // One rail (Inicio/Ajustes/Mods/Saves/Atualizacoes) stays
+        // on screen; the content host swaps J home, K settings
+        // tabs, Mods, Saves, Updates and L import. Every existing
+        // button object is reparented with its listener and
+        // preference untouched; only containers/styling are new.
+        // Proportions follow the 1280x720 boards: rail 272 wide,
+        // content from x310, hero 356 high, cards 196, tabs 62,
+        // rows 86 with a pill action on the right.
         ((ViewGroup) play.getParent()).removeView(play);
         ((ViewGroup) cancelBtn.getParent()).removeView(cancelBtn);
         col.removeView(status);
         col.removeView(bar);
+        col.removeView(title);
+        col.removeView(sub);
+        col.removeView(helpView);
 
-        FrameLayout root = new FrameLayout(this);
-        GradientDrawable heroGradient = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                new int[] { Color.rgb(24, 21, 12), Color.rgb(12, 11, 9), Color.rgb(5, 5, 4) });
-        root.setBackground(heroGradient);
-        // Slim procedural backdrop (owner order 2026-12-19: house
-        // photo/video looked too AI-generated). Thin dark gradient,
-        // subtle texture, one yellow accent; no image asset.
-        // heroBackground/videoBackground stay null (all uses are
-        // null-safe); music and UI animations are untouched.
-        root.addView(new SlimBackgroundView(this),
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-        View vignette = new View(this);
-        vignette.setBackground(new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[] { Color.argb(40, 0, 0, 0), Color.TRANSPARENT, Color.argb(215, 0, 0, 0) }));
-        root.addView(vignette, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // Figma 01: margin 72, pills h92 r46, dock h164 r38,
-        // cards h116 r26 (px/2.5 -> dp). Amber accent line on top.
-        View accentLine = new View(this);
-        accentLine.setBackgroundColor(Color.argb(230, 245, 197, 24));
-        root.addView(accentLine, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
-
-        // ---- Amarelo slim AAA home (01 - Inicio) ----
-        // Slim numbered side menu over the procedural backdrop
-        // (music untouched), content in the middle. Flow is
-        // impossible to miss:
-        // 1 SELECT GAME FILES (full yellow) > 2 COMPILE (outlined)
-        // > 3 START GAME (white). Every existing button/listener/
-        // pref is reused; only layout and styling are new.
-        View sideShade = new View(this);
-        sideShade.setBackground(new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[] { Color.argb(120, 5, 5, 4),
-                        Color.argb(70, 5, 5, 4),
-                        Color.argb(18, 5, 5, 4),
-                        Color.argb(0, 5, 5, 4) }));
-        root.addView(sideShade, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(hero, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // Slim numbered sidebar 01..08 (same nav as settings).
-        LinearLayout heroNav = new LinearLayout(this);
-        heroNav.setOrientation(LinearLayout.VERTICAL);
-        heroNav.setBackgroundColor(COL_SIDEBAR);
-        heroNav.setPadding(dp(14), dp(16), dp(10), dp(12));
-        hero.addView(heroNav, new LinearLayout.LayoutParams(
-                dp(138), ViewGroup.LayoutParams.MATCH_PARENT));
-        TextView brand = new TextView(this);
-        brand.setText("BIOHAZARD");
-        brand.setTextColor(COL_TEXT);
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        brand.setTypeface(Typeface.DEFAULT_BOLD);
-        brand.setLetterSpacing(0.02f);
-        heroNav.addView(brand);
-        TextView brandSub = new TextView(this);
-        brandSub.setText(twoLineText("7  ANDROID EDITION",
-                getString(R.string.hero_status_version,
-                        BuildConfig.VERSION_NAME),
-                10f, 10f, COL_AMBER_LIGHT, COL_MUTED));
-        heroNav.addView(brandSub);
-        View brandRule = new View(this);
-        brandRule.setBackgroundColor(COL_AMBER);
-        LinearLayout.LayoutParams brandRuleLp = new LinearLayout.LayoutParams(
-                dp(34), dp(2));
-        brandRuleLp.topMargin = dp(8);
-        brandRuleLp.bottomMargin = dp(12);
-        heroNav.addView(brandRule, brandRuleLp);
-        int[] navLabelRes = new int[] {
-                R.string.nav_home, R.string.settings_tab_graphics,
-                R.string.settings_tab_performance,
-                R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools,
-                R.string.settings_tab_cheats_mods, R.string.nav_quick };
-        for (int i = 0; i < navLabelRes.length; i++) {
-            final int navIdx = i;
-            Button nav = new Button(this);
-            styleNavButton(nav, i + 1, navLabelRes[i], i == 0);
-            nav.setOnClickListener(v -> {
-                if (navIdx == 0) return; // already home
-                selectSettingsTab(navIdx - 1);
-                setAdvancedPanelVisible(true);
-            });
-            LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
-            navLp.topMargin = dp(1);
-            heroNav.addView(nav, navLp);
-        }
-        View navSpacer = new View(this);
-        heroNav.addView(navSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
-        TextView navFoot = new TextView(this);
-        navFoot.setText(getString(R.string.hero_status_version,
-                BuildConfig.VERSION_NAME));
-        navFoot.setTextColor(COL_MUTED);
-        navFoot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        heroNav.addView(navFoot);
-
-        // Center content column; right spacer lets the house art show.
-        LinearLayout heroMain = new LinearLayout(this);
-        heroMain.setOrientation(LinearLayout.VERTICAL);
-        heroMain.setPadding(dp(20), dp(14), dp(14), dp(12));
-        hero.addView(heroMain, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 62f));
-        hero.addView(new View(this), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 30f));
-
-        LinearLayout headRow = new LinearLayout(this);
-        headRow.setOrientation(LinearLayout.HORIZONTAL);
-        headRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout headText = new LinearLayout(this);
-        headText.setOrientation(LinearLayout.VERTICAL);
-        TextView eyebrowHome = new TextView(this);
-        eyebrowHome.setText("01 — " + getString(R.string.nav_home)
-                .toUpperCase(Locale.ROOT));
-        eyebrowHome.setTextColor(COL_AMBER);
-        eyebrowHome.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        eyebrowHome.setTypeface(Typeface.DEFAULT_BOLD);
-        eyebrowHome.setLetterSpacing(0.08f);
-        headText.addView(eyebrowHome);
-        TextView homeTitle = new TextView(this);
-        homeTitle.setText(R.string.hero_home_title);
-        homeTitle.setTextColor(COL_TEXT);
-        homeTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 27);
-        homeTitle.setSingleLine(true);
-        homeTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headText.addView(homeTitle);
-        TextView homeSub = new TextView(this);
-        homeSub.setText(R.string.hero_home_sub);
-        homeSub.setTextColor(COL_MUTED);
-        homeSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        homeSub.setSingleLine(true);
-        homeSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headText.addView(homeSub);
-        headRow.addView(headText, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView flowPill = new TextView(this);
-        flowPill.setText(R.string.hero_flow);
-        flowPill.setTextColor(COL_AMBER_LIGHT);
-        flowPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        flowPill.setTypeface(Typeface.DEFAULT_BOLD);
-        flowPill.setSingleLine(true);
-        flowPill.setPadding(dp(14), dp(7), dp(14), dp(7));
-        flowPill.setBackground(heroBg(0xE62A2005, COL_PILL_STROKE, 6));
-        headRow.addView(flowPill);
-        heroMain.addView(headRow);
-        View headRule = new View(this);
-        headRule.setBackgroundColor(COL_AMBER);
-        LinearLayout.LayoutParams headRuleLp = new LinearLayout.LayoutParams(
-                dp(52), dp(2));
-        headRuleLp.topMargin = dp(6);
-        heroMain.addView(headRule, headRuleLp);
-
-        // Real status line: version / GPU / JIT cache / driver / log.
-        LinearLayout statusPill = new LinearLayout(this);
-        statusPill.setOrientation(LinearLayout.HORIZONTAL);
-        statusPill.setGravity(Gravity.CENTER_VERTICAL);
-        statusPill.setPadding(dp(10), dp(2), dp(4), dp(2));
-        statusPill.setBackground(heroBg(COL_PILL_GLASS, COL_MOSS_STROKE, 6));
-        statusPill.addView(heroPill(
-                getString(R.string.hero_status_version, BuildConfig.VERSION_NAME)));
-        statusPill.addView(heroDot());
-        heroGpuPill = heroPill(getString(R.string.hero_gpu_pill));
-        statusPill.addView(heroGpuPill);
-        statusPill.addView(heroDot());
-        heroCachePill = heroPill("");
-        heroCachePill.setTextColor(COL_AMBER_LIGHT);
-        statusPill.addView(heroCachePill);
-        statusPill.addView(heroDot());
-        heroDriverPill = heroPill("");
-        statusPill.addView(heroDriverPill, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Existing hero buttons, created once and reparented
+        // into their J/K/L homes below.
         heroExportBtn = new Button(this);
-        heroExportBtn.setText("↓");
-        heroExportBtn.setContentDescription(getString(R.string.hero_export_log));
+        heroExportBtn.setText(R.string.hero_export_log);
+        heroExportBtn.setContentDescription(
+                getString(R.string.hero_export_log));
         heroExportBtn.setOnClickListener(v -> exportRuntimeLog());
-        heroExportBtn.setTextColor(COL_AMBER_LIGHT);
-        heroExportBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        heroExportBtn.setAllCaps(false);
-        heroExportBtn.setBackgroundColor(Color.TRANSPARENT);
-        heroExportBtn.setPadding(dp(6), 0, dp(6), 0);
-        statusPill.addView(heroExportBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
-        LinearLayout.LayoutParams statusPillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
-        statusPillLp.topMargin = dp(8);
-        heroMain.addView(statusPill, statusPillLp);
-
-        status.setTextColor(COL_MUTED);
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        status.setSingleLine(true);
-        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        status.setPadding(dp(2), dp(4), dp(2), 0);
-        heroMain.addView(status, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
-        barLp.topMargin = dp(4);
-        heroMain.addView(bar, barLp);
-
-        // 1 - SELECT GAME FILES (full yellow) + ZIP pack beside it.
-        // Same pickers as Dados e cache (importBtn/packBtn there).
-        LinearLayout filesRow = new LinearLayout(this);
-        filesRow.setOrientation(LinearLayout.HORIZONTAL);
         heroFilesBtn = new Button(this);
-        heroFilesBtn.setText(twoLineText(
-                getString(R.string.hero_files),
-                getString(R.string.hero_files_sub),
-                17f, 10f, COL_INK, 0xFF4A3A05));
-        heroFilesBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heroFilesBtn.setPadding(dp(16), dp(4), dp(12), dp(4));
+        heroFilesBtn.setText(R.string.jkl_open);
         heroFilesBtn.setContentDescription(getString(R.string.hero_files));
         heroFilesBtn.setOnClickListener(v -> pickFolder());
         styleFilesButton(heroFilesBtn);
-        filesRow.addView(heroFilesBtn, new LinearLayout.LayoutParams(
-                0, dp(50), 3.2f));
-        heroPackBtn = new Button(this);
-        heroPackBtn.setText(twoLineText(
-                getString(R.string.hero_pack_zip),
-                getString(R.string.hero_pack_sub),
-                13f, 10f, COL_AMBER_LIGHT, COL_MUTED));
-        heroPackBtn.setGravity(Gravity.CENTER);
-        heroPackBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        heroPackBtn.setContentDescription(
-                getString(R.string.btn_import_pack));
-        heroPackBtn.setOnClickListener(v -> pickPack());
-        styleHeroButton(heroPackBtn, COL_CARD_GLASS, COL_PILL_STROKE);
-        heroPackBtn.setBackground(heroBg(COL_CARD_GLASS, COL_PILL_STROKE, 4));
-        LinearLayout.LayoutParams packLp = new LinearLayout.LayoutParams(
-                0, dp(50), 1f);
-        packLp.leftMargin = dp(8);
-        filesRow.addView(heroPackBtn, packLp);
-        LinearLayout.LayoutParams filesLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        filesLp.topMargin = dp(8);
-        heroMain.addView(filesRow, filesLp);
-
-        // 2 - COMPILE (outlined, toggle) + 3 - START GAME (white).
-        LinearLayout launchRow = new LinearLayout(this);
-        launchRow.setOrientation(LinearLayout.HORIZONTAL);
         launchWaitBtn = new Button(this);
         launchWaitBtn.setAllCaps(false);
         launchWaitBtn.setPadding(dp(14), dp(4), dp(10), dp(4));
         launchWaitBtn.setOnClickListener(v -> setLaunchMode(
                 !getSharedPreferences(PREFS, MODE_PRIVATE)
                         .getBoolean(PREF_JIT_PRECOMPILE_WAIT, false)));
-        launchRow.addView(launchWaitBtn,
-                new LinearLayout.LayoutParams(0, dp(50), 1f));
-        play.setText(twoLineText(getString(R.string.hero_play),
-                getString(R.string.hero_play_sub),
-                16f, 10f, COL_INK, 0xFF5A554A));
-        play.setContentDescription(getString(R.string.hero_play));
-        play.setTypeface(Typeface.DEFAULT_BOLD);
-        play.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        stylePlayButton(play);
-        play.setPadding(dp(14), dp(4), dp(10), dp(4));
-        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
-                0, dp(50), 1f);
-        playLp.leftMargin = dp(8);
-        launchRow.addView(play, playLp);
-        LinearLayout.LayoutParams launchLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        launchLp.topMargin = dp(8);
-        heroMain.addView(launchRow, launchLp);
-
-        // Jogar agora (clears the wait) + Cancel while busy.
-        LinearLayout nowRow = new LinearLayout(this);
-        nowRow.setOrientation(LinearLayout.HORIZONTAL);
         launchNowBtn = new Button(this);
         launchNowBtn.setAllCaps(false);
-        launchNowBtn.setPadding(dp(14), dp(2), dp(10), dp(2));
+        launchNowBtn.setPadding(dp(14), dp(4), dp(10), dp(4));
         launchNowBtn.setOnClickListener(v -> setLaunchMode(false));
-        nowRow.addView(launchNowBtn,
-                new LinearLayout.LayoutParams(0, dp(36), 1f));
-        cancelBtn.setVisibility(View.GONE);
-        styleHeroButton(cancelBtn, COL_CARD_GLASS, COL_PILL_STROKE);
-        cancelBtn.setBackground(heroBg(COL_CARD_GLASS, COL_PILL_STROKE, 4));
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
-        cancelLp.leftMargin = dp(8);
-        nowRow.addView(cancelBtn, cancelLp);
-        LinearLayout.LayoutParams nowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        nowLp.topMargin = dp(6);
-        heroMain.addView(nowRow, nowLp);
-
-        // Slim explained rows (scrolls on short screens; 1-2-3 above
-        // always stay visible). Profile / save / cache / music /
-        // GitHub / settings -- same objects and listeners as before.
-        ScrollView heroScroll = new ScrollView(this);
-        heroScroll.setFillViewport(true);
-        LinearLayout heroRows = new LinearLayout(this);
-        heroRows.setOrientation(LinearLayout.VERTICAL);
-        heroRows.setPadding(0, dp(8), 0, dp(4));
-        heroScroll.addView(heroRows);
-        heroMain.addView(heroScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
         heroProfileBtn = new Button(this);
         heroProfileBtn.setOnClickListener(v -> cycleHeroProfile());
-        styleHeroButton(heroProfileBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
-        heroProfileBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        styleHeroButton(heroProfileBtn, COL_PANEL, 0);
+        heroProfileBtn.setBackground(heroBg(COL_PANEL, 0, 11));
         heroProfileBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heroProfileBtn.setPadding(dp(14), dp(3), dp(12), dp(3));
-        heroRows.addView(heroProfileBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
-
         heroSaveProfileBtn = new Button(this);
         heroSaveProfileBtn.setAllCaps(false);
         heroSaveProfileBtn.setSingleLine(true);
         heroSaveProfileBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         heroSaveProfileBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         heroSaveProfileBtn.setPadding(dp(14), 0, dp(14), 0);
-        heroSaveProfileBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        heroSaveProfileBtn.setBackground(heroBg(COL_PANEL, 0, 11));
         heroSaveProfileBtn.setTextColor(COL_TEXT);
         heroSaveProfileBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        heroSaveProfileBtn.setOnClickListener(v -> {
-            selectSettingsTab(4);
-            setAdvancedPanelVisible(true);
-        });
-        LinearLayout.LayoutParams heroSaveLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-        heroSaveLp.topMargin = dp(6);
-        heroRows.addView(heroSaveProfileBtn, heroSaveLp);
-
-        LinearLayout cacheMusicRow = new LinearLayout(this);
-        cacheMusicRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroSaveProfileBtn.setOnClickListener(
+                v -> showScreen(SCREEN_SAVES));
         heroCacheBtn = new Button(this);
         heroCacheBtn.setOnClickListener(v -> {
-            if (jitPrecompileAllBtn != null) jitPrecompileAllBtn.performClick();
+            if (jitPrecompileAllBtn != null)
+                jitPrecompileAllBtn.performClick();
         });
-        styleHeroButton(heroCacheBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
-        heroCacheBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        styleHeroButton(heroCacheBtn, COL_PANEL, 0);
+        heroCacheBtn.setBackground(heroBg(COL_PANEL, 0, 11));
         heroCacheBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heroCacheBtn.setPadding(dp(14), dp(3), dp(10), dp(3));
-        cacheMusicRow.addView(heroCacheBtn,
-                new LinearLayout.LayoutParams(0, dp(42), 1f));
         heroMusicBtn = new Button(this);
         heroMusicBtn.setOnClickListener(v -> cycleMusicVolume());
-        styleHeroButton(heroMusicBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
-        heroMusicBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
+        styleHeroButton(heroMusicBtn, COL_PANEL, 0);
+        heroMusicBtn.setBackground(heroBg(COL_PANEL, 0, 11));
         heroMusicBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heroMusicBtn.setPadding(dp(14), dp(3), dp(10), dp(3));
-        LinearLayout.LayoutParams musicLp = new LinearLayout.LayoutParams(
-                0, dp(42), 1f);
-        musicLp.leftMargin = dp(8);
-        cacheMusicRow.addView(heroMusicBtn, musicLp);
-        LinearLayout.LayoutParams cacheMusicLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        cacheMusicLp.topMargin = dp(6);
-        heroRows.addView(cacheMusicRow, cacheMusicLp);
-
-        LinearLayout repoSettingsRow = new LinearLayout(this);
-        repoSettingsRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button repoBtn = new Button(this);
-        repoBtn.setAllCaps(false);
-        repoBtn.setSingleLine(true);
-        repoBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        repoBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        repoBtn.setPadding(dp(14), 0, dp(14), 0);
-        repoBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        repoBtn.setTextColor(COL_TEXT);
-        repoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        repoBtn = new Button(this);
         repoBtn.setText(R.string.btn_repo_github);
         repoBtn.setOnClickListener(v -> {
             try {
@@ -5510,462 +5617,783 @@ public class Launcher extends Activity {
                         "https://github.com/lucasfrasco104-rgb/Biohazard-7-Android")));
             } catch (Exception ignored) { }
         });
-        repoSettingsRow.addView(repoBtn,
-                new LinearLayout.LayoutParams(0, dp(34), 1.1f));
-        // In-app updater button in the same slim row as the repo
-        // and settings buttons (same card-glass style/height);
-        // 42 settings, background and music-only are untouched.
         updateBtn = new Button(this);
-        updateBtn.setAllCaps(false);
-        updateBtn.setSingleLine(true);
-        updateBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        updateBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        updateBtn.setPadding(dp(14), 0, dp(14), 0);
-        updateBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        updateBtn.setTextColor(COL_TEXT);
-        updateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         updateBtn.setText(R.string.btn_check_update);
         updateBtn.setOnClickListener(v -> onUpdateButtonTap());
-        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(
-                0, dp(34), 1.1f);
-        updateLp.leftMargin = dp(8);
-        repoSettingsRow.addView(updateBtn, updateLp);
         heroSettingsBtn = new Button(this);
-        heroSettingsBtn.setText(twoLineText("≡  "
-                        + getString(R.string.hero_advanced_settings),
-                getString(R.string.nav_home_sub),
-                12f, 9f, COL_AMBER_LIGHT, COL_MUTED));
-        heroSettingsBtn.setOnClickListener(v -> setAdvancedPanelVisible(
-                advancedPanel == null
-                        || advancedPanel.getVisibility() != View.VISIBLE));
-        styleHeroButton(heroSettingsBtn, COL_CARD_GLASS, COL_MOSS_STROKE);
-        heroSettingsBtn.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        heroSettingsBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        heroSettingsBtn.setPadding(dp(14), dp(2), dp(10), dp(2));
-        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
-                0, dp(34), 1f);
-        settingsLp.leftMargin = dp(8);
-        repoSettingsRow.addView(heroSettingsBtn, settingsLp);
-        LinearLayout.LayoutParams repoSettingsLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        repoSettingsLp.topMargin = dp(6);
-        heroRows.addView(repoSettingsRow, repoSettingsLp);
+        heroSettingsBtn.setText(R.string.jkl_adjust_performance);
+        heroSettingsBtn.setOnClickListener(v -> showSettingsTab(1));
+        stylePlayButton(heroSettingsBtn);
+        heroSettingsBtn.setGravity(Gravity.CENTER);
+        heroSettingsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        play.setText("\u25B6  " + getString(R.string.jkl_play));
+        play.setContentDescription(getString(R.string.hero_play));
+        stylePlayButton(play);
+        play.setGravity(Gravity.CENTER);
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        jklBackupBtn = new Button(this);
+        jklBackupBtn.setText(R.string.jkl_backup_save);
+        jklBackupBtn.setOnClickListener(v -> {
+            if (backupSavesBtn != null) backupSavesBtn.performClick();
+            else backupSaves();
+        });
+        styleHeroButton(jklBackupBtn, COL_PANEL, COL_LINE);
+        jklBackupBtn.setBackground(heroBg(COL_PANEL, COL_LINE, 10));
+        jklBackupBtn.setGravity(Gravity.CENTER);
+        jklBackupBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setVisibility(View.GONE);
+        styleJklPill(cancelBtn, false);
+        jklContinueBtn = new Button(this);
+        jklContinueBtn.setText(R.string.jkl_continue);
+        stylePlayButton(jklContinueBtn);
+        jklContinueBtn.setGravity(Gravity.CENTER);
+        jklContinueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        jklContinueBtn.setOnClickListener(v -> {
+            // Conforme o estado: sem jogo, CONTINUAR volta ao
+            // Inicio; com o jogo importado, entra no jogo.
+            if (Boolean.TRUE.equals(jklContinueBtn.getTag()))
+                startGame();
+            else
+                showScreen(SCREEN_HOME);
+        });
+        Button dataBtn = new Button(this);
+        dataBtn.setText(R.string.jkl_data_manage);
+        dataBtn.setOnClickListener(v -> showScreen(SCREEN_IMPORT));
+        styleJklPill(dataBtn, false);
+        dataBtn.setBackground(
+                heroBg(Color.TRANSPARENT, COL_AMBER2, 10));
 
-        // Live active-config summary from the real prefs.
-        heroConfigSummary = new TextView(this);
-        heroConfigSummary.setTextColor(COL_MUTED);
-        heroConfigSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        heroConfigSummary.setMaxLines(2);
-        heroConfigSummary.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        heroConfigSummary.setPadding(dp(2), dp(6), dp(2), 0);
-        heroRows.addView(heroConfigSummary, new LinearLayout.LayoutParams(
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(COL_CHARCOAL);
+        root.addView(new SlimBackgroundView(this),
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(shell, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Rail (model x42 w230, content from x310 of 1280).
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setPadding(dp(24), dp(18), dp(14), dp(14));
+        shell.addView(rail, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 272f));
+        LinearLayout brandRow = new LinearLayout(this);
+        brandRow.setOrientation(LinearLayout.HORIZONTAL);
+        brandRow.setGravity(Gravity.CENTER_VERTICAL);
+        View sun = new View(this);
+        sun.setBackground(circleBg(COL_AMBER, 0));
+        brandRow.addView(sun, new LinearLayout.LayoutParams(dp(13), dp(13)));
+        View brandLine = new View(this);
+        brandLine.setBackgroundColor(COL_AMBER2);
+        LinearLayout.LayoutParams brandLineLp =
+                new LinearLayout.LayoutParams(dp(26), dp(2));
+        brandLineLp.leftMargin = dp(8);
+        brandRow.addView(brandLine, brandLineLp);
+        rail.addView(brandRow);
+        TextView brand = jklText(0, 18, COL_TEXT, true);
+        brand.setText("Biohazard 7");
+        brand.setSingleLine(true);
+        brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        brand.setPadding(0, dp(8), 0, 0);
+        rail.addView(brand);
+        rail.addView(jklText(R.string.jkl_tape_sub, 10, COL_MUTED, false));
+        int[] railRes = new int[] { R.string.nav_home,
+                R.string.jkl_rail_settings, R.string.jkl_rail_mods,
+                R.string.jkl_rail_saves, R.string.jkl_rail_updates };
+        navBtns = new Button[railRes.length];
+        for (int i = 0; i < railRes.length; i++) {
+            final int navIdx = i;
+            Button nav = new Button(this);
+            styleRailButton(nav, railRes[i], i == 0);
+            // Rail index == screen index (Inicio..Atualizacoes).
+            nav.setOnClickListener(v -> showScreen(navIdx));
+            navBtns[i] = nav;
+            LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+            navLp.topMargin = dp(i == 0 ? 14 : 8);
+            rail.addView(nav, navLp);
+        }
+        rail.addView(new View(this),
+                new LinearLayout.LayoutParams(1, 0, 1f));
+        jklRailFoot = jklText(0, 10, COL_MUTED, false);
+        jklRailFoot.setSingleLine(true);
+        jklRailFoot.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        rail.addView(jklRailFoot);
+
+        // Content host + slim status strip (status/bar/cancel stay
+        // reachable on every screen, incl. during import/update).
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(22), dp(17), dp(24), dp(8));
+        shell.addView(content, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1008f));
+        FrameLayout screenHost = new FrameLayout(this);
+        content.addView(screenHost, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout strip = new LinearLayout(this);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setPadding(dp(2), dp(6), 0, 0);
+        status.setTextColor(COL_MUTED);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        status.setPadding(0, 0, 0, 0);
+        strip.addView(status, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                dp(110), dp(6));
+        barLp.leftMargin = dp(8);
+        strip.addView(bar, barLp);
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+        cancelLp.leftMargin = dp(8);
+        strip.addView(cancelBtn, cancelLp);
+        content.addView(strip, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        jklScreens = new View[6];
 
-        // ---- Settings sheet (amarelo slim AAA, areas 02..07) ----
-        // Every existing button object is reparented into a category
-        // page as a full-width list row: same fields, same listeners,
-        // same preference keys and values, same enable/disable logic
-        // (setBusy/updateSettingButtons/updateJitCacheButton). Only
-        // the container layout and row styling are new, so nothing
-        // about stored settings or behavior changes.
-        FrameLayout panel = new FrameLayout(this);
-        // Near-opaque across the whole sheet: the old gradient faded
-        // to alpha 45 on the right, so home-screen text bled through
-        // the settings content (friend's video: hero text visible
-        // behind the options). Content readability wins over the
-        // house-art show-through.
-        panel.setBackground(new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[] { Color.argb(255, 6, 6, 5),
-                        Color.argb(255, 6, 6, 5),
-                        Color.argb(252, 6, 6, 5),
-                        Color.argb(244, 6, 6, 5) }));
-        panel.setVisibility(View.GONE);
+        // ---- J: Inicio (hero 356 + cards 196) ----
+        LinearLayout home = new LinearLayout(this);
+        home.setOrientation(LinearLayout.VERTICAL);
+        screenHost.addView(home, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_HOME] = home;
+        LinearLayout heroCard = new LinearLayout(this);
+        heroCard.setOrientation(LinearLayout.VERTICAL);
+        heroCard.setPadding(dp(23), dp(14), dp(23), dp(14));
+        heroCard.setBackground(heroBg(COL_PANEL_ALT, 0, 12));
+        home.addView(heroCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 356f));
+        LinearLayout heroTop = new LinearLayout(this);
+        heroTop.setOrientation(LinearLayout.HORIZONTAL);
+        heroCard.addView(heroTop, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout heroTexts = new LinearLayout(this);
+        heroTexts.setOrientation(LinearLayout.VERTICAL);
+        heroTop.addView(heroTexts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.6f));
+        jklHeroEyebrow = jklText(0, 10, COL_AMBER, true);
+        jklHeroEyebrow.setSingleLine(true);
+        jklHeroEyebrow.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        heroTexts.addView(jklHeroEyebrow);
+        TextView heroTitle = jklText(0, 27, COL_TEXT, true);
+        heroTitle.setText("Resident Evil 7");
+        heroTitle.setSingleLine(true);
+        heroTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heroTitle.setPadding(0, dp(4), 0, 0);
+        heroTexts.addView(heroTitle);
+        jklHeroSub = jklText(R.string.jkl_hero_sub_import, 12,
+                COL_MUTED, false);
+        jklHeroSub.setMaxLines(2);
+        jklHeroSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        jklHeroSub.setPadding(0, dp(4), dp(8), 0);
+        heroTexts.addView(jklHeroSub);
+        View heroRule = new View(this);
+        heroRule.setBackgroundColor(COL_AMBER2);
+        LinearLayout.LayoutParams heroRuleLp =
+                new LinearLayout.LayoutParams(dp(64), dp(2));
+        heroRuleLp.topMargin = dp(10);
+        heroTexts.addView(heroRule, heroRuleLp);
+        // Board home: eyebrow, title, sub, amber rule, then the
+        // PLAY + Backup row. No GPU/cache/driver pill row.
+        LinearLayout.LayoutParams tapeLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f);
+        tapeLp.leftMargin = dp(8);
+        heroTop.addView(new VhsTapeView(this, false), tapeLp);
+        LinearLayout playRow = new LinearLayout(this);
+        playRow.setOrientation(LinearLayout.HORIZONTAL);
+        playRow.addView(play, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 560f));
+        LinearLayout.LayoutParams backupLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 262f);
+        backupLp.leftMargin = dp(14);
+        playRow.addView(jklBackupBtn, backupLp);
+        LinearLayout.LayoutParams playRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        playRowLp.topMargin = dp(10);
+        heroCard.addView(playRow, playRowLp);
 
-        LinearLayout sheet = new LinearLayout(this);
-        sheet.setOrientation(LinearLayout.HORIZONTAL);
-        panel.addView(sheet, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        View sheetAccent = new View(this);
-        sheetAccent.setBackgroundColor(Color.argb(230, 245, 197, 24));
-        panel.addView(sheetAccent, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
+        LinearLayout cards = new LinearLayout(this);
+        cards.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams cardsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 196f);
+        cardsLp.topMargin = dp(14);
+        home.addView(cards, cardsLp);
+        LinearLayout dataCard = new LinearLayout(this);
+        dataCard.setOrientation(LinearLayout.VERTICAL);
+        dataCard.setPadding(dp(18), dp(12), dp(18), dp(12));
+        dataCard.setBackground(heroBg(COL_PANEL, 0, 11));
+        cards.addView(dataCard, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        dataCard.addView(jklText(R.string.jkl_data_title, 15,
+                COL_TEXT, true));
+        jklDataSub = jklText(R.string.jkl_data_sub_missing, 11,
+                COL_MUTED, false);
+        jklDataSub.setPadding(0, dp(4), 0, 0);
+        dataCard.addView(jklDataSub);
+        dataCard.addView(new View(this),
+                new LinearLayout.LayoutParams(1, 0, 1f));
+        dataCard.addView(dataBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
+        LinearLayout driverCard = new LinearLayout(this);
+        driverCard.setOrientation(LinearLayout.VERTICAL);
+        driverCard.setPadding(dp(18), dp(12), dp(18), dp(12));
+        driverCard.setBackground(heroBg(COL_PANEL, 0, 11));
+        LinearLayout.LayoutParams driverCardLp =
+                new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        driverCardLp.leftMargin = dp(14);
+        cards.addView(driverCard, driverCardLp);
+        driverCard.addView(jklText(R.string.jkl_driver_preset_title,
+                15, COL_TEXT, true));
+        jklDriverSub = jklText(0, 11, COL_MUTED, false);
+        jklDriverSub.setSingleLine(true);
+        jklDriverSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        jklDriverSub.setPadding(0, dp(4), 0, 0);
+        driverCard.addView(jklDriverSub);
+        driverCard.addView(new View(this),
+                new LinearLayout.LayoutParams(1, 0, 1f));
+        driverCard.addView(heroSettingsBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
 
-        // Slim numbered sidebar, same width as the home nav.
-        LinearLayout sidebar = new LinearLayout(this);
-        sidebar.setOrientation(LinearLayout.VERTICAL);
-        sidebar.setBackgroundColor(COL_SIDEBAR);
-        sidebar.setPadding(dp(14), dp(16), dp(10), dp(12));
-        sheet.addView(sidebar, new LinearLayout.LayoutParams(
-                dp(138), ViewGroup.LayoutParams.MATCH_PARENT));
+        // ---- K: Ajustes (abas Controles/Graficos/Audio/Sistema) ----
+        LinearLayout settings = new LinearLayout(this);
+        settings.setOrientation(LinearLayout.VERTICAL);
+        settings.setVisibility(View.GONE);
+        screenHost.addView(settings, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_SETTINGS] = settings;
+        advancedPanel = settings;
+        int[] tabRes = new int[] { R.string.jkl_tab_controls,
+                R.string.settings_tab_graphics,
+                R.string.jkl_tab_audio, R.string.jkl_tab_system };
+        LinearLayout tabsRow = new LinearLayout(this);
+        tabsRow.setOrientation(LinearLayout.HORIZONTAL);
+        settingsTabBtns = new Button[tabRes.length];
+        for (int i = 0; i < tabRes.length; i++) {
+            final int tabIdx = i;
+            Button tab = new Button(this);
+            styleTabButton(tab, tabRes[i], i == 1, false);
+            tab.setOnClickListener(v -> showSettingsTab(tabIdx));
+            settingsTabBtns[i] = tab;
+            LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i > 0) tabLp.leftMargin = dp(10);
+            tabsRow.addView(tab, tabLp);
+        }
+        settings.addView(tabsRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout headerTexts = new LinearLayout(this);
+        headerTexts.setOrientation(LinearLayout.VERTICAL);
+        settingsHeaderTitle = jklText(0, 23, COL_TEXT, true);
+        settingsHeaderTitle.setSingleLine(true);
+        settingsHeaderTitle.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        headerTexts.addView(settingsHeaderTitle);
+        settingsHeaderSub = jklText(0, 11, COL_MUTED, false);
+        settingsHeaderSub.setSingleLine(true);
+        settingsHeaderSub.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        headerTexts.addView(settingsHeaderSub);
+        headerRow.addView(headerTexts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        headerRow.addView(new VhsTapeView(this, true),
+                new LinearLayout.LayoutParams(dp(96), dp(38)));
+        LinearLayout.LayoutParams headerRowLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerRowLp.topMargin = dp(12);
+        settings.addView(headerRow, headerRowLp);
+        FrameLayout pageHost = new FrameLayout(this);
+        LinearLayout.LayoutParams pageHostLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        pageHostLp.topMargin = dp(4);
+        settings.addView(pageHost, pageHostLp);
+        settingsPages = new View[tabRes.length];
+        LinearLayout[] tabPages = new LinearLayout[tabRes.length];
+        for (int i = 0; i < tabRes.length; i++) {
+            ScrollView pageScroll = new ScrollView(this);
+            pageScroll.setFillViewport(true);
+            LinearLayout page = new LinearLayout(this);
+            page.setOrientation(LinearLayout.VERTICAL);
+            page.setPadding(0, 0, 0, dp(8));
+            pageScroll.addView(page);
+            pageScroll.setVisibility(
+                    i == 1 ? View.VISIBLE : View.GONE);
+            pageHost.addView(pageScroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            settingsPages[i] = pageScroll;
+            tabPages[i] = page;
+        }
 
-        TextView eyebrow = new TextView(this);
-        eyebrow.setText(getString(R.string.hero_title));
-        eyebrow.setTextColor(COL_AMBER);
-        eyebrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        eyebrow.setTypeface(Typeface.DEFAULT_BOLD);
-        eyebrow.setLetterSpacing(0.08f);
-        eyebrow.setSingleLine(true);
-        eyebrow.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        sidebar.addView(eyebrow);
+        // ---- Rail screens: Mods / Saves / Atualizacoes ----
+        LinearLayout modsScreen = new LinearLayout(this);
+        modsScreen.setOrientation(LinearLayout.VERTICAL);
+        modsScreen.setVisibility(View.GONE);
+        screenHost.addView(modsScreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_MODS] = modsScreen;
+        modsScreen.addView(jklText(R.string.settings_tab_cheats_mods,
+                19, COL_TEXT, true));
+        modsScreen.addView(jklText(
+                R.string.settings_header_cheats_mods_sub, 11,
+                COL_MUTED, false));
+        ScrollView modsScroll = new ScrollView(this);
+        modsScroll.setFillViewport(true);
+        LinearLayout modsPage = new LinearLayout(this);
+        modsPage.setOrientation(LinearLayout.VERTICAL);
+        modsPage.setPadding(0, dp(4), 0, dp(8));
+        modsScroll.addView(modsPage);
+        modsScreen.addView(modsScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView settingsTitle = new TextView(this);
-        settingsTitle.setText("BIOHAZARD");
-        settingsTitle.setTextColor(COL_TEXT);
-        settingsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        settingsTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        settingsTitle.setPadding(0, dp(2), 0, dp(2));
-        sidebar.addView(settingsTitle);
-        TextView settingsBrandSub = new TextView(this);
-        settingsBrandSub.setText(twoLineText("7  ANDROID EDITION",
-                getString(R.string.settings_title),
-                10f, 10f, COL_AMBER_LIGHT, COL_MUTED));
-        sidebar.addView(settingsBrandSub);
-        View settingsRule = new View(this);
-        settingsRule.setBackgroundColor(COL_AMBER);
-        LinearLayout.LayoutParams settingsRuleLp =
-                new LinearLayout.LayoutParams(dp(34), dp(2));
-        settingsRuleLp.topMargin = dp(8);
-        settingsRuleLp.bottomMargin = dp(10);
-        sidebar.addView(settingsRule, settingsRuleLp);
+        LinearLayout savesScreen = new LinearLayout(this);
+        savesScreen.setOrientation(LinearLayout.VERTICAL);
+        savesScreen.setVisibility(View.GONE);
+        screenHost.addView(savesScreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_SAVES] = savesScreen;
+        savesScreen.addView(jklText(R.string.jkl_rail_saves, 19,
+                COL_TEXT, true));
+        savesScreen.addView(jklText(R.string.jkl_saves_sub, 11,
+                COL_MUTED, false));
+        ScrollView savesScroll = new ScrollView(this);
+        savesScroll.setFillViewport(true);
+        LinearLayout savesPage = new LinearLayout(this);
+        savesPage.setOrientation(LinearLayout.VERTICAL);
+        savesPage.setPadding(0, dp(4), 0, dp(8));
+        savesScroll.addView(savesPage);
+        savesScreen.addView(savesScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Profile card (display; tapping the dock profile or Reset
-        // Preset is what changes/applies a profile).
+        LinearLayout updatesScreen = new LinearLayout(this);
+        updatesScreen.setOrientation(LinearLayout.VERTICAL);
+        updatesScreen.setVisibility(View.GONE);
+        screenHost.addView(updatesScreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_UPDATES] = updatesScreen;
+        updatesScreen.addView(jklText(R.string.jkl_rail_updates, 19,
+                COL_TEXT, true));
+        updatesScreen.addView(jklText(R.string.jkl_updates_sub, 11,
+                COL_MUTED, false));
+        ScrollView updatesScroll = new ScrollView(this);
+        updatesScroll.setFillViewport(true);
+        LinearLayout updatesPage = new LinearLayout(this);
+        updatesPage.setOrientation(LinearLayout.VERTICAL);
+        updatesPage.setPadding(0, dp(4), 0, dp(8));
+        updatesScroll.addView(updatesPage);
+        updatesScreen.addView(updatesScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- L: Importar (abas com Controles creme, como no modelo) ----
+        LinearLayout importScreen = new LinearLayout(this);
+        importScreen.setOrientation(LinearLayout.VERTICAL);
+        importScreen.setVisibility(View.GONE);
+        screenHost.addView(importScreen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        jklScreens[SCREEN_IMPORT] = importScreen;
+        LinearLayout importTabs = new LinearLayout(this);
+        importTabs.setOrientation(LinearLayout.HORIZONTAL);
+        jklImportTabBtns = new Button[tabRes.length];
+        for (int i = 0; i < tabRes.length; i++) {
+            final int tabIdx = i;
+            Button tab = new Button(this);
+            styleTabButton(tab, tabRes[i], i == 0, true);
+            tab.setOnClickListener(v -> showSettingsTab(tabIdx));
+            jklImportTabBtns[i] = tab;
+            LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i > 0) tabLp.leftMargin = dp(10);
+            importTabs.addView(tab, tabLp);
+        }
+        importScreen.addView(importTabs, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+        TextView importTitle = jklText(R.string.jkl_import_title, 20,
+                COL_TEXT, true);
+        importTitle.setPadding(0, dp(14), 0, 0);
+        importScreen.addView(importTitle);
+        importScreen.addView(jklText(R.string.jkl_import_sub, 12,
+                COL_MUTED, false));
+        // Board card: only the "Escolher pasta" row with the Abrir
+        // pill. The data-pack (ZIP) import stays in Settings >
+        // Sistema (packBtn), unchanged.
+        LinearLayout folderCard = new LinearLayout(this);
+        folderCard.setOrientation(LinearLayout.VERTICAL);
+        folderCard.setBackground(heroBg(COL_PANEL, 0, 12));
+        LinearLayout folderRow = new LinearLayout(this);
+        folderRow.setOrientation(LinearLayout.HORIZONTAL);
+        folderRow.setGravity(Gravity.CENTER_VERTICAL);
+        folderRow.setPadding(dp(18), dp(10), dp(14), dp(10));
+        LinearLayout folderTexts = new LinearLayout(this);
+        folderTexts.setOrientation(LinearLayout.VERTICAL);
+        folderTexts.addView(jklText(R.string.jkl_import_folder, 15,
+                COL_TEXT, true));
+        TextView folderSub = jklText(R.string.jkl_import_folder_sub,
+                11, COL_MUTED, false);
+        folderSub.setPadding(0, dp(2), 0, 0);
+        folderTexts.addView(folderSub);
+        folderRow.addView(folderTexts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        folderRow.addView(heroFilesBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        folderCard.addView(folderRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(66)));
+        LinearLayout.LayoutParams folderLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        folderLp.topMargin = dp(14);
+        importScreen.addView(folderCard, folderLp);
+        jklImportNote = jklText(R.string.jkl_import_note, 11,
+                COL_CLAY, true);
+        jklImportNote.setPadding(0, dp(12), 0, 0);
+        importScreen.addView(jklImportNote);
+        LinearLayout importBottom = new LinearLayout(this);
+        importBottom.setOrientation(LinearLayout.HORIZONTAL);
+        importScreen.addView(importBottom, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        FrameLayout continueHost = new FrameLayout(this);
+        importBottom.addView(continueHost, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 340f));
+        FrameLayout.LayoutParams continueLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42),
+                Gravity.BOTTOM | Gravity.START);
+        continueLp.bottomMargin = dp(18);
+        continueHost.addView(jklContinueBtn, continueLp);
+        importBottom.addView(new VhsTapeView(this, false),
+                new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 588f));
+
+        // ---- Fill K tabs: every existing option, reparented ----
+        // Controles: driver import/remove, touch and language.
+        addJklSection(tabPages[0], R.string.nav_driver);
+        addSettingRow(tabPages[0], importDrvBtn,
+                R.string.caption_import_driver);
+        addSettingRow(tabPages[0], removeDrvBtn,
+                R.string.caption_remove_driver);
+        addJklSection(tabPages[0], R.string.jkl_tab_controls);
+        addSettingRow(tabPages[0], touchBtn, R.string.caption_touch);
+        addSettingRow(tabPages[0], languageBtn,
+                R.string.caption_language);
+        // Graficos (board 1000522791): only the four headline rows
+        // up top, in this order, then a discreet "Mais opcoes" line
+        // that opens the box holding every other option (nothing
+        // removed, everything still works).
+        addSettingRow(tabPages[1], drvBtn, R.string.caption_driver);
+        addSettingRow(tabPages[1], dxvkBtn, R.string.caption_dxvk);
+        addSettingRow(tabPages[1], presetBtn, R.string.caption_preset);
+        addSettingRow(tabPages[1], perfLogBtn,
+                R.string.caption_perf_log);
+        final LinearLayout moreBox = new LinearLayout(this);
+        moreBox.setOrientation(LinearLayout.VERTICAL);
+        moreBox.setVisibility(View.GONE);
+        final TextView moreToggle = jklText(0, 11, COL_AMBER, false);
+        moreToggle.setGravity(Gravity.START);
+        moreToggle.setText(getString(R.string.jkl_more_options)
+                + " \u25BE");
+        moreToggle.setPadding(dp(6), dp(10), dp(6), dp(2));
+        moreToggle.setClickable(true);
+        moreToggle.setOnClickListener(v -> {
+            boolean show = moreBox.getVisibility() != View.VISIBLE;
+            moreBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            moreToggle.setText(getString(R.string.jkl_more_options)
+                    + (show ? " \u25B4" : " \u25BE"));
+        });
+        tabPages[1].addView(moreToggle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Box: guide, profile card, Graficos and Desempenho sections
+        // with all their rows, and the live summary card.
+        TextView presetGuide = jklText(R.string.preset_guide, 11,
+                COL_MUTED, false);
+        presetGuide.setPadding(dp(14), dp(10), dp(14), dp(10));
+        presetGuide.setBackground(heroBg(COL_PANEL, 0, 11));
+        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        guideLp.topMargin = dp(7);
+        moreBox.addView(presetGuide, guideLp);
         LinearLayout profileCard = new LinearLayout(this);
         profileCard.setOrientation(LinearLayout.HORIZONTAL);
         profileCard.setGravity(Gravity.CENTER_VERTICAL);
         profileCard.setPadding(dp(12), dp(8), dp(12), dp(8));
-        profileCard.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 4));
+        profileCard.setBackground(heroBg(COL_PANEL, 0, 11));
         TextView profileCheck = new TextView(this);
-        profileCheck.setText("✓");
-        profileCheck.setTextColor(COL_AMBER_LIGHT);
+        profileCheck.setText("\u2713");
+        profileCheck.setTextColor(COL_INK);
         profileCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         profileCheck.setTypeface(Typeface.DEFAULT_BOLD);
         profileCheck.setGravity(Gravity.CENTER);
-        profileCheck.setBackground(heroBg(COL_MOSS, 0, 14));
-        profileCard.addView(profileCheck, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        profileCheck.setBackground(circleBg(COL_AMBER, 0));
+        profileCard.addView(profileCheck,
+                new LinearLayout.LayoutParams(dp(28), dp(28)));
         LinearLayout profileText = new LinearLayout(this);
         profileText.setOrientation(LinearLayout.VERTICAL);
         profileText.setPadding(dp(10), 0, 0, 0);
-        settingsProfileName = new TextView(this);
-        settingsProfileName.setTextColor(COL_TEXT);
-        settingsProfileName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        settingsProfileName.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsProfileName = jklText(0, 13, COL_TEXT, true);
         settingsProfileName.setSingleLine(true);
-        settingsProfileName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        settingsProfileName.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         profileText.addView(settingsProfileName);
-        settingsProfileSummary = new TextView(this);
-        settingsProfileSummary.setTextColor(COL_MUTED);
-        settingsProfileSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        settingsProfileSummary = jklText(0, 11, COL_MUTED, false);
         settingsProfileSummary.setSingleLine(true);
-        settingsProfileSummary.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        settingsProfileSummary.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         profileText.addView(settingsProfileSummary);
         profileCard.addView(profileText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sidebar.addView(profileCard);
-
-        // Areas 02..08 are pages 0..6; 01 Inicio is the home screen
-        // (nav row closes this panel). 08 Menu rapido explains every
-        // in-game quick-menu item; the real controls live in game.
-        settingsTabLabelRes = new int[] {
-                R.string.settings_tab_graphics,
-                R.string.settings_tab_performance,
-                R.string.settings_tab_driver,
-                R.string.settings_tab_data,
-                R.string.settings_tab_tools,
-                R.string.settings_tab_cheats_mods,
-                R.string.nav_quick };
-        settingsTabSubRes = new int[] {
-                R.string.settings_tab_graphics_sub,
-                R.string.settings_tab_performance_sub,
-                R.string.settings_tab_driver_sub,
-                R.string.settings_tab_data_sub,
-                R.string.settings_tab_tools_sub,
-                R.string.settings_tab_cheats_mods_sub,
-                R.string.nav_quick_sub };
-        settingsHeaderSubRes = new int[] {
-                R.string.settings_header_graphics_sub,
-                R.string.settings_header_performance_sub,
-                R.string.settings_header_driver_sub,
-                R.string.settings_header_data_sub,
-                R.string.settings_header_tools_sub,
-                R.string.settings_header_cheats_mods_sub,
-                R.string.settings_header_quick_sub };
-        int[] panelNavRes = new int[] {
-                R.string.nav_home, R.string.settings_tab_graphics,
-                R.string.settings_tab_performance,
-                R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools,
-                R.string.settings_tab_cheats_mods, R.string.nav_quick };
-        navBtns = new Button[panelNavRes.length];
-        settingsTabBtns = navBtns;
-        for (int i = 0; i < panelNavRes.length; i++) {
-            final int navIdx = i;
-            Button tab = new Button(this);
-            styleNavButton(tab, i + 1, panelNavRes[i], false);
-            tab.setOnClickListener(v -> {
-                if (navIdx == 0) {
-                    setAdvancedPanelVisible(false);
-                } else {
-                    selectSettingsTab(navIdx - 1);
-                }
-            });
-            navBtns[i] = tab;
-            LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
-            tabLp.topMargin = dp(1);
-            sidebar.addView(tab, tabLp);
-        }
-
-        View sidebarSpacer = new View(this);
-        sidebar.addView(sidebarSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
-
-        // Footer: game title + version line (creator brand removed per owner).
-        col.removeView(title);
-        col.removeView(sub);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        title.setTextColor(COL_MUTED);
-        title.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        sidebar.addView(title);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        sub.setTextColor(Color.rgb(150, 144, 128));
-        sub.setPadding(0, dp(2), 0, 0);
-        sidebar.addView(sub);
-
-        // Main column + right spacer for the house art.
-        LinearLayout main = new LinearLayout(this);
-        main.setOrientation(LinearLayout.VERTICAL);
-        main.setPadding(dp(20), dp(14), dp(14), dp(12));
-        sheet.addView(main, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 62f));
-        sheet.addView(new View(this), new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 30f));
-
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout headerText = new LinearLayout(this);
-        headerText.setOrientation(LinearLayout.VERTICAL);
-        settingsHeaderTitle = new TextView(this);
-        settingsHeaderTitle.setTextColor(COL_TEXT);
-        settingsHeaderTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        settingsHeaderTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        settingsHeaderTitle.setSingleLine(true);
-        headerText.addView(settingsHeaderTitle);
-        settingsHeaderSub = new TextView(this);
-        settingsHeaderSub.setTextColor(COL_MUTED);
-        settingsHeaderSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        settingsHeaderSub.setSingleLine(true);
-        settingsHeaderSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headerText.addView(settingsHeaderSub);
-        header.addView(headerText, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        settingsPresetPill = new TextView(this);
-        settingsPresetPill.setTextColor(COL_TEXT);
-        settingsPresetPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        settingsPresetPill.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsPresetPill = jklText(0, 11, COL_AMBER, true);
         settingsPresetPill.setSingleLine(true);
-        settingsPresetPill.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        settingsPresetPill.setPadding(dp(16), dp(7), dp(16), dp(7));
-        settingsPresetPill.setBackground(heroBg(0xE62A2005, COL_PILL_STROKE, 6));
-        header.addView(settingsPresetPill);
-        main.addView(header);
-
-        // Live active-configuration summary card, always visible
-        // above the tab pages. Compact by default (2 body lines):
-        // the full ~11-line body used to eat ~55% of the sheet
-        // height and crush the option pages into a thin strip.
-        // Tapping the card expands it (capped at 6 lines) and
-        // tapping again collapses it. Opaque fill so home-screen
-        // text cannot bleed through. Body text is filled by
-        // updateActiveConfigSummary() on every option change.
+        settingsPresetPill.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        settingsPresetPill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        settingsPresetPill.setBackground(
+                heroBg(Color.TRANSPARENT, COL_AMBER2, 20));
+        profileCard.addView(settingsPresetPill);
+        LinearLayout.LayoutParams profileCardLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        profileCardLp.topMargin = dp(7);
+        moreBox.addView(profileCard, profileCardLp);
+        LinearLayout.LayoutParams heroProfileLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        heroProfileLp.topMargin = dp(7);
+        moreBox.addView(heroProfileBtn, heroProfileLp);
+        addJklSection(moreBox, R.string.settings_tab_graphics);
+        addSettingRow(moreBox, resBtn, R.string.caption_res);
+        addSettingRow(moreBox, aspectBtn, R.string.caption_aspect);
+        addSettingRow(moreBox, interlacedBtn,
+                R.string.caption_interlaced);
+        addSettingRow(moreBox, fpsBtn, R.string.caption_fps);
+        addSettingRow(moreBox, frameQueueBtn,
+                R.string.caption_frame_queue);
+        addSettingRow(moreBox, tbdrSafeBtn,
+                R.string.caption_tbdr_safe);
+        addSettingRow(moreBox, asyncBtn, R.string.caption_async);
+        addSettingRow(moreBox, vramBtn, R.string.caption_vram);
+        ViewGroup maliParent = (ViewGroup) maliPresetBtn.getParent();
+        if (maliParent != null) maliParent.removeView(maliPresetBtn);
+        maliPresetBtn.setText(R.string.settings_reset_preset);
+        addSettingRow(moreBox, maliPresetBtn,
+                R.string.caption_reset_preset);
+        addJklSection(moreBox, R.string.settings_tab_performance);
+        addSettingRow(moreBox, cpuBtn, R.string.caption_cpu_cores);
+        addSettingRow(moreBox, testPresetBtn,
+                R.string.caption_test_preset);
+        addSettingRow(moreBox, shaderBtn,
+                R.string.caption_shader_threads);
+        addSettingRow(moreBox, shaderWarmupBtn,
+                R.string.caption_shader_warmup);
+        addSettingRow(moreBox, thermalBtn,
+                R.string.caption_thermal_adaptive);
+        addSettingRow(moreBox, topoAdaptBtn,
+                R.string.caption_topo_adapt);
+        addSettingRow(moreBox, turboBtn, R.string.caption_turbo);
+        addSettingRow(moreBox, gpuProfBtn,
+                R.string.caption_gpu_prof);
+        addSettingRow(moreBox, jitCompatBtn,
+                R.string.caption_jit_compat);
+        addSettingRow(moreBox, jitPrecompileBtn,
+                R.string.caption_jit_precompile);
+        addSettingRow(moreBox, jitPrecompileAllBtn,
+                R.string.caption_jit_precompile_all);
+        addSettingRow(moreBox, jitPrecompileWaitBtn,
+                R.string.caption_jit_precompile_wait);
+        addSettingRow(moreBox, tsoFastBtn,
+                R.string.caption_tso_fast);
+        addSettingRow(moreBox, workerYieldBtn,
+                R.string.caption_worker_yield);
+        addSettingRow(moreBox, resIdxFixBtn,
+                R.string.caption_res_idx_fix);
+        addSettingRow(moreBox, hudBtn, R.string.caption_fps_hud);
+        // Live active-config summary, compact until tapped.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
         summaryCard.setPadding(dp(14), dp(8), dp(14), dp(8));
-        summaryCard.setBackground(heroBg(COL_PANEL_ALT, COL_MOSS_STROKE, 4));
-        // Title + live note share one row: landscape height is
-        // scarce and the tab pages below need the room.
+        summaryCard.setBackground(heroBg(COL_PANEL, 0, 11));
         LinearLayout summaryHead = new LinearLayout(this);
         summaryHead.setOrientation(LinearLayout.HORIZONTAL);
         summaryHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView summaryTitle = new TextView(this);
-        summaryTitle.setText(R.string.settings_summary_title);
-        summaryTitle.setTextColor(COL_AMBER);
-        summaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        summaryTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView summaryTitle = jklText(
+                R.string.settings_summary_title, 11, COL_AMBER, true);
         summaryTitle.setLetterSpacing(0.08f);
         summaryTitle.setSingleLine(true);
         summaryTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         summaryHead.addView(summaryTitle);
-        TextView summaryNote = new TextView(this);
-        summaryNote.setText(R.string.settings_summary_note);
-        summaryNote.setTextColor(COL_MUTED);
-        summaryNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        TextView summaryNote = jklText(
+                R.string.settings_summary_note, 10, COL_MUTED, false);
         summaryNote.setSingleLine(true);
         summaryNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
         summaryNote.setPadding(dp(10), 0, 0, 0);
         summaryHead.addView(summaryNote, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView summaryChevron = new TextView(this);
-        summaryChevron.setText("\u25BE"); // expand/collapse affordance
-        summaryChevron.setTextColor(COL_AMBER);
-        summaryChevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        TextView summaryChevron = jklText(0, 13, COL_AMBER, false);
+        summaryChevron.setText("\u25BE");
         summaryChevron.setPadding(dp(8), 0, 0, 0);
         summaryHead.addView(summaryChevron);
         summaryCard.addView(summaryHead);
-        settingsSummaryBody = new TextView(this);
-        settingsSummaryBody.setTextColor(COL_TEXT);
-        settingsSummaryBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        settingsSummaryBody = jklText(0, 11, COL_TEXT, false);
         settingsSummaryBody.setLineSpacing(0f, 1.25f);
         settingsSummaryBody.setPadding(0, dp(3), 0, 0);
         settingsSummaryExpanded = false;
         settingsSummaryBody.setMaxLines(2);
-        settingsSummaryBody.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        settingsSummaryBody.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         summaryCard.addView(settingsSummaryBody);
         summaryCard.setClickable(true);
         summaryCard.setOnClickListener(v -> {
             settingsSummaryExpanded = !settingsSummaryExpanded;
-            settingsSummaryBody.setMaxLines(settingsSummaryExpanded ? 6 : 2);
-            settingsSummaryBody.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            summaryChevron.setText(settingsSummaryExpanded ? "\u25B4" : "\u25BE");
+            settingsSummaryBody.setMaxLines(
+                    settingsSummaryExpanded ? 6 : 2);
+            settingsSummaryBody.setEllipsize(
+                    android.text.TextUtils.TruncateAt.END);
+            summaryChevron.setText(
+                    settingsSummaryExpanded ? "\u25B4" : "\u25BE");
         });
         LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         summaryLp.topMargin = dp(10);
-        main.addView(summaryCard, summaryLp);
-
-        // One scrollable page per category; scroll position is kept
-        // per tab because each page is its own ScrollView.
-        FrameLayout pageHost = new FrameLayout(this);
-        LinearLayout.LayoutParams pageHostLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        pageHostLp.topMargin = dp(8);
-        main.addView(pageHost, pageHostLp);
-        settingsPages = new View[settingsTabLabelRes.length];
-        LinearLayout[] pages = new LinearLayout[settingsTabLabelRes.length];
-        for (int i = 0; i < settingsTabLabelRes.length; i++) {
-            ScrollView pageScroll = new ScrollView(this);
-            pageScroll.setFillViewport(true);
-            LinearLayout page = new LinearLayout(this);
-            page.setOrientation(LinearLayout.VERTICAL);
-            page.setPadding(0, dp(2), 0, dp(8));
-            pageScroll.addView(page);
-            // Only the first settings page starts visible; the
-            // others are GONE before entering the FrameLayout
-            // host, so pages can never stack ("tela atras da
-            // outra") even if selectSettingsTab runs late.
-            pageScroll.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
-            pageHost.addView(pageScroll, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT));
-            settingsPages[i] = pageScroll;
-            pages[i] = page;
-        }
-
-        // Graphics (maliPresetBtn lives in the action bar below as
-        // Reset Preset -- same object, same listener).
-        // Preset guide (1.0.0): which Mali level for which chip,
-        // honest about the single tested device.
-        TextView presetGuide = new TextView(this);
-        presetGuide.setText(R.string.preset_guide);
-        presetGuide.setTextColor(COL_MUTED);
-        presetGuide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        presetGuide.setPadding(dp(14), dp(10), dp(14), dp(10));
-        presetGuide.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+        moreBox.addView(summaryCard, summaryLp);
+        tabPages[1].addView(moreBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        guideLp.topMargin = dp(6);
-        guideLp.bottomMargin = dp(6);
-        pages[0].addView(presetGuide, guideLp);
-        addSettingRow(pages[0], presetBtn, R.string.caption_preset);
-        addSettingRow(pages[0], resBtn, R.string.caption_res);
-        addSettingRow(pages[0], aspectBtn, R.string.caption_aspect);
-        addSettingRow(pages[0], interlacedBtn, R.string.caption_interlaced);
-        addSettingRow(pages[0], fpsBtn, R.string.caption_fps);
-        addSettingRow(pages[0], frameQueueBtn, R.string.caption_frame_queue);
-        addSettingRow(pages[0], tbdrSafeBtn, R.string.caption_tbdr_safe);
-        addSettingRow(pages[0], dxvkBtn, R.string.caption_dxvk);
-        addSettingRow(pages[0], asyncBtn, R.string.caption_async);
-        addSettingRow(pages[0], vramBtn, R.string.caption_vram);
-        // Performance
-        addSettingRow(pages[1], cpuBtn, R.string.caption_cpu_cores);
-        addSettingRow(pages[1], testPresetBtn, R.string.caption_test_preset);
-        addSettingRow(pages[1], shaderBtn, R.string.caption_shader_threads);
-        addSettingRow(pages[1], shaderWarmupBtn, R.string.caption_shader_warmup);
-        addSettingRow(pages[1], thermalBtn, R.string.caption_thermal_adaptive);
-        addSettingRow(pages[1], topoAdaptBtn, R.string.caption_topo_adapt);
-        addSettingRow(pages[1], turboBtn, R.string.caption_turbo);
-        addSettingRow(pages[1], perfLogBtn, R.string.caption_perf_log);
-        addSettingRow(pages[1], gpuProfBtn, R.string.caption_gpu_prof);
-        addSettingRow(pages[1], jitCompatBtn, R.string.caption_jit_compat);
-        addSettingRow(pages[1], jitPrecompileBtn, R.string.caption_jit_precompile);
-        addSettingRow(pages[1], jitPrecompileAllBtn, R.string.caption_jit_precompile_all);
-        addSettingRow(pages[1], jitPrecompileWaitBtn, R.string.caption_jit_precompile_wait);
-        addSettingRow(pages[1], tsoFastBtn, R.string.caption_tso_fast);
-        addSettingRow(pages[1], workerYieldBtn, R.string.caption_worker_yield);
-        addSettingRow(pages[1], resIdxFixBtn, R.string.caption_res_idx_fix);
-        addSettingRow(pages[1], hudBtn, R.string.caption_fps_hud);
-        // Driver & controls
-        addSettingRow(pages[2], drvBtn, R.string.caption_driver);
-        addSettingRow(pages[2], importDrvBtn, R.string.caption_import_driver);
-        addSettingRow(pages[2], removeDrvBtn, R.string.caption_remove_driver);
-        addSettingRow(pages[2], touchBtn, R.string.caption_touch);
-        addSettingRow(pages[2], rumbleBtn, R.string.caption_rumble);
-        addSettingRow(pages[2], languageBtn, R.string.caption_language);
-        // Data & cache -- files button visible here too (same
-        // picker as home 1), every row explained.
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Audio: launcher music + vibration.
+        LinearLayout.LayoutParams heroMusicLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        heroMusicLp.topMargin = dp(7);
+        tabPages[2].addView(heroMusicBtn, heroMusicLp);
+        addSettingRow(tabPages[2], rumbleBtn, R.string.caption_rumble);
+        // Sistema: data/cache, launch mode, tools, quick menu.
+        addJklSection(tabPages[3], R.string.settings_tab_data);
         importBtn.setText(R.string.hero_files);
-        addSettingRow(pages[3], importBtn, R.string.caption_import_folder);
-        addSettingRow(pages[3], packBtn, R.string.caption_import_pack);
-        addSettingRow(pages[3], clearJitBtn, R.string.caption_clear_jit);
-        addSettingRow(pages[3], clearDxvkBtn, R.string.caption_clear_dxvk);
-        addSettingRow(pages[3], clearMesaBtn, R.string.caption_clear_mesa);
-        addSettingRow(pages[3], importCacheBtn, R.string.caption_import_cache);
-        addSettingRow(pages[3], downloadCacheBtn, R.string.caption_download_cache);
-        addSettingRow(pages[3], convertCutscenesBtn, R.string.caption_convert_cutscenes);
-        addSettingRow(pages[3], cancelCutscenesBtn, 0);
-        // Tools
-        addSettingRow(pages[4], copyLogBtn, R.string.caption_copy_log);
-        addSettingRow(pages[4], exportLogBtn, R.string.caption_export_log);
-        addSettingRow(pages[4], logTagsBtn, R.string.caption_log_tags);
-        addSettingRow(pages[4], summaryBtn, R.string.caption_session_summary);
-        addSettingRow(pages[4], backupSavesBtn, R.string.caption_backup_saves);
-        buildSaveProfilesSection(pages[4]);
-        addSettingRow(pages[4], diagZipBtn, R.string.caption_diagnostic);
-        // Cheats & Mods (page 5): experimental toggles, default
-        // OFF, honest warning first -- the effect is not proven
-        // yet (no verified memory profile; runtime writes=off).
-        TextView cheatsWarning = new TextView(this);
-        cheatsWarning.setText(R.string.cheats_warning);
-        cheatsWarning.setTextColor(COL_MUTED);
-        cheatsWarning.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        cheatsWarning.setPadding(dp(14), dp(10), dp(14), dp(10));
-        cheatsWarning.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        LinearLayout.LayoutParams cheatsWarnLp = new LinearLayout.LayoutParams(
+        addSettingRow(tabPages[3], importBtn,
+                R.string.caption_import_folder);
+        addSettingRow(tabPages[3], packBtn,
+                R.string.caption_import_pack);
+        addSettingRow(tabPages[3], clearJitBtn,
+                R.string.caption_clear_jit);
+        addSettingRow(tabPages[3], clearDxvkBtn,
+                R.string.caption_clear_dxvk);
+        addSettingRow(tabPages[3], clearMesaBtn,
+                R.string.caption_clear_mesa);
+        addSettingRow(tabPages[3], importCacheBtn,
+                R.string.caption_import_cache);
+        addSettingRow(tabPages[3], downloadCacheBtn,
+                R.string.caption_download_cache);
+        addSettingRow(tabPages[3], convertCutscenesBtn,
+                R.string.caption_convert_cutscenes);
+        addSettingRow(tabPages[3], cancelCutscenesBtn, 0);
+        LinearLayout.LayoutParams heroCacheLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        heroCacheLp.topMargin = dp(7);
+        tabPages[3].addView(heroCacheBtn, heroCacheLp);
+        addJklSection(tabPages[3], R.string.jkl_launch_mode);
+        LinearLayout launchRow = new LinearLayout(this);
+        launchRow.setOrientation(LinearLayout.HORIZONTAL);
+        launchRow.addView(launchWaitBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        LinearLayout.LayoutParams launchNowLp =
+                new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        launchNowLp.leftMargin = dp(8);
+        launchRow.addView(launchNowBtn, launchNowLp);
+        LinearLayout.LayoutParams launchRowLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        launchRowLp.topMargin = dp(7);
+        tabPages[3].addView(launchRow, launchRowLp);
+        addJklSection(tabPages[3], R.string.settings_tab_tools);
+        addSettingRow(tabPages[3], copyLogBtn,
+                R.string.caption_copy_log);
+        addSettingRow(tabPages[3], exportLogBtn,
+                R.string.caption_export_log);
+        addSettingRow(tabPages[3], heroExportBtn,
+                R.string.caption_export_log);
+        addSettingRow(tabPages[3], logTagsBtn,
+                R.string.caption_log_tags);
+        addSettingRow(tabPages[3], summaryBtn,
+                R.string.caption_session_summary);
+        addSettingRow(tabPages[3], diagZipBtn,
+                R.string.caption_diagnostic);
+        addJklSection(tabPages[3], R.string.nav_quick);
+        addInfoRow(tabPages[3], R.string.quick_touch, R.string.qcap_touch);
+        addInfoRow(tabPages[3], R.string.quick_hud, R.string.qcap_hud);
+        addInfoRow(tabPages[3], R.string.quick_pdata, R.string.qcap_pdata);
+        addInfoRow(tabPages[3], R.string.quick_fps_cap, R.string.qcap_fps);
+        addInfoRow(tabPages[3], R.string.quick_save_cache, R.string.qcap_savecache);
+        addInfoRow(tabPages[3], R.string.quick_export_log, R.string.qcap_export);
+        addInfoRow(tabPages[3], R.string.qm_capture_png, R.string.qcap_capture);
+        addInfoRow(tabPages[3], R.string.quick_edit_layout, R.string.qcap_edit);
+        addInfoRow(tabPages[3], R.string.quick_reset_layout, R.string.qcap_reset);
+        addInfoRow(tabPages[3], R.string.quick_opacity_label, R.string.qcap_opacity);
+        addInfoRow(tabPages[3], R.string.quick_scale_label, R.string.qcap_scale);
+        addInfoRow(tabPages[3], R.string.quick_sens_label, R.string.qcap_sens);
+        addInfoRow(tabPages[3], R.string.quick_rumble_label, R.string.qcap_rumble);
+        addInfoRow(tabPages[3], R.string.qm_cas, R.string.qcap_cas);
+        addInfoRow(tabPages[3], R.string.qm_telemetry, R.string.qcap_telemetry);
+        addInfoRow(tabPages[3], R.string.qm_memshed, R.string.qcap_memshed);
+        addInfoRow(tabPages[3], R.string.qm_backup_save, R.string.qcap_backup);
+        addInfoRow(tabPages[3], R.string.qm_tab_power, R.string.qcap_power);
+        addInfoRow(tabPages[3], R.string.quick_exit_to_launcher, R.string.qcap_exit);
+        addInfoRow(tabPages[3], R.string.quick_resume, R.string.qcap_resume);
+        helpView.setTextColor(COL_MUTED);
+        helpView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        cheatsWarnLp.topMargin = dp(6);
-        cheatsWarnLp.bottomMargin = dp(6);
-        pages[5].addView(cheatsWarning, cheatsWarnLp);
+        helpLp.topMargin = dp(12);
+        tabPages[3].addView(helpView, helpLp);
+
+        // Mods screen: cheats + .pak mods (existing objects).
+        TextView cheatsWarning = jklText(R.string.cheats_warning, 11,
+                COL_MUTED, false);
+        cheatsWarning.setPadding(dp(14), dp(10), dp(14), dp(10));
+        cheatsWarning.setBackground(heroBg(COL_PANEL, 0, 11));
+        LinearLayout.LayoutParams cheatsWarnLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        cheatsWarnLp.topMargin = dp(7);
+        modsPage.addView(cheatsWarning, cheatsWarnLp);
         cheatHealthBtn = makeCheatToggle(PREF_CHEAT_HEALTH);
         cheatAmmoBtn = makeCheatToggle(PREF_CHEAT_AMMO);
         cheatNoReloadBtn = makeCheatToggle(PREF_CHEAT_NO_RELOAD);
         cheatItemsBtn = makeCheatToggle(PREF_CHEAT_ITEMS);
         cheatHighDamageBtn = makeCheatToggle(PREF_CHEAT_HIGH_DAMAGE);
         cheatScanBtn = makeCheatToggle(PREF_CHEAT_SCAN);
-        addSettingRow(pages[5], cheatHealthBtn, R.string.caption_cheat_health);
-        addSettingRow(pages[5], cheatAmmoBtn, R.string.caption_cheat_ammo);
-        addSettingRow(pages[5], cheatNoReloadBtn, R.string.caption_cheat_no_reload);
-        addSettingRow(pages[5], cheatItemsBtn, R.string.caption_cheat_items);
-        addSettingRow(pages[5], cheatHighDamageBtn, R.string.caption_cheat_high_damage);
-        addSettingRow(pages[5], cheatScanBtn, R.string.caption_cheat_scan);
+        addSettingRow(modsPage, cheatHealthBtn,
+                R.string.caption_cheat_health);
+        addSettingRow(modsPage, cheatAmmoBtn,
+                R.string.caption_cheat_ammo);
+        addSettingRow(modsPage, cheatNoReloadBtn,
+                R.string.caption_cheat_no_reload);
+        addSettingRow(modsPage, cheatItemsBtn,
+                R.string.caption_cheat_items);
+        addSettingRow(modsPage, cheatHighDamageBtn,
+                R.string.caption_cheat_high_damage);
+        addSettingRow(modsPage, cheatScanBtn,
+                R.string.caption_cheat_scan);
         cheatsOffAllBtn = new Button(this);
         cheatsOffAllBtn.setText(R.string.btn_cheats_off_all);
         cheatsOffAllBtn.setOnClickListener(v -> {
@@ -5982,120 +6410,70 @@ public class Launcher extends Activity {
             Toast.makeText(this, R.string.status_cheats_off_all,
                     Toast.LENGTH_SHORT).show();
         });
-        addSettingRow(pages[5], cheatsOffAllBtn, R.string.caption_cheats_off_all);
-        // .pak mods: import into the overlay as the next patch,
-        // list what is installed, remove only what was imported here.
-        addInfoRow(pages[5], R.string.mods_title, R.string.caption_mods);
+        addSettingRow(modsPage, cheatsOffAllBtn,
+                R.string.caption_cheats_off_all);
+        addInfoRow(modsPage, R.string.mods_title, R.string.caption_mods);
         importModBtn = new Button(this);
         importModBtn.setText(R.string.btn_import_mod);
         importModBtn.setOnClickListener(v -> pickMod());
-        addSettingRow(pages[5], importModBtn, R.string.caption_import_mod);
-        TextView modsListTitle = new TextView(this);
-        modsListTitle.setText(R.string.mods_list_title);
-        modsListTitle.setTextColor(COL_AMBER);
-        modsListTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        modsListTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        addSettingRow(modsPage, importModBtn,
+                R.string.caption_import_mod);
+        TextView modsListTitle = jklText(R.string.mods_list_title, 11,
+                COL_AMBER, true);
         modsListTitle.setLetterSpacing(0.08f);
-        modsListTitle.setPadding(dp(12), dp(10), dp(12), dp(2));
-        pages[5].addView(modsListTitle);
-        modsListText = new TextView(this);
-        modsListText.setTextColor(COL_TEXT);
-        modsListText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        modsListText.setPadding(dp(12), dp(2), dp(12), dp(6));
-        pages[5].addView(modsListText);
+        modsListTitle.setPadding(dp(4), dp(12), dp(4), dp(2));
+        modsPage.addView(modsListTitle);
+        modsListText = jklText(0, 12, COL_TEXT, false);
+        modsListText.setPadding(dp(4), dp(2), dp(4), dp(6));
+        modsPage.addView(modsListText);
         removeModsBtn = new Button(this);
         removeModsBtn.setText(R.string.btn_remove_mods);
         removeModsBtn.setOnClickListener(v -> removeImportedMods());
-        addSettingRow(pages[5], removeModsBtn, R.string.caption_remove_mods);
+        addSettingRow(modsPage, removeModsBtn,
+                R.string.caption_remove_mods);
         refreshModsList();
-        // 08 Menu rapido: every in-game item, explained. Passive
-        // rows only -- the real controls are in PadView in game.
-        addInfoRow(pages[6], R.string.quick_touch, R.string.qcap_touch);
-        addInfoRow(pages[6], R.string.quick_hud, R.string.qcap_hud);
-        addInfoRow(pages[6], R.string.quick_pdata, R.string.qcap_pdata);
-        addInfoRow(pages[6], R.string.quick_fps_cap, R.string.qcap_fps);
-        addInfoRow(pages[6], R.string.quick_save_cache, R.string.qcap_savecache);
-        addInfoRow(pages[6], R.string.quick_export_log, R.string.qcap_export);
-        addInfoRow(pages[6], R.string.qm_capture_png, R.string.qcap_capture);
-        addInfoRow(pages[6], R.string.quick_edit_layout, R.string.qcap_edit);
-        addInfoRow(pages[6], R.string.quick_reset_layout, R.string.qcap_reset);
-        addInfoRow(pages[6], R.string.quick_opacity_label, R.string.qcap_opacity);
-        addInfoRow(pages[6], R.string.quick_scale_label, R.string.qcap_scale);
-        addInfoRow(pages[6], R.string.quick_sens_label, R.string.qcap_sens);
-        addInfoRow(pages[6], R.string.quick_rumble_label, R.string.qcap_rumble);
-        addInfoRow(pages[6], R.string.qm_cas, R.string.qcap_cas);
-        addInfoRow(pages[6], R.string.qm_telemetry, R.string.qcap_telemetry);
-        addInfoRow(pages[6], R.string.qm_memshed, R.string.qcap_memshed);
-        addInfoRow(pages[6], R.string.qm_backup_save, R.string.qcap_backup);
-        addInfoRow(pages[6], R.string.qm_tab_power, R.string.qcap_power);
-        addInfoRow(pages[6], R.string.quick_exit_to_launcher, R.string.qcap_exit);
-        addInfoRow(pages[6], R.string.quick_resume, R.string.qcap_resume);
-        col.removeView(helpView);
-        helpView.setTextColor(COL_MUTED);
-        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        helpLp.topMargin = dp(12);
-        pages[4].addView(helpView, helpLp);
 
-        // Action bar (Figma: h104 r28; buttons h72 r36 -> 29dp).
-        // Settings apply on tap in this app, so there is no pending
-        // state for a transactional Apply: the gradient button is
-        // Done (closes the sheet, same as back), and Reset Preset
-        // is the original Mali G99 preset button.
-        LinearLayout actionBar = new LinearLayout(this);
-        actionBar.setOrientation(LinearLayout.HORIZONTAL);
-        actionBar.setGravity(Gravity.CENTER_VERTICAL);
-        actionBar.setPadding(dp(16), dp(7), dp(10), dp(7));
-        actionBar.setBackground(heroBg(COL_CARD_GLASS, COL_MOSS_STROKE, 4));
-        TextView actionNote = new TextView(this);
-        actionNote.setText(getString(R.string.settings_action_note)
-                + " · " + getString(R.string.caption_reset_preset));
-        actionNote.setTextColor(COL_MUTED);
-        actionNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        actionNote.setMaxLines(2);
-        actionNote.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        actionBar.addView(actionNote, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ViewGroup maliParent = (ViewGroup) maliPresetBtn.getParent();
-        if (maliParent != null) maliParent.removeView(maliPresetBtn);
-        maliPresetBtn.setText(R.string.settings_reset_preset);
-        styleHeroButton(maliPresetBtn, COL_PANEL_ALT, COL_MOSS_STROKE);
-        maliPresetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        maliPresetBtn.setBackground(heroBg(COL_PANEL_ALT, COL_PILL_STROKE, 4));
-        maliPresetBtn.setPadding(dp(18), 0, dp(18), 0);
-        actionBar.addView(maliPresetBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
-        Button closePanelBtn = new Button(this);
-        closePanelBtn.setText(R.string.settings_done);
-        closePanelBtn.setOnClickListener(v -> setAdvancedPanelVisible(false));
-        closePanelBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        stylePlayButton(closePanelBtn);
-        closePanelBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        closePanelBtn.setPadding(dp(24), 0, dp(24), 0);
-        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-        doneLp.leftMargin = dp(10);
-        actionBar.addView(closePanelBtn, doneLp);
-        LinearLayout.LayoutParams actionBarLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actionBarLp.topMargin = dp(8);
-        main.addView(actionBar, actionBarLp);
+        // Saves screen: active profile, backup, profile manager.
+        LinearLayout.LayoutParams heroSaveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        heroSaveLp.topMargin = dp(7);
+        savesPage.addView(heroSaveProfileBtn, heroSaveLp);
+        addSettingRow(savesPage, backupSavesBtn,
+                R.string.caption_backup_saves);
+        buildSaveProfilesSection(savesPage);
 
-        selectSettingsTab(0);
-        advancedPanel = panel;
-        root.addView(panel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // Language change recreates the activity; reopen the
-        // settings sheet on the same tab so the tap feels like a
-        // live switch instead of kicking the user to the hero.
-        if (b != null && b.getBoolean(STATE_PANEL_OPEN, false)) {
-            selectSettingsTab(b.getInt(STATE_SETTINGS_TAB, 0));
-            advancedPanel.setVisibility(View.VISIBLE);
+        // Updates screen: version, updater, repo, config summary.
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTextColor(COL_TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setPadding(0, dp(7), 0, 0);
+        updatesPage.addView(title);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setTextColor(COL_MUTED);
+        sub.setPadding(0, dp(2), 0, dp(4));
+        updatesPage.addView(sub);
+        addSettingRow(updatesPage, updateBtn, 0);
+        addSettingRow(updatesPage, repoBtn, 0);
+        heroConfigSummary = jklText(0, 10, COL_MUTED, false);
+        heroConfigSummary.setMaxLines(4);
+        heroConfigSummary.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        heroConfigSummary.setPadding(dp(4), dp(12), dp(4), 0);
+        updatesPage.addView(heroConfigSummary);
+
+        selectSettingsTab(1);
+        // Language change recreates the activity; reopen the same
+        // screen/tab so the tap feels like a live switch. State
+        // from before J/K/L carries a legacy page index instead.
+        if (b != null && b.containsKey(STATE_SCREEN)) {
+            selectSettingsTab(b.getInt(STATE_SETTINGS_TAB, 1));
+            int screen = b.getInt(STATE_SCREEN, SCREEN_HOME);
+            showScreen(Math.max(0, Math.min(5, screen)));
+        } else if (b != null && b.getBoolean(STATE_PANEL_OPEN, false)) {
+            selectLegacyPage(b.getInt(STATE_SETTINGS_TAB, 0));
         } else {
-            // Home is the only screen at startup: the settings
-            // sheet starts GONE (never layered over the hero).
-            advancedPanel.setVisibility(View.GONE);
+            showScreen(SCREEN_HOME);
         }
 
         setContentView(root);
@@ -6151,106 +6529,89 @@ public class Launcher extends Activity {
         }, "shader-warmup").start();
     }
 
-    /** GameHub-style settings row: full-width card in the hero
-     *  palette, label left-aligned. Styling only -- the button, its
-     *  listener and its preference are the original ones. */
-    /** GameHub-style option row (Figma: h108 r24, step 122,
-     *  padding-x 36 -> 44dp, r10, gap 6, padding-x 14). Styling
-     *  only -- the button, its listener and its preference are the
-     *  original ones, reparented into the category page. */
+    /** K option row: P card (r18 model), sage/amber marker,
+     *  label+value and caption on the left, the existing button
+     *  reparented as the pill action on the right. Same button,
+     *  same listener, same preference; only layout is new. */
     private void addSettingRow(LinearLayout page, Button btn) {
         addSettingRow(page, btn, 0);
     }
 
-    /** Option row plus a practical one-line caption under it
-     *  (plain language: what it does and the trade-off). The
-     *  caption is a passive TextView -- not clickable, no
-     *  preference, no listener; the button keeps its original
-     *  listener and stored value. captionRes 0 = no caption
-     *  (action buttons in Data/Tools). */
-    private void addSettingRow(LinearLayout page, Button btn, int captionRes) {
+    private void addSettingRow(LinearLayout page, Button btn,
+                               int captionRes) {
         if (btn == null) return;
         ViewGroup parent = (ViewGroup) btn.getParent();
         if (parent != null) parent.removeView(btn);
         if (!settingRowBtns.contains(btn)) settingRowBtns.add(btn);
-        btn.setTextColor(COL_TEXT);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        btn.setAllCaps(false);
-        btn.setSingleLine(true);
-        btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        btn.setPadding(dp(12), dp(4), dp(12), dp(2));
-        btn.setBackgroundColor(Color.TRANSPARENT);
-        // Slim AAA row: yellow left bar, label/value, explanation
-        // under it, hairline below. No heavy card.
         LinearLayout rowBox = new LinearLayout(this);
         rowBox.setOrientation(LinearLayout.HORIZONTAL);
-        View barView = new View(this);
-        barView.setBackgroundColor(COL_AMBER);
-        rowBox.addView(barView, new LinearLayout.LayoutParams(
-                dp(3), ViewGroup.LayoutParams.MATCH_PARENT));
+        rowBox.setGravity(Gravity.CENTER_VERTICAL);
+        rowBox.setPadding(dp(16), dp(8), dp(12), dp(8));
+        rowBox.setBackground(heroBg(COL_PANEL, 0, 11));
+        View marker = new View(this);
+        marker.setBackground(circleBg(COL_SAGE, 0));
+        LinearLayout.LayoutParams markerLp =
+                new LinearLayout.LayoutParams(dp(7), dp(7));
+        markerLp.rightMargin = dp(12);
+        rowBox.addView(marker, markerLp);
         LinearLayout rowText = new LinearLayout(this);
         rowText.setOrientation(LinearLayout.VERTICAL);
-        rowText.addView(btn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+        TextView label = jklText(0, 13, COL_TEXT, true);
+        label.setMaxLines(2);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        rowText.addView(label);
+        TextView caption = null;
         if (captionRes != 0) {
-            TextView caption = new TextView(this);
-            caption.setText(captionRes);
-            caption.setTextColor(COL_MUTED);
-            caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            caption.setPadding(dp(12), 0, dp(12), dp(5));
-            rowText.addView(caption, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            caption = jklText(captionRes, 10, COL_MUTED, false);
+            caption.setPadding(0, dp(2), dp(8), 0);
+            rowText.addView(caption);
         }
-        View hairline = new View(this);
-        hairline.setBackgroundColor(Color.argb(70, 245, 233, 200));
-        rowText.addView(hairline, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         rowBox.addView(rowText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        styleJklPill(btn, false);
+        rowBox.addView(btn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
         settingRowContainers.put(btn, rowBox);
+        jklRowLabels.put(btn, label);
+        jklRowMarkers.put(btn, marker);
+        jklRowTexts.put(btn, rowText);
+        if (caption != null) jklRowCaptions.put(btn, caption);
         rowBox.setVisibility(btn.getVisibility());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(5);
+        lp.topMargin = dp(7);
         page.addView(rowBox, lp);
+        restyleSettingRows();
     }
 
-    /** Passive explained row (08 Menu rapido in the launcher): the
-     *  real control is in game; this only says what it does. */
-    private void addInfoRow(LinearLayout page, int labelRes, int captionRes) {
+    /** Passive explained row (quick menu in Sistema): the real
+     *  control is in game; this only says what it does. */
+    private void addInfoRow(LinearLayout page, int labelRes,
+                            int captionRes) {
         LinearLayout rowBox = new LinearLayout(this);
         rowBox.setOrientation(LinearLayout.HORIZONTAL);
-        View barView = new View(this);
-        barView.setBackgroundColor(COL_AMBER);
-        rowBox.addView(barView, new LinearLayout.LayoutParams(
-                dp(3), ViewGroup.LayoutParams.MATCH_PARENT));
+        rowBox.setGravity(Gravity.CENTER_VERTICAL);
+        rowBox.setPadding(dp(16), dp(8), dp(12), dp(8));
+        rowBox.setBackground(heroBg(COL_PANEL, 0, 11));
+        View marker = new View(this);
+        marker.setBackground(circleBg(COL_SAGE, 0));
+        LinearLayout.LayoutParams markerLp =
+                new LinearLayout.LayoutParams(dp(7), dp(7));
+        markerLp.rightMargin = dp(12);
+        rowBox.addView(marker, markerLp);
         LinearLayout rowText = new LinearLayout(this);
         rowText.setOrientation(LinearLayout.VERTICAL);
-        TextView label = new TextView(this);
-        label.setText(labelRes);
-        label.setTextColor(COL_TEXT);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        label.setPadding(dp(12), dp(4), dp(12), 0);
-        rowText.addView(label);
-        TextView caption = new TextView(this);
-        caption.setText(captionRes);
-        caption.setTextColor(COL_MUTED);
-        caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        caption.setPadding(dp(12), 0, dp(12), dp(5));
+        rowText.addView(jklText(labelRes, 13, COL_TEXT, true));
+        TextView caption = jklText(captionRes, 10, COL_MUTED, false);
+        caption.setPadding(0, dp(2), dp(8), 0);
         rowText.addView(caption);
-        View hairline = new View(this);
-        hairline.setBackgroundColor(Color.argb(70, 245, 233, 200));
-        rowText.addView(hairline, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         rowBox.addView(rowText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(5);
+        lp.topMargin = dp(7);
         page.addView(rowBox, lp);
     }
 
@@ -6402,34 +6763,46 @@ public class Launcher extends Activity {
         refreshModsList();
     }
 
+    /** K tabs: 0 Controles, 1 Graficos, 2 Audio, 3 Sistema.
+     *  Legacy page indices from before J/K/L (0 graphics,
+     *  1 performance, 2 driver, 3 data, 4 tools, 5 cheats,
+     *  6 quick) are mapped by selectLegacyPage below; this
+     *  method only ever receives a tab index. */
     private void selectSettingsTab(int idx) {
-        // Page visibility must not depend on the sidebar buttons
-        // existing yet: an early return here once left every
-        // page VISIBLE stacked in the FrameLayout host.
         if (settingsPages == null) return;
         idx = Math.max(0, Math.min(settingsPages.length - 1, idx));
         selectedSettingsTab = idx;
         for (int i = 0; i < settingsPages.length; i++) {
-            settingsPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            settingsPages[i].setVisibility(
+                    i == idx ? View.VISIBLE : View.GONE);
         }
-        int[] panelNavRes = new int[] {
-                R.string.nav_home, R.string.settings_tab_graphics,
+        int[] tabRes = new int[] { R.string.jkl_tab_controls,
+                R.string.settings_tab_graphics,
+                R.string.jkl_tab_audio, R.string.jkl_tab_system };
+        for (int i = 0; settingsTabBtns != null
+                && i < settingsTabBtns.length && i < tabRes.length; i++) {
+            styleTabButton(settingsTabBtns[i], tabRes[i],
+                    i == idx, false);
+        }
+        int[] titleRes = new int[] { R.string.settings_tab_driver,
                 R.string.settings_tab_performance,
-                R.string.nav_driver, R.string.settings_tab_data,
-                R.string.settings_tab_tools,
-                R.string.settings_tab_cheats_mods, R.string.nav_quick };
-        for (int i = 0; navBtns != null && i < navBtns.length && i < panelNavRes.length; i++) {
-            // Page idx is area idx+2, so nav row idx+1 is selected;
-            // 01 Inicio is never selected inside the panel.
-            styleNavButton(navBtns[i], i + 1, panelNavRes[i], i == idx + 1);
-        }
-        if (settingsHeaderTitle != null) {
-            settingsHeaderTitle.setText(getString(settingsTabLabelRes[idx]));
-        }
-        if (settingsHeaderSub != null) {
-            settingsHeaderSub.setText(settingsHeaderSubRes[idx]);
-            settingsHeaderSub.setSingleLine(false);
-            settingsHeaderSub.setMaxLines(2);
+                R.string.jkl_tab_audio, R.string.jkl_tab_system };
+        int[] subRes = new int[] { R.string.jkl_controls_sub,
+                R.string.jkl_perf_sub, R.string.jkl_audio_sub,
+                R.string.jkl_system_sub };
+        if (settingsHeaderTitle != null)
+            settingsHeaderTitle.setText(titleRes[idx]);
+        if (settingsHeaderSub != null)
+            settingsHeaderSub.setText(subRes[idx]);
+    }
+
+    /** Pre-J/K/L page index -> new home for that page. */
+    private void selectLegacyPage(int page) {
+        switch (page) {
+            case 2: showSettingsTab(0); break;
+            case 3: case 4: case 6: showSettingsTab(3); break;
+            case 5: showScreen(SCREEN_MODS); break;
+            default: showSettingsTab(1); break;
         }
     }
 
@@ -6438,9 +6811,8 @@ public class Launcher extends Activity {
      * the settings sheet first; only with it closed does back
      * leave the Launcher. */
     private void handleBack() {
-        if (advancedPanel != null
-                && advancedPanel.getVisibility() == View.VISIBLE) {
-            setAdvancedPanelVisible(false);
+        if (currentScreen != SCREEN_HOME) {
+            showScreen(SCREEN_HOME);
             return;
         }
         finish();
@@ -6452,6 +6824,7 @@ public class Launcher extends Activity {
 
     private static final String STATE_PANEL_OPEN = "state_panel_open";
     private static final String STATE_SETTINGS_TAB = "state_settings_tab";
+    private static final String STATE_SCREEN = "state_screen";
 
     @Override protected void onNewIntent(Intent intent) {
         Intent normalized = normalizeIntent(intent);
@@ -6474,6 +6847,7 @@ public class Launcher extends Activity {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_PANEL_OPEN, isPanelOpen());
         outState.putInt(STATE_SETTINGS_TAB, selectedSettingsTab);
+        outState.putInt(STATE_SCREEN, currentScreen);
     }
 
     @Override protected void onDestroy() {
@@ -6502,8 +6876,7 @@ public class Launcher extends Activity {
     }
 
     private boolean isPanelOpen() {
-        return advancedPanel != null
-                && advancedPanel.getVisibility() == View.VISIBLE;
+        return currentScreen != SCREEN_HOME;
     }
 
     /** Photo backdrop animates only when it is actually the
@@ -6517,22 +6890,16 @@ public class Launcher extends Activity {
                 || (videoBackground != null && videoBackground.isCovering()));
     }
 
-    /** Shows/hides the settings panel and pauses the backdrop
-     *  video and photo animation while it is covered (no point
-     *  burning Mali cycles on what nobody can see). Ambient
-     *  music keeps playing in the settings sheet too -- it only
-     *  stops on pause and before the game launches. */
+    /** Legacy entry point kept for existing callers: the
+     *  settings sheet is now the K screen in the shell. */
     private void setAdvancedPanelVisible(boolean visible) {
-        if (advancedPanel != null) {
-            advancedPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
-        }
+        if (visible) showScreen(SCREEN_SETTINGS);
+        else showScreen(SCREEN_HOME);
         if (videoBackground != null) {
             videoBackground.setWanted(!visible && launcherResumed
                     && !launchingGame);
         }
         updateHeroAnimation();
-        // Ambient piano/wind is continuous across hero and
-        // settings; opening/closing the sheet never stops it.
         if (launcherResumed && !launchingGame) {
             startAmbientAudio();
         }
@@ -6725,27 +7092,36 @@ public class Launcher extends Activity {
                 saveDir(this).getAbsolutePath(),
                 userDir(this).getAbsolutePath(),
                 backupDir(this).getAbsolutePath()));
+        // updateJklState() runs at the END of every refresh()
+        // exit path below, never here: it reads play.isEnabled()
+        // to gate CONTINUAR, so calling it before refresh()
+        // settles Play would sync the J/L state from the stale
+        // pre-refresh enablement.
         if (cutsceneConverting) {
             // Never re-enable Play or overwrite the converting
             // status on resume/recreation mid-conversion; also
             // keeps a found pack from unpacking over the encoder.
             // The finish callback refreshes again when done.
             showCutsceneConvertingUi();
+            updateJklState();
             return;
         }
         if (cacheImporting) {
             play.setEnabled(false);
+            updateJklState();
             return;
         }
         if (saveProfileBusy || !saveProfileReady) {
             play.setEnabled(false);
             status.setText(R.string.save_profile_loading);
+            updateJklState();
             return;
         }
         if (saveProfileBlocking) {
             play.setEnabled(false);
             status.setText(getString(R.string.save_profile_failed,
                     saveProfileError != null ? saveProfileError : "?"));
+            updateJklState();
             return;
         }
 
@@ -6756,7 +7132,14 @@ public class Launcher extends Activity {
         File pack = ok ? null : GameImporter.findPack(packSearch);
         // updateBusy owns status/bar/cancelBtn; the pack is
         // picked up by a later refresh once the update ends.
-        if (pack != null && importer == null && !updateBusy) { unpack(pack, pack::delete); return; }
+        if (pack != null && importer == null && !updateBusy) {
+            unpack(pack, pack::delete);
+            // After unpack(): importer is now assigned, so the
+            // busy gate in updateJklState sees the running import
+            // (setBusy(true) inside unpack ran before that).
+            updateJklState();
+            return;
+        }
         // Degraded (state null, no journal) still plays: the live
         // saves were never touched by the failed adoption/migration.
         play.setEnabled(ok && !saveProfileBusy && !manualBackupRunning
@@ -6770,6 +7153,7 @@ public class Launcher extends Activity {
         } else {
             status.setText(R.string.status_no_data);
         }
+        updateJklState();
     }
 
     // ------------------------------------------------ in-app updater
@@ -6915,6 +7299,7 @@ public class Launcher extends Activity {
                     if (updateBtn != null) updateBtn.setText(getString(
                             R.string.btn_update_available,
                             result.latest.versionName));
+                    restyleSettingRows();
                     setUpdateStatus(getString(
                             R.string.status_update_available,
                             result.latest.versionName));
@@ -6922,6 +7307,7 @@ public class Launcher extends Activity {
                     pendingUpdate = null;
                     if (updateBtn != null)
                         updateBtn.setText(R.string.btn_check_update);
+                    restyleSettingRows();
                     if (manual) setUpdateStatus(getString(
                             R.string.status_update_up_to_date,
                             BuildConfig.VERSION_NAME));
@@ -7025,6 +7411,7 @@ public class Launcher extends Activity {
                 pendingUpdate = null;
                 if (updateBtn != null)
                     updateBtn.setText(R.string.btn_check_update);
+                restyleSettingRows();
                 finishUpdateUi();
                 setUpdateStatus(getString(
                         R.string.status_update_installed));
@@ -7043,6 +7430,7 @@ public class Launcher extends Activity {
                     pendingUpdate = null;
                     if (updateBtn != null)
                         updateBtn.setText(R.string.btn_check_update);
+                    restyleSettingRows();
                 }
                 finishUpdateUi();
                 // Stashed when paused (e.g. PLAY cancelled the
@@ -7125,7 +7513,6 @@ public class Launcher extends Activity {
         importBtn.setEnabled(!busy && !updateBusy);
         packBtn.setEnabled(!busy && !updateBusy);
         if (heroFilesBtn != null) heroFilesBtn.setEnabled(!busy && !updateBusy);
-        if (heroPackBtn != null) heroPackBtn.setEnabled(!busy && !updateBusy);
         if (importDrvBtn != null)
             importDrvBtn.setEnabled(!busy && !updateBusy);
         if (importCacheBtn != null)
@@ -7161,6 +7548,7 @@ public class Launcher extends Activity {
         bar.setVisibility(busy || updateInstallPhase
                 ? View.VISIBLE : View.GONE);
         updateSaveProfileUi();
+        updateJklState();
     }
 
     private void unpack(File pack, Runnable afterwards) {

@@ -139,6 +139,8 @@ int hp_waitmap_snapshot(hp_waitmap_t *out)
     out->yield_paused = 3000;
     out->yield_yielded = 1000;
     out->yield_napped = 10;
+    out->yield_futex_slept = 20;
+    out->yield_futex_yielded = 500;
     return 1;
 }
 void hp_memmap_totals(hp_memmap_t *out)

@@ -245,6 +245,22 @@ impl JitEngine {
         self.find_or_compile(target, slot)
     }
 
+    /// 10112+: lookup with the caller's already-resolved ThreadL1
+    /// (HP_JIT_L1_ONCE=1; no second l1_for/pthread_getspecific).
+    #[inline(always)]
+    pub(crate) unsafe fn nt_fast_lookup_at(
+        &self,
+        target: u64,
+        l1: *mut crate::arena::ThreadL1,
+        slot: *mut *mut core::ffi::c_void,
+    ) -> Option<(SeNtFn64, bool)> {
+        if let Some(hit) = self.nt_table.get_tagged_at(target, l1) {
+            return Some(hit);
+        }
+        // Slow path (compile): keep the original slot semantics so a
+        // post-compile hit lands in the same L1 the next lookup reads.
+        self.find_or_compile(target, slot)
+    }
     fn find_or_compile(
         &self,
         target: u64,
@@ -635,6 +651,23 @@ pub(crate) fn nt_fast_lookup_global(
     engine().nt_fast_lookup(entry, slot)
 }
 
+/// 10112+: lookup using the caller's ThreadL1 (HP_JIT_L1_ONCE=1).
+#[inline(always)]
+pub(crate) unsafe fn nt_fast_lookup_global_at(
+    entry: u64,
+    l1: *mut crate::arena::ThreadL1,
+    slot: *mut *mut core::ffi::c_void,
+) -> Option<(SeNtFn64, bool)> {
+    engine().nt_fast_lookup_at(entry, l1, slot)
+}
+/// 10112+: true when HP_JIT_L1_ONCE=1 is on and the direct-link site
+/// cache is off. The combined flag lives in arena::l1_once_active
+/// (single OnceLock, one load per call).
+#[inline(always)]
+pub(crate) fn l1_once_active() -> bool {
+    // Single OnceLock load (arena::l1_once_active combines both flags).
+    crate::arena::l1_once_active()
+}
 /// 10105: slot pointer for a SeCpu (null cpu = TLS fallback).
 #[inline(always)]
 pub(crate) unsafe fn l1_slot(c: *mut SeCpu) -> *mut *mut core::ffi::c_void {
@@ -873,8 +906,17 @@ pub unsafe extern "C" fn w64_jit_call(c: *mut SeCpu, mut target: u64) -> i32 {
         return SE_TARGET;
     }
     let eng = engine();
+    // 10112+: with HP_JIT_L1_ONCE=1 the ThreadL1 is resolved once for the
+    // whole entry loop (tail hops included) instead of once per hop.
+    let l1_once = l1_once_active();
+    let l1 = if l1_once { crate::arena::l1_for(l1_slot(c)) } else { core::ptr::null_mut() };
     loop {
-        let Some((func, has_eh)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
+        let hit = if l1_once {
+            eng.nt_fast_lookup_at(target, l1, l1_slot(c))
+        } else {
+            eng.nt_fast_lookup(target, l1_slot(c))
+        };
+        let Some((func, has_eh)) = hit else {
             if let Some(disp) = (*c).dispatch {
                 return disp(c, target);
             }
@@ -898,7 +940,14 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
         return SE_TARGET;
     }
     let eng = engine();
-    let Some((func, _)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
+    let l1_once = l1_once_active();
+    let l1 = if l1_once { crate::arena::l1_for(l1_slot(c)) } else { core::ptr::null_mut() };
+    let first = if l1_once {
+        eng.nt_fast_lookup_at(target, l1, l1_slot(c))
+    } else {
+        eng.nt_fast_lookup(target, l1_slot(c))
+    };
+    let Some((func, _)) = first else {
         (*c).rip = target;
         (*c).error = SE_TARGET;
         return SE_TARGET;
@@ -906,7 +955,12 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
     let mut rc = func(c);
     while rc == SE_TAIL_PENDING && (*c).error == SE_OK {
         target = (*c).rip;
-        let Some((f2, eh2)) = eng.nt_fast_lookup(target, l1_slot(c)) else {
+        let next = if l1_once {
+            eng.nt_fast_lookup_at(target, l1, l1_slot(c))
+        } else {
+            eng.nt_fast_lookup(target, l1_slot(c))
+        };
+        let Some((f2, eh2)) = next else {
             if let Some(disp) = (*c).dispatch {
                 return disp(c, target);
             }
@@ -946,6 +1000,34 @@ pub extern "C" fn w64_jit_deep_stats(out: *mut u64) {
     ];
     unsafe {
         core::ptr::copy_nonoverlapping(vals.as_ptr(), out, vals.len());
+    }
+}
+
+/// Compile-time PAUSE telemetry for `[sys]` without changing the 9-element ABI
+/// of `w64_jit_deep_stats`. Writes lowered PAUSE site count and the subset
+/// whose `fence()` (`DMB ISH`) was skipped under `HP_JIT_PAUSE=nop`.
+#[no_mangle]
+pub extern "C" fn w64_jit_pause_stats(sites_out: *mut u64, skipped_out: *mut u64) {
+    let (sites, skipped) = lower::pause_stats();
+    if !sites_out.is_null() {
+        unsafe { *sites_out = sites; }
+    }
+    if !skipped_out.is_null() {
+        unsafe { *skipped_out = skipped; }
+    }
+}
+
+/// Compile-time TSO RMW alignment telemetry for `[sys]` without changing the
+/// 9-element ABI of `w64_jit_deep_stats`. Writes emitted alignment branches
+/// and the subset of non-LOCK RMW sites merged under `HP_JIT_TSO_RMW=merge`.
+#[no_mangle]
+pub extern "C" fn w64_jit_tso_align_stats(align_br_out: *mut u64, rmw_merged_out: *mut u64) {
+    let (align_br, rmw_merged) = lower::tso_align_stats();
+    if !align_br_out.is_null() {
+        unsafe { *align_br_out = align_br; }
+    }
+    if !rmw_merged_out.is_null() {
+        unsafe { *rmw_merged_out = rmw_merged; }
     }
 }
 

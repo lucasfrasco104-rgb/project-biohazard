@@ -54,7 +54,7 @@ pub struct SeReturnPrediction64 {
     pub host_continuation: Option<SeReturnContinuation64>,
 }
 
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct SeCpu {
     pub r: [u64; 16],
     pub rip: u64,
@@ -88,9 +88,15 @@ pub struct SeCpu {
     /// 10105: dispatcher ThreadL1 pointer owned by this SeCpu's
     /// thread (arena.rs). Appended last: every pre-existing offset
     /// and the re2jit-v8 code cache are unchanged. Null = not yet
-    /// allocated (10106: opt-in HP_JIT_L1_SECPU=1 only;
+    /// allocated (10106: opt-in HP_JIT_L1_SECPU=1, or =2 with the 64-byte aligned SeCpu;
     /// unset/0 = TLS L1, the 10104 default).
     pub l1_cache: *mut c_void,
+    /// 10112+: 64-byte align/pad of SeCpu so a thread's `l1_cache` slot
+    /// (offset 6704) never shares a cache line with the next thread's
+    /// SeCpu.r[0..] (written on every guest instruction). Appended last:
+    /// every pre-existing field offset is unchanged and generated code
+    /// (which embeds offsets only, never sizeof) stays valid.
+    pub _pad_l1: [u8; 72],
 }
 
 #[repr(C)]
@@ -125,7 +131,8 @@ const _: () = {
     assert!(core::mem::size_of::<SeRegion>() == 32);
     assert!(core::mem::size_of::<SeReturnPrediction64>() == 24);
     assert!(core::mem::size_of::<SeImportEntry64>() == 24);
-    assert!(core::mem::size_of::<SeCpu>() == 6712);
+    assert!(core::mem::size_of::<SeCpu>() == 6784);
+    assert!(core::mem::align_of::<SeCpu>() == 64);
     assert!(core::mem::offset_of!(SeCpu, l1_cache) == 6704);
     assert!(core::mem::offset_of!(SeCpu, r) == 0);
     assert!(core::mem::offset_of!(SeCpu, rip) == 128);

@@ -59,6 +59,10 @@ extern "C" {
 #define HP_WY_YIELD_LIMIT 32u
 /* Bounded nap replacing that yield: 100 us. */
 #define HP_WY_SLEEP_NS 100000ull
+/* HP_YIELD_FUTEX=1 (opt-in, default OFF): bounded FUTEX_WAIT_PRIVATE
+ * replacing the would-be sched_yield of a tight poll burst. 200 us
+ * cap (the reviewer's limit; never longer than one wave12 burst). */
+#define HP_YF_TIMEOUT_NS 200000ull
 /* Same burst gate as HP_W12_YIELD_BURST_GAP_MS (hp_wave12.h):
  * would-be yields further apart than this are isolated, not a
  * poll loop. Duplicated so this header stays standalone for the
@@ -94,6 +98,25 @@ static inline hp_wy_action_t hp_wy_decide_at(hp_wy_t *w, uint64_t now_ms)
         return HP_WY_SLEEP;
     }
     return HP_WY_YIELD;
+}
+
+/* Tight-burst gate for HP_YIELD_FUTEX=1 (pure: no clock, no
+ * syscall, no atomics -- the caller owns the env gate and the futex
+ * wait). Returns 1 when this would-be sched_yield arrives within
+ * HP_WY_GAP_MS of the previous one (a tight poll burst, the only
+ * case where the caller waits on the futex word instead of
+ * sched_yield); the first call, an isolated yield (gap > 2 ms) and
+ * a backwards clock return 0 and reset. Every call records now_ms
+ * as the new reference. */
+typedef struct {
+    uint64_t last_ms; /* tick ms of previous would-be yield, 0 = none */
+} hp_yf_t;
+static inline int hp_yf_tight_at(hp_yf_t *f, uint64_t now_ms)
+{
+    int tight = f->last_ms && now_ms >= f->last_ms &&
+                now_ms - f->last_ms <= HP_WY_GAP_MS;
+    f->last_ms = now_ms;
+    return tight;
 }
 
 #ifdef __cplusplus

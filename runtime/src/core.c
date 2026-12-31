@@ -98,15 +98,19 @@ static int log_fd(void)
  * it never skips a sink either. */
 static int g_log_earlyout = -1;
 static const char *g_logfile_path;   /* cached positive W64_LOGFILE */
-static __thread char g_log_buf_tls[2048];
-static __thread int g_log_depth;
+/* One TLS block for the logger (buffer + depth): on Android (-fPIC) each
+ * separate __thread variable costs its own TLSDESC resolver call. */
+static __thread struct {
+    char buf[2048];
+    int depth;
+} log_tls;
 
 void w64_log(const char *fmt, ...)
 {
     if (g_log_earlyout < 0) g_log_earlyout = hp_w7_env_on("HP_LOG_EARLYOUT");
     char stack_buf[2048];
-    char *buf = (g_log_earlyout && g_log_depth == 0) ? g_log_buf_tls : stack_buf;
-    g_log_depth++;
+    char *buf = (g_log_earlyout && log_tls.depth == 0) ? log_tls.buf : stack_buf;
+    log_tls.depth++;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, 2048, fmt, ap);
@@ -154,7 +158,7 @@ void w64_log(const char *fmt, ...)
         }
         pthread_mutex_unlock(&g_log_mu);
         __atomic_fetch_add(&g_lock_log_lines, 1, __ATOMIC_RELAXED);
-        g_log_depth--;
+        log_tls.depth--;
         return;
     }
     char line[2048 + 32];
@@ -170,7 +174,7 @@ void w64_log(const char *fmt, ...)
     if (fd >= 0) log_write_all(fd, line, line_len);
     __atomic_fetch_add(&g_lock_log_lines, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_lock_log_bytes, line_len, __ATOMIC_RELAXED);
-    g_log_depth--;
+    log_tls.depth--;
 }
 
 /* Wave7 item 6: the one shared aux-concurrency gate (logic in hp_wave7.h).
@@ -1124,9 +1128,16 @@ const char *w64_hostfn_name(uint64_t va)
     return i < g_nslots ? g_slots[i].name : NULL;
 }
 
-static __thread uint64_t t_cur_slot;
+/* Per-thread dispatch state in one TLS block (one TLSDESC resolver instead
+ * of three per dispatch on Android). */
+typedef struct treg_s treg_t;
+static __thread struct {
+    uint64_t cur_slot;
+    treg_t *reg;
+    CPU *cpu;
+} core_tls;
 /* thread registry for the watchdog (W64_WATCH=<seconds>) */
-typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked;
+struct treg_s { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked;
                  pthread_t host_thread; long host_tid; int is_main;
                  /* Guest-sampler signal accounting (opt-in sampler;
                   * counted under g_slot_mu in signal_all, snapshot+
@@ -1135,10 +1146,9 @@ typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; vola
                   * idle (and by which import). Zero cost in effect
                   * when the sampler never signals. */
                  uint64_t gs_signaled, gs_skipped_idle;
-                 const char *gs_idle_import; } treg_t;
+                 const char *gs_idle_import; };
 static treg_t g_threads[256];
 static int g_nthreads, g_live_threads;
-static __thread treg_t *t_reg;
 /* Guest sampler (hp_guest_sample.c, HP_GUEST_SAMPLE=1 opt-in): the
  * next w64_thread_attach is the guest main thread (set by
  * w64_run_entry); its host tid lets the signal handler tag
@@ -1146,18 +1156,18 @@ static __thread treg_t *t_reg;
 static atomic_int g_next_attach_is_main;
 static atomic_long g_main_host_tid;
 long w64_guest_sample_main_tid(void) { return atomic_load_explicit(&g_main_host_tid, memory_order_relaxed); }
-const char *w64_current_hostfn(void) { return g_slots[t_cur_slot].name ? g_slots[t_cur_slot].name : "?"; }
-void w64_reset_prof_slot(void) { if (t_reg) t_reg->slot = -1; t_cur_slot = 0; }
+const char *w64_current_hostfn(void) { return g_slots[core_tls.cur_slot].name ? g_slots[core_tls.cur_slot].name : "?"; }
+void w64_reset_prof_slot(void) { if (core_tls.reg) core_tls.reg->slot = -1; core_tls.cur_slot = 0; }
 /* Not implemented: by default log it (once per import) and return 0 like a failed call, so a
  * bring-up run shows every missing function it reaches; W64_HARD_IMPORTS=1 stops instead. */
 static void unimpl_import(CPU *c)
 {
-    slot_t *s = &g_slots[t_cur_slot];
+    slot_t *s = &g_slots[core_tls.cur_slot];
     static int hard = -1;
     if (hard < 0) hard = getenv("W64_HARD_IMPORTS") != NULL;
     if (hard) w64_fatal(c, "unimplemented import %s!%s", s->dll ? s->dll : "?", s->name ? s->name : "?");
     static uint8_t seen[W64_SENT_SLOTS];
-    if (!seen[t_cur_slot]) { seen[t_cur_slot] = 1; w64_log("[missing] %s!%s", s->dll ? s->dll : "?", s->name ? s->name : "?"); }
+    if (!seen[core_tls.cur_slot]) { seen[core_tls.cur_slot] = 1; w64_log("[missing] %s!%s", s->dll ? s->dll : "?", s->name ? s->name : "?"); }
     c->rax = 0;
     c->rip = pop64(c);
 }
@@ -1243,10 +1253,10 @@ static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
 static void w64_park(void)
 {
     pthread_mutex_lock(&g_susp_mu);
-    t_reg->parked = 1;
+    core_tls.reg->parked = 1;
     pthread_cond_broadcast(&g_susp_cv);
-    while (t_reg->suspend) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
-    t_reg->parked = 0;
+    while (core_tls.reg->suspend) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
+    core_tls.reg->parked = 0;
     pthread_mutex_unlock(&g_susp_mu);
 }
 static treg_t *treg_of(uint64_t tid)
@@ -1259,7 +1269,7 @@ int w64_thread_suspend(uint64_t tid)            /* previous suspend count, -1 if
 {
     treg_t *t = treg_of(tid);
     if (!t) return -1;
-    if (t == t_reg) { w64_log("[thread] SuspendThread on itself ignored"); return 0; }
+    if (t == core_tls.reg) { w64_log("[thread] SuspendThread on itself ignored"); return 0; }
     pthread_mutex_lock(&g_susp_mu);
     int prev = t->suspend++;
     uint64_t t0 = w64_now_ns(), warned = 0;
@@ -1301,13 +1311,13 @@ void dispatch(CPU *c, uint64_t target)
             if (g_slot_calls) __atomic_fetch_add(&g_slot_calls[i], 1, __ATOMIC_RELAXED);
         }
         W64_LOG_IF(w64_trace, "[imp] %s", s->name);   /* wave7 item 5: args unevaluated when off */
-        t_cur_slot = i;
+        core_tls.cur_slot = i;
         if (!s->fn) { unimpl_import(c); return; }
-        if (t_reg) {
-            int64_t sv = t_reg->slot;
-            if (t_reg->suspend) w64_park();
-            t_reg->slot = (int64_t)i; s->fn(c); t_reg->slot = sv;
-            if (t_reg->suspend) w64_park();
+        if (core_tls.reg) {
+            int64_t sv = core_tls.reg->slot;
+            if (core_tls.reg->suspend) w64_park();
+            core_tls.reg->slot = (int64_t)i; s->fn(c); core_tls.reg->slot = sv;
+            if (core_tls.reg->suspend) w64_park();
         } else s->fn(c);
         return;
     }
@@ -1316,12 +1326,12 @@ void dispatch(CPU *c, uint64_t target)
     if (w64_native_code(target)) {
         static uint32_t ncslot = (uint32_t)-1;
         if (ncslot == (uint32_t)-1) ncslot = w64_import_slot("native", "COM method");
-        t_cur_slot = ncslot;
-        if (t_reg) {
-            int64_t sv = t_reg->slot;
-            if (t_reg->suspend) w64_park();
-            t_reg->slot = (int64_t)ncslot; w64_native_call(c, target); t_reg->slot = sv;
-            if (t_reg->suspend) w64_park();
+        core_tls.cur_slot = ncslot;
+        if (core_tls.reg) {
+            int64_t sv = core_tls.reg->slot;
+            if (core_tls.reg->suspend) w64_park();
+            core_tls.reg->slot = (int64_t)ncslot; w64_native_call(c, target); core_tls.reg->slot = sv;
+            if (core_tls.reg->suspend) w64_park();
         } else w64_native_call(c, target);
         return;
     }
@@ -1455,7 +1465,6 @@ void w64_lock_stats(uint64_t out[4])
 
 /* ------------------------------------------------------------------ TEB / TLS */
 static uint8_t *g_peb;
-static __thread CPU *t_cpu;
 static atomic_uint g_next_tid = 0x1000;
 __thread uint64_t w64_preset_tid;
 uint64_t w64_alloc_tid(void) { return atomic_fetch_add(&g_next_tid, 4); }
@@ -1485,20 +1494,20 @@ void w64_thread_attach(CPU *c)
     memset(c, 0, sizeof *c);
     c->rsp = hi - 0x100;
     c->mxcsr = 0x1F80;
-    t_cpu = c;
+    core_tls.cpu = c;
     pthread_mutex_lock(&g_slot_mu);
-    t_reg = NULL;
-    for (int i = 0; i < g_nthreads && !t_reg; i++) if (!g_threads[i].c) t_reg = &g_threads[i];   /* entry of an exited thread */
-    if (!t_reg && g_nthreads < 256) t_reg = &g_threads[g_nthreads++];
-    if (t_reg) {
-        t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid;
-        t_reg->gs_signaled = 0; t_reg->gs_skipped_idle = 0;
-        t_reg->gs_idle_import = NULL; /* recycled entry: fresh counts */
-        t_reg->host_thread = pthread_self();
-        t_reg->host_tid = (long)syscall(SYS_gettid);
-        t_reg->is_main = atomic_exchange_explicit(&g_next_attach_is_main, 0, memory_order_relaxed);
-        if (t_reg->is_main)
-            atomic_store_explicit(&g_main_host_tid, t_reg->host_tid, memory_order_relaxed);
+    core_tls.reg = NULL;
+    for (int i = 0; i < g_nthreads && !core_tls.reg; i++) if (!g_threads[i].c) core_tls.reg = &g_threads[i];   /* entry of an exited thread */
+    if (!core_tls.reg && g_nthreads < 256) core_tls.reg = &g_threads[g_nthreads++];
+    if (core_tls.reg) {
+        core_tls.reg->c = c; core_tls.reg->teb = teb; core_tls.reg->slot = -1; core_tls.reg->tid = tid;
+        core_tls.reg->gs_signaled = 0; core_tls.reg->gs_skipped_idle = 0;
+        core_tls.reg->gs_idle_import = NULL; /* recycled entry: fresh counts */
+        core_tls.reg->host_thread = pthread_self();
+        core_tls.reg->host_tid = (long)syscall(SYS_gettid);
+        core_tls.reg->is_main = atomic_exchange_explicit(&g_next_attach_is_main, 0, memory_order_relaxed);
+        if (core_tls.reg->is_main)
+            atomic_store_explicit(&g_main_host_tid, core_tls.reg->host_tid, memory_order_relaxed);
     }
     g_live_threads++;
     pthread_mutex_unlock(&g_slot_mu);
@@ -1519,12 +1528,12 @@ void w64_thread_attach(CPU *c)
 
 CPU *w64_cpu(void)
 {
-    if (!t_cpu) {
+    if (!core_tls.cpu) {
         CPU *c = calloc(1, sizeof(CPU));
         w64_thread_attach(c);
         w64_modules_thread_attach(c);       /* TLS callbacks + DllMain(DLL_THREAD_ATTACH) */
     }
-    return t_cpu;
+    return core_tls.cpu;
 }
 
 /* Undo w64_thread_attach when a guest thread ends (CreateThread / thread pool work): guest stack,
@@ -1532,14 +1541,14 @@ CPU *w64_cpu(void)
  * threads all the time; keeping them would grow memory for as long as the game runs. */
 void w64_thread_detach(void)
 {
-    CPU *c = t_cpu;
+    CPU *c = core_tls.cpu;
     uint8_t *teb = w64_teb;
     if (!c || !teb) return;
     pthread_mutex_lock(&g_slot_mu);
-    if (t_reg) { t_reg->c = NULL; t_reg->teb = NULL; t_reg->slot = -1; t_reg->tid = 0; t_reg->host_tid = 0; t_reg->is_main = 0; }
+    if (core_tls.reg) { core_tls.reg->c = NULL; core_tls.reg->teb = NULL; core_tls.reg->slot = -1; core_tls.reg->tid = 0; core_tls.reg->host_tid = 0; core_tls.reg->is_main = 0; }
     g_live_threads--;
     pthread_mutex_unlock(&g_slot_mu);
-    t_reg = NULL;
+    core_tls.reg = NULL;
     uint64_t hi, lo, tlsp, ex;
     memcpy(&hi, teb + TEB_STACK_BASE, 8);
     memcpy(&lo, teb + TEB_STACK_LIMIT, 8);
@@ -1548,7 +1557,7 @@ void w64_thread_detach(void)
     w64_tls_array_free(tlsp);
     if (ex) free((void *)(uintptr_t)ex);
     w64_teb = NULL;
-    t_cpu = NULL;
+    core_tls.cpu = NULL;
     munmap((void *)(uintptr_t)lo, (size_t)(hi - lo));
     free(teb);
     free(c);
@@ -1834,6 +1843,8 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
 #endif
     uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
     uint64_t deep[9] = { 0 };
+    uint64_t pause_sites = 0, pause_skipped = 0;
+    uint64_t tso_align_br = 0, tso_rmw_merged = 0;
 #ifdef W64_LAZY_JIT
     extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
     w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
@@ -1841,6 +1852,12 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
      * [4]flag_writes [5]flag_dead [6]compiles [7]compile_us [8]direct_calls */
     extern void w64_jit_deep_stats(uint64_t out[9]);
     w64_jit_deep_stats(deep);
+    extern void w64_jit_pause_stats(uint64_t *sites_out, uint64_t *skipped_out) __attribute__((weak));
+    if (w64_jit_pause_stats)
+        w64_jit_pause_stats(&pause_sites, &pause_skipped);
+    extern void w64_jit_tso_align_stats(uint64_t *align_br_out, uint64_t *rmw_merged_out) __attribute__((weak));
+    if (w64_jit_tso_align_stats)
+        w64_jit_tso_align_stats(&tso_align_br, &tso_rmw_merged);
 #endif
     if (jit_out) *jit_out = jit_comp;
     if (com_out) *com_out = com_n;
@@ -1858,18 +1875,22 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     char extra[640] = "";
     size_t pos = 0;
     pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
-                            " | jitdeep link=%llu/%llu pub=%llu tail=%llu direct=%llu flags_dead=%llu/%llu (%.1f%%) compile_avg_us=%llu",
+                            " | jitdeep link=%llu/%llu pub=%llu tail=%llu direct=%llu flags_dead=%llu/%llu (%.1f%%) pause=%llu/%llu tso_rmw=%llu/%llu compile_avg_us=%llu",
                             (unsigned long long)deep[0], (unsigned long long)deep[1],
                             (unsigned long long)deep[2], (unsigned long long)deep[3],
                             (unsigned long long)deep[8],
                             (unsigned long long)deep[5], (unsigned long long)deep[4],
                             deep[4] ? 100.0 * (double)deep[5] / (double)deep[4] : 0.0,
+                            (unsigned long long)pause_skipped, (unsigned long long)pause_sites,
+                            (unsigned long long)tso_rmw_merged, (unsigned long long)tso_align_br,
                             (unsigned long long)(deep[6] ? deep[7] / deep[6] : 0));
+    if (pos >= sizeof extra) pos = sizeof extra - 1;
     pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
                             " | spin cs=%llu/%llu srw=%llu/%llu ev=%llu/%llu",
                             (unsigned long long)spin_st[0], (unsigned long long)spin_st[1],
                             (unsigned long long)spin_st[2], (unsigned long long)spin_st[3],
                             (unsigned long long)spin_st[4], (unsigned long long)spin_st[5]);
+    if (pos >= sizeof extra) pos = sizeof extra - 1;
     {
         uint64_t lock_st[4] = { 0 };
         w64_lock_stats(lock_st);
@@ -1880,9 +1901,11 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
                                 (unsigned long long)lock_st[2],
                                 (unsigned long long)lock_st[3]);
     }
+    if (pos >= sizeof extra) pos = sizeof extra - 1;
     if (c0 > 0 || c2 > 0 || c7 > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | cpu_mhz=%ld/%ld/%ld",
                                 c0 > 0 ? c0 / 1000 : -1, c2 > 0 ? c2 / 1000 : -1, c7 > 0 ? c7 / 1000 : -1);
+    if (pos >= sizeof extra) pos = sizeof extra - 1;
     if (tz > 0)
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos, " | temp=%.1fC", tz > 1000 ? tz / 1000.0 : (double)tz);
     (void)pos;

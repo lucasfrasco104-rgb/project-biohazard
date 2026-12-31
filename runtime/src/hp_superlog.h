@@ -191,7 +191,10 @@ static inline uint64_t hp_sl_now_ns(void)
  * 0. Caller must already have checked g_hp_superlog_enabled. The
  * TLS counter is per-TU; only w64_jit.c calls this. */
 #define HP_SL_SAMPLE_MASK 1023u
-static inline uint64_t hp_sl_sample_begin(void)
+/* 10113: out of line. The per-thread counter's TLSDESC resolver is
+ * only needed when the superlog is ON; keeping the body out of the
+ * inlines removes it from se_dispatch_bridge (default OFF path). */
+static __attribute__((noinline, cold, unused)) uint64_t hp_sl_sample_begin(void)
 {
     static __thread uint32_t n;
     return ((++n & HP_SL_SAMPLE_MASK) == 0) ? hp_sl_now_ns() : 0;
@@ -212,58 +215,80 @@ static inline uint64_t hp_sl_sample_begin(void)
  * the 10104 behaviour -- the 10105 log gave no proof of lower
  * ms (sampled hle_fast_us median 0.70 -> 1.07 us, draws>700),
  * so batching does not stay default. */
+static __attribute__((noinline, cold)) int hp_sl_batch_init(int *slot)
+{
+    const char *e = getenv("HP_SL_BATCH");
+    /* exact "1", hp_sched_env_on semantics (this header is
+     * also included from gfx C++ without hp_sched.h) */
+    int want = e && e[0] == '1' && e[1] == '\0';
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(slot, &expected, want, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return expected;
+    return want;
+}
 static inline int hp_sl_batch_on(void)
 {
-    static __thread int on = -1;
-    if (on < 0) {
-        const char *e = getenv("HP_SL_BATCH");
-        /* exact "1", hp_sched_env_on semantics (this header is
-         * also included from gfx C++ without hp_sched.h) */
-        on = e && e[0] == '1' && e[1] == '\0';
-    }
-    return on;
+    /* Process-wide immutable after first parse: a relaxed atomic load
+     * (same cost as the old __thread load, but no TLSDESC resolver call
+     * per access on Android). Builtins are valid in C and C++ (this
+     * header is also included from gfx C++). */
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0))
+        v = hp_sl_batch_init(&on);
+    return v;
 }
-static inline void hp_sl_boundary_note(int cat, int64_t slot,
+/* 10106 batch bodies live out of line: with HP_SL_BATCH unset (the
+ * default) the hot inlines must not carry the per-thread pending
+ * structs' TLSDESC resolvers nor the flush loops in their code. */
+static __attribute__((noinline, cold, unused)) void hp_sl_boundary_note_batch(int cat, int64_t slot)
+{
+    static __thread struct {
+        uint32_t cat[HP_SL_B_N];
+        int64_t slot[2];
+        uint32_t slot_n[2];
+        uint32_t total;
+    } p;
+    p.cat[cat]++;
+    if (slot >= 0 && slot < (int64_t)HP_SL_HLE_SLOTS) {
+        if (p.slot[0] == slot) p.slot_n[0]++;
+        else if (p.slot[1] == slot) p.slot_n[1]++;
+        else {
+            int v = p.slot_n[0] <= p.slot_n[1] ? 0 : 1;
+            if (p.slot_n[v])
+                atomic_fetch_add_explicit(
+                    &g_hp_sl_hle_slot[p.slot[v]], p.slot_n[v],
+                    memory_order_relaxed);
+            p.slot[v] = slot;
+            p.slot_n[v] = 1;
+        }
+    }
+    if (++p.total >= 1024) {
+        p.total = 0;
+        for (int i = 0; i < HP_SL_B_N; i++)
+            if (p.cat[i]) {
+                atomic_fetch_add_explicit(&g_hp_sl_boundary[i],
+                                          p.cat[i],
+                                          memory_order_relaxed);
+                p.cat[i] = 0;
+            }
+        for (int i = 0; i < 2; i++)
+            if (p.slot_n[i]) {
+                atomic_fetch_add_explicit(
+                    &g_hp_sl_hle_slot[p.slot[i]], p.slot_n[i],
+                    memory_order_relaxed);
+                p.slot_n[i] = 0;
+            }
+    }
+}
+static __attribute__((noinline, cold, unused)) void hp_sl_boundary_note(int cat, int64_t slot,
                                        uint64_t sample_t0)
 {
     if (cat < 0 || cat >= HP_SL_B_N)
         return;
     if (hp_sl_batch_on()) {
-        static __thread uint32_t pend_cat[HP_SL_B_N];
-        static __thread int64_t pend_slot[2];
-        static __thread uint32_t pend_slot_n[2];
-        static __thread uint32_t pend_total;
-        pend_cat[cat]++;
-        if (slot >= 0 && slot < (int64_t)HP_SL_HLE_SLOTS) {
-            if (pend_slot[0] == slot) pend_slot_n[0]++;
-            else if (pend_slot[1] == slot) pend_slot_n[1]++;
-            else {
-                int v = pend_slot_n[0] <= pend_slot_n[1] ? 0 : 1;
-                if (pend_slot_n[v])
-                    atomic_fetch_add_explicit(
-                        &g_hp_sl_hle_slot[pend_slot[v]], pend_slot_n[v],
-                        memory_order_relaxed);
-                pend_slot[v] = slot;
-                pend_slot_n[v] = 1;
-            }
-        }
-        if (++pend_total >= 1024) {
-            pend_total = 0;
-            for (int i = 0; i < HP_SL_B_N; i++)
-                if (pend_cat[i]) {
-                    atomic_fetch_add_explicit(&g_hp_sl_boundary[i],
-                                              pend_cat[i],
-                                              memory_order_relaxed);
-                    pend_cat[i] = 0;
-                }
-            for (int i = 0; i < 2; i++)
-                if (pend_slot_n[i]) {
-                    atomic_fetch_add_explicit(
-                        &g_hp_sl_hle_slot[pend_slot[i]], pend_slot_n[i],
-                        memory_order_relaxed);
-                    pend_slot_n[i] = 0;
-                }
-        }
+        hp_sl_boundary_note_batch(cat, slot);
     } else {
         atomic_fetch_add_explicit(&g_hp_sl_boundary[cat], 1,
                                   memory_order_relaxed);
@@ -288,38 +313,51 @@ static inline void hp_sl_boundary_note(int cat, int64_t slot,
     }
 }
 
-static inline void hp_sl_com_note(int kind)
+static __attribute__((noinline, cold, unused)) void hp_sl_com_note_batch(int b)
+{
+    static __thread struct {
+        uint32_t cat[HP_SL_COM_N];
+        uint32_t total;
+    } p;
+    p.cat[b]++;
+    if (++p.total >= 1024) {
+        p.total = 0;
+        for (int i = 0; i < HP_SL_COM_N; i++)
+            if (p.cat[i]) {
+                atomic_fetch_add_explicit(&g_hp_sl_com[i], p.cat[i],
+                                          memory_order_relaxed);
+                p.cat[i] = 0;
+            }
+    }
+}
+static __attribute__((noinline, cold, unused)) void hp_sl_com_note(int kind)
 {
     int b = hp_sl_com_bucket(kind);
     if (hp_sl_batch_on()) {
-        static __thread uint32_t pend[HP_SL_COM_N];
-        static __thread uint32_t pend_total;
-        pend[b]++;
-        if (++pend_total >= 1024) {
-            pend_total = 0;
-            for (int i = 0; i < HP_SL_COM_N; i++)
-                if (pend[i]) {
-                    atomic_fetch_add_explicit(&g_hp_sl_com[i], pend[i],
-                                              memory_order_relaxed);
-                    pend[i] = 0;
-                }
-        }
+        hp_sl_com_note_batch(b);
         return;
     }
     atomic_fetch_add_explicit(&g_hp_sl_com[b], 1,
                               memory_order_relaxed);
 }
 
-static inline void hp_sl_fast_mem_note(uint64_t bytes)
+/* 10113: batch body out of line (same threshold/flush): the
+ * per-thread pending's TLSDESC resolver stays out of the hot
+ * inlines (se_hle_fast is inlined in se_dispatch_bridge). */
+static __attribute__((noinline, cold, unused)) void hp_sl_fast_mem_note_batch(uint64_t bytes)
+{
+    static __thread uint64_t pend;
+    pend += bytes;
+    if (pend >= (1u << 20)) {
+        atomic_fetch_add_explicit(&g_hp_sl_fast_mem_bytes, pend,
+                                  memory_order_relaxed);
+        pend = 0;
+    }
+}
+static __attribute__((noinline, cold, unused)) void hp_sl_fast_mem_note(uint64_t bytes)
 {
     if (hp_sl_batch_on()) {
-        static __thread uint64_t pend;
-        pend += bytes;
-        if (pend >= (1u << 20)) {
-            atomic_fetch_add_explicit(&g_hp_sl_fast_mem_bytes, pend,
-                                      memory_order_relaxed);
-            pend = 0;
-        }
+        hp_sl_fast_mem_note_batch(bytes);
         return;
     }
     atomic_fetch_add_explicit(&g_hp_sl_fast_mem_bytes, bytes,
@@ -338,23 +376,29 @@ enum {
 };
 extern _Atomic uint64_t g_hp_sl_event_fast[HP_SL_EV_N];
 
-static inline void hp_sl_event_fast_note(int which)
+static __attribute__((noinline, cold, unused)) void hp_sl_event_fast_note_batch(int which)
+{
+    static __thread struct {
+        uint32_t cat[HP_SL_EV_N];
+        uint32_t total;
+    } p;
+    p.cat[which]++;
+    if (++p.total >= 256) {
+        p.total = 0;
+        for (int i = 0; i < HP_SL_EV_N; i++)
+            if (p.cat[i]) {
+                atomic_fetch_add_explicit(&g_hp_sl_event_fast[i],
+                                          p.cat[i],
+                                          memory_order_relaxed);
+                p.cat[i] = 0;
+            }
+    }
+}
+static __attribute__((noinline, cold, unused)) void hp_sl_event_fast_note(int which)
 {
     if (which < 0 || which >= HP_SL_EV_N) return;
     if (hp_sl_batch_on()) {
-        static __thread uint32_t pend[HP_SL_EV_N];
-        static __thread uint32_t pend_total;
-        pend[which]++;
-        if (++pend_total >= 256) {
-            pend_total = 0;
-            for (int i = 0; i < HP_SL_EV_N; i++)
-                if (pend[i]) {
-                    atomic_fetch_add_explicit(&g_hp_sl_event_fast[i],
-                                              pend[i],
-                                              memory_order_relaxed);
-                    pend[i] = 0;
-                }
-        }
+        hp_sl_event_fast_note_batch(which);
         return;
     }
     atomic_fetch_add_explicit(&g_hp_sl_event_fast[which], 1,
@@ -408,6 +452,8 @@ typedef struct {
     uint64_t yield_paused;
     uint64_t yield_yielded;
     uint64_t yield_napped;   /* worker-yield naps (opt-in item 2) */
+    uint64_t yield_futex_slept;   /* HP_YIELD_FUTEX tight waits (opt-in) */
+    uint64_t yield_futex_yielded; /* sched_yield under HP_YIELD_FUTEX */
 } hp_waitmap_t;
 
 /* Memory categories (bytes, cumulative-live gauges, not counters).

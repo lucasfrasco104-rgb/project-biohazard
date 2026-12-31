@@ -30,10 +30,10 @@ while [ $# -gt 0 ]; do
       MODE="lazy"; shift ;;
     --aot)
       MODE="aot"; GAME=${2:?--aot requires a path to your RE2 folder, ZIP, or re2.exe}; shift 2 ;;
-    --caps|--tso|--limit|--jobs)
+    --caps|--tso|--limit|--jobs|--pause|--flags|--tso-rmw)
       EXTRA_AOT_ARGS="$EXTRA_AOT_ARGS $1 ${2:?$1 requires a value}"; shift 2 ;;
     -h|--help)
-      echo "usage: ./build.sh [--lazy] | [--aot] <RE2 folder, ZIP, or re2.exe> [--caps 0|7] [--tso 3] [--limit N]"
+      echo "usage: ./build.sh [--lazy] | [--aot] <RE2 folder, ZIP, or re2.exe> [--caps 0|7] [--tso 3] [--limit N] [--pause fence|nop] [--flags default|live] [--tso-rmw default|merge]"
       exit 0 ;;
     *)
       if [ -z "$GAME" ]; then

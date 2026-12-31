@@ -658,13 +658,23 @@ static int cs_stats_on(void)
     return v;
 }
 /* Hot-path gate: the env value is immutable after first parse
- * (cs_stats_on caches globally), so a per-thread copy is exact
- * and OFF costs a __thread load instead of an atomic load. */
+ * (cs_stats_on caches globally), so a process-wide relaxed load is
+ * exact and avoids the per-access TLSDESC resolver call that a
+ * __thread cache costs on Android. */
 static inline int cs_stats_on_fast(void)
 {
-    static __thread int cached = -1;
-    if (__builtin_expect(cached < 0, 0)) cached = cs_stats_on();
-    return cached;
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        int want = cs_stats_on();
+        int expected = -1;
+        if (!__atomic_compare_exchange_n(&on, &expected, want, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            v = expected;
+        else
+            v = want;
+    }
+    return v;
 }
 /* Monotonic ns for contended-wait timing (stats path only). */
 static inline uint64_t lock_now_ns(void)
@@ -711,9 +721,18 @@ static _Atomic uint64_t g_wm_sleep_req_ms;
 static _Atomic uint64_t g_wm_sleep_inf_calls;
 static inline int wm_on_fast(void)
 {
-    static __thread int cached = -1;
-    if (__builtin_expect(cached < 0, 0)) cached = hp_sl_env_on();
-    return cached;
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        int want = hp_sl_env_on();
+        int expected = -1;
+        if (!__atomic_compare_exchange_n(&on, &expected, want, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            v = expected;
+        else
+            v = want;
+    }
+    return v;
 }
 /* Begin one wait call: counts it and returns the sample start
  * timestamp when this call is the 1-in-64 timed sample, else 0.
@@ -3148,6 +3167,26 @@ static struct {
 _Static_assert(sizeof(g_worker_yield_stats) == 64,
                "worker-yield stats one cache line");
 static _Atomic int g_worker_yield_on = -1;   /* -1 unknown, 0 off, 1 on */
+/* HP_YIELD_FUTEX=1 (opt-in, default OFF; lulu's proposal): the
+ * would-be sched_yield() of a tight poll burst (gap <= 2 ms, same
+ * burst gate as wave12 item 6 and HP_WORKER_YIELD) waits on a
+ * per-thread futex word with FUTEX_WAIT_PRIVATE and a bounded
+ * HP_YF_TIMEOUT_NS (200 us) instead of calling sched_yield().
+ * Isolated yields (gap > 2 ms, first call, backwards clock) still
+ * sched_yield() exactly as before; the futex word is never changed,
+ * so the wait always ends by timeout/EINTR and the guest re-polls,
+ * never a lock. OFF cost: one relaxed atomic load + branch; the
+ * tick read is the one the other gates already pay for. Counts are
+ * TLS-batched into their own cache line and logged rate-limited
+ * like [worker-yield]. Nothing here touches D3D/swapchain,
+ * resolution, re7.exe or the black-screen flags. */
+static struct {
+    _Alignas(64) _Atomic uint64_t slept;   /* yielded shares this line */
+    _Atomic uint64_t yielded;
+} g_yield_futex_stats;
+_Static_assert(sizeof(g_yield_futex_stats) == 64,
+               "yield-futex stats one cache line");
+static _Atomic int g_yield_futex_on = -1;   /* -1 unknown, 0 off, 1 on */
 void w64_yield_backoff(void)
 {
     int on = atomic_load_explicit(&g_yield_on, memory_order_relaxed);
@@ -3183,61 +3222,118 @@ void w64_yield_backoff(void)
             wy = expected;
         }
     }
-    static __thread hp_w12_yield_t t_yield;
-    static __thread hp_wy_t t_wy;
-    static __thread uint32_t t_paused, t_yielded;
-    static __thread uint32_t t_wy_slept, t_wy_yielded;
+    int yf = atomic_load_explicit(&g_yield_futex_on,
+                                  memory_order_relaxed);
+    if (__builtin_expect(yf < 0, 0)) {
+        int want = hp_sched_env_on(getenv("HP_YIELD_FUTEX"));
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_yield_futex_on, &expected, want,
+                memory_order_relaxed, memory_order_relaxed)) {
+            yf = want;
+            if (yf)
+                w64_log("[yield-futex] on (HP_YIELD_FUTEX=1 opt-in; tight yield gap <= %llu ms waits FUTEX_WAIT_PRIVATE up to %llu us instead of sched_yield, isolated yields never wait; measure frame ms, no FPS claim)",
+                        (unsigned long long)HP_WY_GAP_MS,
+                        (unsigned long long)(HP_YF_TIMEOUT_NS / 1000ull));
+        } else {
+            yf = expected;
+        }
+    }
+    /* One TLS block for every yield-gate counter: with -fPIC on Android
+     * each separate __thread access is a TLSDESC resolver call, while
+     * one struct is resolved once per call (clang-18 disassembly). */
+    static __thread struct {
+        hp_w12_yield_t yield;
+        hp_wy_t wy;
+        hp_yf_t yf;
+        uint32_t paused, yielded;
+        uint32_t wy_slept, wy_yielded;
+        uint32_t yf_slept, yf_yielded;
+    } t;
+    /* Per-thread futex word for HP_YIELD_FUTEX: 4-byte aligned,
+     * never written, so FUTEX_WAIT can only end by timeout or
+     * signal (EAGAIN never happens). Private to this thread. */
+    static __thread uint32_t t_yf_word;
     /* Burst gate: only tight poll loops pause; an isolated yield
      * (gap > 2 ms, e.g. once per frame) sched_yields as before.
      * w64_tick_ms is the cntvct fast path, still far cheaper than
      * the sched_yield syscall it can avoid. One tick read serves
      * both gates. */
-    uint64_t now_ms = (on || wy) ? w64_tick_ms() : 0;
-    uint32_t pause = on ? hp_w12_yield_decide_at(&t_yield, now_ms) : 0;
+    uint64_t now_ms = (on || wy || yf) ? w64_tick_ms() : 0;
+    uint32_t pause = on ? hp_w12_yield_decide_at(&t.yield, now_ms) : 0;
     if (pause) {
         while (pause--) w64_cpu_relax();
-        t_paused++;
-    } else if (wy && hp_wy_decide_at(&t_wy, now_ms) == HP_WY_SLEEP) {
+        t.paused++;
+    } else if (wy && hp_wy_decide_at(&t.wy, now_ms) == HP_WY_SLEEP) {
         /* Bounded nap instead of this sched_yield. EINTR just
          * returns early and the guest re-polls; never loop to
          * make up the full nap. */
         struct timespec ts = { 0, (long)HP_WY_SLEEP_NS };
         nanosleep(&ts, NULL);
-        t_wy_slept++;
+        t.wy_slept++;
     } else {
-        sched_yield();
-        t_yielded++;
-        if (wy) t_wy_yielded++;
+        if (yf && hp_yf_tight_at(&t.yf, now_ms)) {
+            /* Bounded futex wait replacing this tight sched_yield.
+             * The word never changes, so this always returns at
+             * the 200 us timeout (or EINTR); never a loop. */
+            struct timespec ts = { 0, (long)HP_YF_TIMEOUT_NS };
+            futex_op(&t_yf_word, FUTEX_WAIT, 0, &ts);
+            t.yf_slept++;
+        } else {
+            sched_yield();
+            t.yielded++;
+            if (wy) t.wy_yielded++;
+            if (yf) t.yf_yielded++;
+        }
     }
-    if (__builtin_expect(t_paused + t_yielded + t_wy_slept >= 1024, 0)) {
+    if (__builtin_expect(t.paused + t.yielded + t.wy_slept + t.yf_slept +
+                             t.yf_yielded >= 1024, 0)) {
         uint64_t prev = atomic_fetch_add_explicit(&g_yield_stats.paused,
-                                                  t_paused, memory_order_relaxed);
+                                                  t.paused, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_yield_stats.yielded,
-                                  t_yielded, memory_order_relaxed);
-        if ((prev >> 20) != ((prev + t_paused) >> 20))
+                                  t.yielded, memory_order_relaxed);
+        if ((prev >> 20) != ((prev + t.paused) >> 20))
             w64_log("[yield] paused=%llu yielded=%llu",
-                    (unsigned long long)(prev + t_paused),
+                    (unsigned long long)(prev + t.paused),
                     (unsigned long long)atomic_load_explicit(
                         &g_yield_stats.yielded, memory_order_relaxed));
-        t_paused = t_yielded = 0;
-        if (t_wy_slept | t_wy_yielded) {
+        t.paused = t.yielded = 0;
+        if (t.wy_slept | t.wy_yielded) {
             uint64_t prev_slept = atomic_fetch_add_explicit(
-                &g_worker_yield_stats.slept, t_wy_slept,
+                &g_worker_yield_stats.slept, t.wy_slept,
                 memory_order_relaxed);
             atomic_fetch_add_explicit(&g_worker_yield_stats.yielded,
-                                      t_wy_yielded, memory_order_relaxed);
+                                      t.wy_yielded, memory_order_relaxed);
             /* First flushed sleep proves it engaged; then one
              * line per 32768 sleeps (sleeps are <=1/32 of yields,
              * so this is rarer than the [yield] line). */
-            if ((prev_slept == 0 && t_wy_slept) ||
-                (prev_slept >> 15) != ((prev_slept + t_wy_slept) >> 15))
+            if ((prev_slept == 0 && t.wy_slept) ||
+                (prev_slept >> 15) != ((prev_slept + t.wy_slept) >> 15))
                 w64_log("[worker-yield] slept=%llu yielded=%llu sleep_us=%llu (HP_WORKER_YIELD=1 opt-in)",
-                        (unsigned long long)(prev_slept + t_wy_slept),
+                        (unsigned long long)(prev_slept + t.wy_slept),
                         (unsigned long long)atomic_load_explicit(
                             &g_worker_yield_stats.yielded,
                             memory_order_relaxed),
                         (unsigned long long)(HP_WY_SLEEP_NS / 1000ull));
-            t_wy_slept = t_wy_yielded = 0;
+            t.wy_slept = t.wy_yielded = 0;
+        }
+        if (t.yf_slept | t.yf_yielded) {
+            uint64_t prev_yf = atomic_fetch_add_explicit(
+                &g_yield_futex_stats.slept, t.yf_slept,
+                memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_yield_futex_stats.yielded,
+                                      t.yf_yielded, memory_order_relaxed);
+            /* First flushed wait proves it engaged; then one line
+             * per 32768 waits, same cadence as [worker-yield]. */
+            if ((prev_yf == 0 && t.yf_slept) ||
+                (prev_yf >> 15) != ((prev_yf + t.yf_slept) >> 15))
+                w64_log("[yield-futex] slept=%llu yielded=%llu timeout_us=%llu (HP_YIELD_FUTEX=1 opt-in)",
+                        (unsigned long long)(prev_yf + t.yf_slept),
+                        (unsigned long long)atomic_load_explicit(
+                            &g_yield_futex_stats.yielded,
+                            memory_order_relaxed),
+                        (unsigned long long)(HP_YF_TIMEOUT_NS / 1000ull));
+            t.yf_slept = t.yf_yielded = 0;
         }
     }
 }
@@ -3272,6 +3368,10 @@ int hp_waitmap_snapshot(hp_waitmap_t *out)
                                               memory_order_relaxed);
     out->yield_napped = atomic_load_explicit(&g_worker_yield_stats.slept,
                                              memory_order_relaxed);
+    out->yield_futex_slept = atomic_load_explicit(
+        &g_yield_futex_stats.slept, memory_order_relaxed);
+    out->yield_futex_yielded = atomic_load_explicit(
+        &g_yield_futex_stats.yielded, memory_order_relaxed);
     if (cs_stats_on()) {
         out->lock_valid = 1;
         pthread_mutex_lock(&g_cs_init_mu);

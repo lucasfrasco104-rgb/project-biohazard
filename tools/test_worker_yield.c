@@ -113,6 +113,37 @@ static void test_gap_resets_partial_run(void)
     assert(hp_wy_decide_at(&w, 7100) == HP_WY_SLEEP);
 }
 
+/* HP_YIELD_FUTEX=1 gate (hp_yf_tight_at): only a tight poll burst
+ * (gap <= 2 ms since the previous would-be yield) may wait on the
+ * futex word; the first call, an isolated yield and a backwards
+ * clock return 0 and reset the reference. Timeout cap is 200 us. */
+static void test_yield_futex_tight_gate(void)
+{
+    assert(HP_YF_TIMEOUT_NS == 200000ull);   /* 200 us cap */
+    assert(HP_YF_TIMEOUT_NS <= 200000ull);
+    hp_yf_t f = { 0 };
+    assert(hp_yf_tight_at(&f, 1000) == 0);   /* first: isolated */
+    assert(f.last_ms == 1000);
+    assert(hp_yf_tight_at(&f, 1000) == 1);   /* same ms: tight */
+    assert(hp_yf_tight_at(&f, 1002) == 1);   /* gap == 2 ms: tight */
+    assert(hp_yf_tight_at(&f, 1005) == 0);   /* gap 3 ms: isolated */
+    assert(f.last_ms == 1005);
+    assert(hp_yf_tight_at(&f, 1005) == 1);   /* burst restarts */
+    assert(hp_yf_tight_at(&f, 1004) == 0);   /* backwards: isolated */
+    assert(f.last_ms == 1004);
+    /* Once-per-frame-ish yields never become tight. */
+    hp_yf_t g = { 0 };
+    assert(hp_yf_tight_at(&g, 2000) == 0);
+    for (uint64_t t = 2016; t < 2000 + 16 * 500; t += 16)
+        assert(hp_yf_tight_at(&g, t) == 0);
+    /* Tight run at the same ms stays tight every call (no limit
+     * here: the bounded 200 us timeout itself is the limit). */
+    hp_yf_t h = { 0 };
+    assert(hp_yf_tight_at(&h, 3000) == 0);
+    for (int i = 0; i < 1000; i++)
+        assert(hp_yf_tight_at(&h, 3000) == 1);
+}
+
 int main(void)
 {
     test_env_gate();
@@ -120,6 +151,7 @@ int main(void)
     test_isolated_never_sleeps();
     test_tight_poll_sleeps_at_limit();
     test_gap_resets_partial_run();
+    test_yield_futex_tight_gate();
     printf("test_worker_yield: ALL OK\n");
     return 0;
 }
