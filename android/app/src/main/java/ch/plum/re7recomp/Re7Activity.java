@@ -292,6 +292,7 @@ public class Re7Activity extends SDLActivity {
         boolean workerYield = (in != null && in.hasExtra("worker_yield")) ? in.getBooleanExtra("worker_yield", false) : prefs.getBoolean(Launcher.PREF_WORKER_YIELD, false);
         boolean jitL1Secpu = (in != null && in.hasExtra("jit_l1_secpu")) ? in.getBooleanExtra("jit_l1_secpu", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_SECPU, true);
         boolean jitL1Once = (in != null && in.hasExtra("jit_l1_once")) ? in.getBooleanExtra("jit_l1_once", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_ONCE, true);
+        boolean jitL1Early = (in != null && in.hasExtra("jit_l1_early")) ? in.getBooleanExtra("jit_l1_early", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_EARLY, false);
         boolean jitPause = (in != null && in.hasExtra("jit_pause")) ? in.getBooleanExtra("jit_pause", true) : prefs.getBoolean(Launcher.PREF_JIT_PAUSE, true);
         boolean jitFlags = (in != null && in.hasExtra("jit_flags")) ? in.getBooleanExtra("jit_flags", true) : prefs.getBoolean(Launcher.PREF_JIT_FLAGS, true);
         boolean jitTsoRmw = (in != null && in.hasExtra("jit_tso_rmw")) ? in.getBooleanExtra("jit_tso_rmw", true) : prefs.getBoolean(Launcher.PREF_JIT_TSO_RMW, true);
@@ -445,6 +446,10 @@ public class Re7Activity extends SDLActivity {
         // HP_JIT_L1_ONCE: 1 = reuse the bump() ThreadL1 in the CALL
         // lookup (one pthread_getspecific less); 0 = off.
         nativeSetenv("HP_JIT_L1_ONCE", jitL1Once ? "1" : "0");
+        // HP_JIT_L1_EARLY: 1 = A/B experiment, load the ThreadL1 entry
+        // early in se_jit_call_nt_direct; 0 = off (default). Applies on
+        // next game start.
+        nativeSetenv("HP_JIT_L1_EARLY", jitL1Early ? "1" : "0");
         // HP_JIT_PAUSE=nop: PAUSE without DMB ISH; uses the AOT -p1-
         // bundle if present, otherwise compiles lazy. Any other value
         // (0) = proven default (DMB ISH kept).

@@ -97,6 +97,7 @@
     <string name="setting_worker_yield">Pausa del worker en espera activa (experimental): %1$s</string>
     <string name="setting_jit_l1_secpu">L1 del JIT en SeCpu (experimental): %1$s</string>
     <string name="setting_jit_l1_once">L1 del JIT una vez por llamada (experimental): %1$s</string>
+    <string name="setting_jit_l1_early">L1 del JIT: cargar la entrada antes (A/B): %1$s</string>
     <string name="setting_jit_pause">PAUSE sin barrera (recompila la caché la 1.ª vez): %1$s</string>
     <string name="setting_jit_flags">Flags vivas en el JIT (recompila la caché la 1.ª vez): %1$s</string>
     <string name="setting_jit_tso_rmw">TSO RMW fusionado (recompila la caché la 1.ª vez): %1$s</string>
@@ -455,6 +456,7 @@
     <string name="caption_worker_yield">Solo para probar: un hilo worker girando en un bucle de espera ajustado duerme 0,1 ms en vez de cada 32.º yield, liberando su núcleo. Desactivado por defecto; se aplica al próximo inicio del juego. Puede ayudar o empeorar el tiempo de frame, así que mide el mismo tramo pesado apagado y encendido. Desactivarlo vuelve al ajuste probado.</string>
     <string name="caption_jit_l1_secpu">Guarda el atajo de despacho del JIT en el núcleo de la CPU en vez de la memoria del hilo. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego. Si el juego va más lento, desactívalo.</string>
     <string name="caption_jit_l1_once">Busca el atajo del JIT una vez por llamada en vez de cada vez. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego.</string>
+    <string name="caption_jit_l1_early">Experimento A/B del despacho del JIT: carga la entrada del atajo antes para que se solape con el resto. Desactivado por defecto; actívalo solo para comparar. Se aplica al próximo inicio del juego.</string>
     <string name="caption_jit_pause">El PAUSE de la CPU deja de emitir una barrera de memoria. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego. En la primera sesión activado el JIT recompila la caché, así que no midas FPS en ella; mide desde la segunda en adelante.</string>
     <string name="caption_jit_flags">Deja que el JIT quite más instrucciones inútiles (flags muertas). Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego. En la primera sesión activado el JIT recompila la caché, así que no midas FPS en ella; mide desde la segunda en adelante.</string>
     <string name="caption_jit_tso_rmw">Junta las dos comprobaciones de alineación de cada operación de memoria del TSO en una sola. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego. En la primera sesión activado el JIT recompila la caché, así que no midas FPS en ella; mide desde la segunda en adelante.</string>

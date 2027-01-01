@@ -261,6 +261,22 @@ impl JitEngine {
         // post-compile hit lands in the same L1 the next lookup reads.
         self.find_or_compile(target, slot)
     }
+    /// 10118 (HP_JIT_L1_EARLY=1): same lookup with the ThreadL1 entry
+    /// already read early by `arena::l1_probe_early`; the generation
+    /// check in `get_tagged_at_pre` still decides whether it is valid.
+    #[inline(always)]
+    pub(crate) unsafe fn nt_fast_lookup_at_pre(
+        &self,
+        target: u64,
+        l1: *mut crate::arena::ThreadL1,
+        slot: *mut *mut core::ffi::c_void,
+        pre: (u64, usize),
+    ) -> Option<(SeNtFn64, bool)> {
+        if let Some(hit) = self.nt_table.get_tagged_at_pre(target, l1, pre) {
+            return Some(hit);
+        }
+        self.find_or_compile(target, slot)
+    }
     fn find_or_compile(
         &self,
         target: u64,
@@ -653,6 +669,18 @@ pub(crate) unsafe fn nt_fast_lookup_engine_at(
     slot: *mut *mut core::ffi::c_void,
 ) -> Option<(SeNtFn64, bool)> {
     (*eng).nt_fast_lookup_at(entry, l1, slot)
+}
+/// 10118 (HP_JIT_L1_EARLY=1): lookup through the cached engine pointer
+/// with the ThreadL1 entry pair already read early (validated by gen).
+#[inline(always)]
+pub(crate) unsafe fn nt_fast_lookup_engine_at_pre(
+    eng: *const JitEngine,
+    entry: u64,
+    l1: *mut crate::arena::ThreadL1,
+    slot: *mut *mut core::ffi::c_void,
+    pre: (u64, usize),
+) -> Option<(SeNtFn64, bool)> {
+    (*eng).nt_fast_lookup_at_pre(entry, l1, slot, pre)
 }
 /// 10116 (secao 27): raw engine pointer for the per-thread hot config
 /// (arena::ThreadL1.hot_engine). ENGINE is a OnceLock that is never

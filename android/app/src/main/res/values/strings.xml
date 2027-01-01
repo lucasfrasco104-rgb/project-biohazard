@@ -97,6 +97,7 @@
     <string name="setting_worker_yield">Worker Busy-Wait Nap (experimental): %1$s</string>
     <string name="setting_jit_l1_secpu">JIT L1 in SeCpu (experimental): %1$s</string>
     <string name="setting_jit_l1_once">JIT L1 once per call (experimental): %1$s</string>
+    <string name="setting_jit_l1_early">JIT L1: early entry load (A/B): %1$s</string>
     <string name="setting_jit_pause">PAUSE without barrier (recompiles cache on first use): %1$s</string>
     <string name="setting_jit_flags">Live flags in the JIT (recompiles cache on first use): %1$s</string>
     <string name="setting_jit_tso_rmw">Merged TSO RMW (recompiles cache on first use): %1$s</string>
@@ -455,6 +456,7 @@
     <string name="caption_worker_yield">Test only: a worker thread spinning in a tight wait loop naps 0.1 ms instead of every 32nd yield, freeing its core. Off by default; applies on next game start. It can help or make frame time worse, so measure the same heavy stretch with it off and on. Turning it off returns to the proven default.</string>
     <string name="caption_jit_l1_secpu">Keeps the JIT dispatch shortcut in the CPU core instead of the thread memory. On by default; can be turned off; applies on next game start. If the game gets slower, turn it off.</string>
     <string name="caption_jit_l1_once">Looks up the JIT shortcut once per call instead of every time. On by default; can be turned off; applies on next game start.</string>
+    <string name="caption_jit_l1_early">A/B experiment for the JIT call lookup: loads the shortcut entry earlier so the load overlaps the bookkeeping. Off by default; turn on only to compare. Applies on next game start.</string>
     <string name="caption_jit_pause">The CPU PAUSE stops emitting a memory barrier. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
     <string name="caption_jit_flags">Lets the JIT drop more useless instructions (dead flags). On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
     <string name="caption_jit_tso_rmw">Merges the two alignment checks of each TSO memory operation into one. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>

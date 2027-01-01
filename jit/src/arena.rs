@@ -159,7 +159,83 @@ unsafe fn hot_cfg_init(l1: *mut ThreadL1) -> (*const crate::JitEngine, bool) {
     l.hot_known = true;
     (eng, once)
 }
+/// 10118 (A/B opt-in): `HP_JIT_L1_EARLY=1`. Lets the direct CALL helper
+/// issue the ThreadL1 entry load right after the L1 is resolved (before
+/// the counter bump and the error/depth/rsp bookkeeping) so the load
+/// latency overlaps that work instead of sitting at the end of the hot
+/// path. Default off: every lookup takes the old late-load path.
+/// Ignored while the direct-link site cache is active (l1_once off).
+fn l1_early_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim() == "1")
+}
+fn l1_early_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = l1_early_opt_in(std::env::var("HP_JIT_L1_EARLY").ok().as_deref());
+        if on {
+            eprintln!("[jit] L1 early probe on (HP_JIT_L1_EARLY=1; A/B opt-in)");
+        }
+        on
+    })
+}
+/// True only when HP_JIT_L1_EARLY=1 AND the l1_once CALL path is active.
+pub(crate) fn l1_early_active() -> bool {
+    l1_early_enabled() && l1_once_enabled() && !direct_link_enabled()
+}
+/// Cheap per-call test for the exported CALL helper: one relaxed byte
+/// load after the first use (2 = not yet initialized, cold path reads
+/// the env once).
+static L1_EARLY_ST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+#[inline(always)]
+pub(crate) fn l1_early_fast() -> bool {
+    let v = L1_EARLY_ST.load(Ordering::Relaxed);
+    if v != 2 {
+        return v == 1;
+    }
+    l1_early_fast_init()
+}
+#[cold]
+#[inline(never)]
+fn l1_early_fast_init() -> bool {
+    let on = l1_early_active();
+    L1_EARLY_ST.store(on as u8, Ordering::Relaxed);
+    on
+}
 
+/// 10118 (HP_JIT_L1_EARLY=1): early read of the ThreadL1 entry that
+/// `get_tagged_at_pre` will validate. Two volatile loads pin them here
+/// (the table is only ever written by the owning thread, so there is no
+/// race; the generation check at validation is the barrier). `l1` must
+/// be a resolved ThreadL1 of the calling thread.
+#[inline(always)]
+pub(crate) unsafe fn l1_probe_early(l1: *mut ThreadL1, target: u64) -> (u64, usize) {
+    let l = &*l1;
+    let idx = CodeTable::l1_idx(target);
+    let e = l.entries.as_ptr().add(idx) as *const u8;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No options(pure)/readonly here on purpose: a non-pure asm block
+        // acts as a compiler barrier, so the two loads stay here (before
+        // the bump and the error/depth/rsp bookkeeping) and cannot be sunk
+        // back to the lookup site or hoisted above the L1 resolution.
+        let k: u64;
+        let raw: usize;
+        core::arch::asm!(
+            "ldr {k}, [{e}]",
+            "ldr {r}, [{e}, #8]",
+            e = in(reg) e,
+            k = out(reg) k,
+            r = out(reg) raw,
+            options(nostack),
+        );
+        (k, raw)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let p = e as *const (u64, usize);
+        (ptr::read_volatile(ptr::addr_of!((*p).0)), ptr::read_volatile(ptr::addr_of!((*p).1)))
+    }
+}
 /// 10105: resolve this thread's dispatcher L1. `slot` points
 /// at SeCpu.l1_cache (null slot = caller has no SeCpu: TLS
 /// path). First use on a SeCpu allocates the ThreadL1 once and
@@ -356,6 +432,30 @@ impl CodeTable {
         target: u64,
         l1: *mut ThreadL1,
     ) -> Option<(SeNtFn64, bool)> {
+        self.get_tagged_at_gen::<false>(target, l1, (0, 0))
+    }
+    /// 10118 (HP_JIT_L1_EARLY=1): same lookup, but the (key, raw) pair
+    /// was already read from `l1.entries[l1_idx(target)]` by
+    /// `l1_probe_early` before the caller's bookkeeping. The generation
+    /// check below is still the authority: a pair read before a
+    /// re-init (or for another target) is discarded exactly like a
+    /// late read would be, and the miss path re-reads the global table.
+    #[inline(always)]
+    pub(crate) unsafe fn get_tagged_at_pre(
+        &self,
+        target: u64,
+        l1: *mut ThreadL1,
+        pre: (u64, usize),
+    ) -> Option<(SeNtFn64, bool)> {
+        self.get_tagged_at_gen::<true>(target, l1, pre)
+    }
+    #[inline(always)]
+    unsafe fn get_tagged_at_gen<const PRE: bool>(
+        &self,
+        target: u64,
+        l1: *mut ThreadL1,
+        pre: (u64, usize),
+    ) -> Option<(SeNtFn64, bool)> {
         let cur_gen = self.gen.load(Ordering::Relaxed);
         let idx = Self::l1_idx(target);
         // Returns (hit, hits_to_flush, miss_to_flush): pending counters
@@ -368,7 +468,7 @@ impl CodeTable {
             }
             let mut found = None;
             if l1.gen == cur_gen {
-                let (k, raw) = *l1.entries.get_unchecked(idx);
+                let (k, raw) = if PRE { pre } else { *l1.entries.get_unchecked(idx) };
                 if k == target && raw != 0 {
                     found = Some(Self::unpack(raw));
                 }
@@ -1071,6 +1171,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn early_probe_pair_is_validated_by_gen_and_target() {
+        // 10118: HP_JIT_L1_EARLY=1 path. The early pair is only a hint;
+        // get_tagged_at_pre must validate it exactly like a late read.
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x2400usize) };
+        let target = 0x14001_2000u64;
+        table.insert_tagged(target, func, true);
+        let l1 = unsafe { l1_for(core::ptr::null_mut()) };
+        let idx = CodeTable::l1_idx(target);
+        unsafe {
+            (*l1).entries[idx] = (0, 0);
+            // Early read of an empty slot misses the L1 and falls through
+            // to the global table, which returns the compiled fn and
+            // fills the L1 entry for the next call.
+            let pre = l1_probe_early(l1, target);
+            assert_eq!(pre, (0, 0));
+            let hit = table.get_tagged_at_pre(target, l1, pre).unwrap();
+            assert_eq!(hit.0 as usize, 0x2400);
+            assert!(hit.1);
+            assert_eq!((*l1).entries[idx].0, target);
+            // Next call: early read hits, pre returns the tagged fn.
+            let pre = l1_probe_early(l1, target);
+            assert_eq!(pre.0, target);
+            let hit = table.get_tagged_at_pre(target, l1, pre).unwrap();
+            assert_eq!(hit.0 as usize, 0x2400);
+            assert!(hit.1);
+            // Pair for another target: the tag check rejects it and the
+            // miss path leaves that slot untouched.
+            let other = 0x14001_3000u64;
+            let oidx = CodeTable::l1_idx(other);
+            (*l1).entries[oidx] = (0, 0);
+            assert!(table.get_tagged_at_pre(other, l1, pre).is_none());
+            assert_eq!((*l1).entries[oidx], (0, 0));
+            // Generation change: a pair read before the table was cleared
+            // is discarded; the lookup falls back to the global table and
+            // returns the new function, never the stale early pair.
+            let func2: SeNtFn64 = unsafe { core::mem::transmute(0x2800usize) };
+            table.clear();
+            table.insert_tagged(target, func2, false);
+            let stale = pre;
+            let hit = table.get_tagged_at_pre(target, l1, stale).unwrap();
+            assert_eq!(hit.0 as usize, 0x2800);
+            assert!(!hit.1);
+            // And the refilled L1 entry now serves the early path.
+            let pre2 = l1_probe_early(l1, target);
+            let hit2 = table.get_tagged_at_pre(target, l1, pre2).unwrap();
+            assert_eq!(hit2.0 as usize, 0x2800);
+            // Non-early path is unchanged.
+            let late = table.get_tagged_at(target, l1).unwrap();
+            assert_eq!(late.0 as usize, 0x2800);
+        }
+    }
     #[test]
     fn entry_alignment_policy_and_batch_placement() {
         assert_eq!(entry_align(16), 16);

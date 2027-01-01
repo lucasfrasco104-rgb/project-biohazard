@@ -612,7 +612,17 @@ unsafe fn nt_direct_link_path(c: *mut SeCpu, target: u64, resume: u64, new_rsp: 
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
-    let l1 = bump(c, false);
+    // 10118 (HP_JIT_L1_EARLY=1): resolve the ThreadL1 and, when the A/B
+    // switch is on, read the L1 entry pair right here so that load
+    // overlaps the bump and the error/depth/rsp bookkeeping below. Off
+    // (default) nothing is read early and the lookup reads it late as
+    // before. The generation check in get_tagged_at_pre still decides
+    // whether the early pair is valid (an entry from an older
+    // generation, or for another target, is discarded the same way).
+    let l1 = crate::arena::l1_for(crate::l1_slot(c));
+    let early = crate::arena::l1_early_fast();
+    let pre = if early { crate::arena::l1_probe_early(l1, target) } else { (0u64, 0usize) };
+    bump_at(l1, false);
     let cpu = &mut *c;
     if cpu.error != SE_OK {
         return nt_direct_err(c);
@@ -630,7 +640,12 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
     let rc = if l1_once {
         // 10112+: reuse the ThreadL1 bump() already resolved.
         if (0x14000_0000..0x20000_0000).contains(&target) {
-            if let Some((func, has_eh)) = crate::nt_fast_lookup_engine_at(eng, target, l1, crate::l1_slot(c)) {
+            let hit = if early {
+                crate::nt_fast_lookup_engine_at_pre(eng, target, l1, crate::l1_slot(c), pre)
+            } else {
+                crate::nt_fast_lookup_engine_at(eng, target, l1, crate::l1_slot(c))
+            };
+            if let Some((func, has_eh)) = hit {
                 invoke_jit(c, target, func, has_eh)
             } else {
                 nt_dispatch_fallback(c, target)
