@@ -104,6 +104,8 @@
     <string name="setting_present_probe">Present timing probe (measurement only): %1$s</string>
     <string name="setting_kraid_off">Kraid off (FRR_KRAID=0): %1$s</string>
     <string name="setting_sl_batch">Superlog batch (A/B, telemetry ON only): %1$s</string>
+    <string name="setting_xa_no_yield">Mixer without yield between slices (A/B, audio; unlocks stay): %1$s</string>
+    <string name="setting_xa_mixer_low">Mixer nice -6, below the game (A/B, audio): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -459,6 +461,8 @@
     <string name="caption_present_probe">Measures only: every 150 frames it writes to the log how long each present step took. It does not change the game. On by default; can be turned off; applies on next game start.</string>
     <string name="caption_kraid_off">Turns off the Kraid pass of FristOneRR v4.0.1 in the game process (FRR_KRAID=0, plus FRR_LOG=1). WARNING: with DXVK 2.7.1 the game crashed with SIGSEGV about 43 s after boot with this switch on (test of 2027-01-01 11:41): 2.7.1 has no R11G11B10 remap, so Kraid is the only guard against the kfail470 panic. Leave it OFF. Off by default; applies on next game start.</string>
     <string name="caption_sl_batch">Only matters with telemetry ON. Counts each boundary in a per-thread pending buffer and flushes every 1024 notes instead of one atomic increment per call on counters shared by the threads. Totals lag by less than 1024 notes per thread. Off by default; on turns on HP_SL_BATCH=1, off exports 0; applies on next game start.</string>
+    <string name="caption_xa_no_yield">Removes only the sched_yield between the XAudio2 mixer slices; the mutex unlock/relock stays. Telemetry 10117: sched_yield between slices was 3,77% of samples, all at the mixer, more than 90% with nobody waiting. Off by default; on exports HP_XA_SLICE_YIELD=0, off exports 1 (current behaviour); read once at mixer start. To compare: play one session with it off and one with it on and look at the sched_yield line in the hosttop and at the fps. No black screen risk. Applies on next game start.</string>
+    <string name="caption_xa_mixer_low">Changes the XAudio2 mixer nice from -16 (above game-main at -12 and guest-workers at -8, on the same two cores) to -6 (below both). The nice ladder is still checked; HP_AUDIO_PRIO=0 in the env file still wins. Off by default; on exports HP_XA_MIXER_NICE=-6, off exports 0. Look in the log for "[xaudio2] mixer thread started" (nice -6 and nice_achieved=) and for the yieldtop/main time. No black screen risk. Applies on next game start.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

@@ -209,9 +209,29 @@ static void *xa_mixer_thread(void *arg)
      * priority was always set, so an SDL/AAudio thread spawned by the
      * open inherits audio placement. */
     int audio_aff = hp_audio_affinity_from_env();
-    hp_audio_prio_result_t audio_prio = hp_audio_thread_place(
-        "audio-mixer", hp_audio_prio_target_from_env(), audio_aff,
-        -16 /* legacy */, 1 /* legacy_apply */);
+    /* HP_XA_MIXER_NICE=-N (opt-in, default 0 = off): explicit mixer nice
+     * target for A/B (log 10117: mixer -16 above game-main -12 and
+     * guest-workers -8 on the same cpuset 0xc0). Button uses -6 (below
+     * both). Applied exact (may lower): the thread inherits -8 and the
+     * raise-only ladder would skip -6 and leave it at -8 (Zeze, review
+     * 16:35). HP_AUDIO_PRIO=0 still wins (legacy). */
+    int xa_nice_base = hp_audio_prio_target_from_env();
+    int xa_nice_ov = xa_nice_base != 0
+        ? hp_audio_mixer_nice_override(getenv("HP_XA_MIXER_NICE")) : 0;
+    hp_audio_prio_result_t audio_prio = xa_nice_ov != 0
+        ? hp_audio_thread_place_exact("audio-mixer", xa_nice_ov, audio_aff,
+                                      -16 /* legacy */, 1 /* legacy_apply */)
+        : hp_audio_thread_place("audio-mixer", hp_audio_mixer_target_from_env(),
+                                audio_aff, -16 /* legacy */, 1 /* legacy_apply */);
+    /* HP_XA_SLICE_YIELD (opt-in; default 1 = current behaviour, 0 = no
+     * yield; logged as slice_yield in "mixer thread started"): the
+     * per-slice sched_yield between unlock/relock of g_xamu. Log 10117
+     * yieldtop: 100% of sampled sched_yield (3,77%) at libmain+0x8ff930,
+     * the return of this call; ~750 yields/s, >90% with nobody waiting.
+     * Only the sched_yield goes; unlock/relock stays, read once here. */
+    int slice_yield = 1;
+    { const char *e = getenv("HP_XA_SLICE_YIELD");
+      if (e && e[0] == '0' && e[1] == '\0') slice_yield = 0; }
     int sink_ok = w64_audio_sink_open(XA_RATE, 2) == 0;
     int dev_frames = (sink_ok && w64_audio_sink_dev_frames) ? w64_audio_sink_dev_frames() : 1024;
     if (dev_frames < 256) dev_frames = 256;
@@ -254,8 +274,8 @@ static void *xa_mixer_thread(void *arg)
      * HP_AUDIO_LOOKAHEAD_BP=0 restores target_q exactly. */
     hp_w6_bp_t bp;
     hp_w6_bp_init(&bp, hp_w6_enabled_from_env());
-    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d bp %d nice %d->%d nice_achieved=%d adapt=%s prio_tgt %d prio_err %d aff %d)",
-            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, bp.enabled,
+    w64_log("[xaudio2] mixer thread started (%d Hz stereo, sink %s, dev_frames %d, target_q %d q_mult %d slice %d slice_yield %d bp %d nice %d->%d nice_achieved=%d adapt=%s prio_tgt %d prio_err %d aff %d)",
+            XA_RATE, sink_ok ? "SDL3" : "null", dev_frames, target_q, q_mult, slice_frames, slice_yield, bp.enabled,
             audio_prio.before, audio_prio.after, audio_prio.after,
             w64_topo_adapt_session_on() ? "on" : "off",
             audio_prio.target, audio_prio.err, audio_aff);
@@ -493,7 +513,8 @@ static void *xa_mixer_thread(void *arg)
         s0 = s1;
         if (s0 < nframes) {
             pthread_mutex_unlock(&g_xamu);
-            sched_yield();
+            if (slice_yield)
+                sched_yield();
             pthread_mutex_lock(&g_xamu);
         }
         }

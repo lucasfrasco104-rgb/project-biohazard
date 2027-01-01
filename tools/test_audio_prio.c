@@ -81,6 +81,43 @@ int main(void)
     unsetenv("HP_AUDIO_AFFINITY");
     CHECK(hp_audio_affinity_from_env() == 1, "env aff unset wrong");
 
+    /* 3b. HP_XA_MIXER_NICE override (mixer only; HP_AUDIO_PRIO=0 wins). */
+    CHECK(hp_audio_mixer_nice_override(NULL) == 0, "xa unset != off");
+    CHECK(hp_audio_mixer_nice_override("") == 0, "xa empty != off");
+    CHECK(hp_audio_mixer_nice_override("0") == 0, "xa \"0\" != off");
+    CHECK(hp_audio_mixer_nice_override("-8") == -8, "xa \"-8\" != -8");
+    CHECK(hp_audio_mixer_nice_override("-99") == -19, "xa \"-99\" not clamped");
+    CHECK(hp_audio_mixer_nice_override("8") == 0, "xa positive != off");
+    CHECK(hp_audio_mixer_nice_override("-8x") == 0, "xa trailing garbage != off");
+    CHECK(hp_audio_mixer_nice_override("-") == 0, "xa bare minus != off");
+    unsetenv("HP_AUDIO_PRIO");
+    unsetenv("HP_XA_MIXER_NICE");
+    CHECK(hp_audio_mixer_target_from_env() == -16, "xa mix unset != -16");
+    setenv("HP_XA_MIXER_NICE", "-8", 1);
+    CHECK(hp_audio_mixer_target_from_env() == -8, "xa mix -8 wrong");
+    CHECK(hp_audio_prio_target_from_env() == -16, "xa leaked into pump target");
+    setenv("HP_AUDIO_PRIO", "0", 1);
+    CHECK(hp_audio_mixer_target_from_env() == 0, "HP_AUDIO_PRIO=0 must win over xa");
+    unsetenv("HP_AUDIO_PRIO");
+    unsetenv("HP_XA_MIXER_NICE");
+    /* 3c. Exact override steps (Zeze review 16:35): before=-8 with
+     * target -6 must request -6 (the raise-only ladder requests
+     * nothing there). */
+    {
+        int out[8];
+        CHECK(hp_audio_prio_steps_for(-6, -8, 1, out, 8) == 1 && out[0] == -6,
+              "exact steps(-6, before -8) must be {-6}");
+        CHECK(hp_audio_prio_steps_for(-6, -16, 1, out, 8) == 1 && out[0] == -6,
+              "exact steps(-6, before -16) must be {-6}");
+        CHECK(hp_audio_prio_steps_for(-99, 0, 1, out, 8) == 1 && out[0] == -19,
+              "exact steps clamp broken");
+        CHECK(hp_audio_prio_steps_for(0, 0, 1, out, 8) == 0,
+              "exact steps(0) must be empty");
+        CHECK(hp_audio_prio_steps_for(-6, -8, 0, out, 8) == 0,
+              "raise-only steps(-6, before -8) must be empty");
+        CHECK(hp_audio_prio_steps_for(-16, 0, 0, out, 8) == 4 && out[0] == -16 && out[3] == -4,
+              "raise-only steps(-16, before 0) broken");
+    }
     /* 4. Ladders. */
     { static const int w[] = { -16, -12, -8, -4 }; check_ladder(-16, w, 4); }
     { static const int w[] = { -19, -15, -11, -7, -3 }; check_ladder(-19, w, 5); }
@@ -131,6 +168,46 @@ int main(void)
               "apply(0) changed nice");
     }
 
+    /* 5b. Exact apply (Zeze review 16:35): HP_XA_MIXER_NICE must lower
+     * priority from the inherited -8 to -6; the raise-only ladder
+     * would skip both -6 and -2 and leave the thread at -8.
+     * The pure step list proves the -8 -> -6 shape on any host; the
+     * live part needs the host to be allowed to reach nice -8 (root or
+     * RLIMIT_NICE), which is the case on the phone (it reaches -16),
+     * and is skipped with a note otherwise. */
+    {
+        int out[8];
+        int n = hp_audio_prio_steps_for(-6, -8, 1, out, 8);
+        CHECK(n == 1 && out[0] == -6,
+              "exact steps for -8 -> -6: n=%d out0=%d", n, out[0]);
+        CHECK(hp_audio_prio_steps_for(-6, -8, 0, out, 8) == 0,
+              "raise-only steps for -8 -> -6 must be empty");
+        if (setpriority(PRIO_PROCESS, 0, -8) == 0) {
+            hp_audio_prio_result_t r = hp_audio_prio_apply_exact(-6);
+            CHECK(r.before == -8 && r.applied == -6 && r.err == 0 &&
+                  r.after == -6,
+                  "exact apply(-6) from -8: applied=%d err=%d after=%d",
+                  r.applied, r.err, r.after);
+            (void)setpriority(PRIO_PROCESS, 0, -8);
+            g_aff_calls = 0;
+            r = hp_audio_thread_place_exact("audio-mixer", -6, 0, -16, 1);
+            CHECK(g_aff_calls == 0 && r.applied == -6 && r.after == -6,
+                  "place_exact wrong: calls=%d applied=%d after=%d",
+                  g_aff_calls, r.applied, r.after);
+            r = hp_audio_thread_place_exact("audio-mixer", 0, 1, -16, 1);
+            CHECK(g_aff_calls == 1 && strcmp(g_aff_role, "audio-mixer") == 0,
+                  "place_exact legacy path wrong");
+        } else {
+            printf("test_audio_prio: note: host cannot reach nice -8, live -8 -> -6 check skipped\n");
+            g_aff_calls = 0;
+            hp_audio_prio_result_t r =
+                hp_audio_thread_place_exact("audio-mixer", 0, 1, -16, 1);
+            CHECK(g_aff_calls == 1 && strcmp(g_aff_role, "audio-mixer") == 0 &&
+                  r.target == 0 && r.applied == 0,
+                  "place_exact legacy path wrong");
+        }
+        (void)setpriority(PRIO_PROCESS, 0, 8);
+    }
     /* 6. Placement gate: affinity on -> little pref with role;
      * affinity off -> no call. Legacy pump mode (target 0,
      * legacy_apply 0) touches neither priority nor (when off)

@@ -298,6 +298,8 @@ public class Re7Activity extends SDLActivity {
         boolean yieldFutex = (in != null && in.hasExtra("yield_futex")) ? in.getBooleanExtra("yield_futex", true) : prefs.getBoolean(Launcher.PREF_YIELD_FUTEX, true);
         boolean presentProbe = (in != null && in.hasExtra("present_probe")) ? in.getBooleanExtra("present_probe", true) : prefs.getBoolean(Launcher.PREF_PRESENT_PROBE, true);
         boolean slBatch = (in != null && in.hasExtra("sl_batch")) ? in.getBooleanExtra("sl_batch", false) : prefs.getBoolean(Launcher.PREF_SL_BATCH, false);
+        boolean xaNoYield = (in != null && in.hasExtra("xa_no_yield")) ? in.getBooleanExtra("xa_no_yield", false) : prefs.getBoolean(Launcher.PREF_XA_NO_YIELD, false);
+        boolean xaMixerLow = (in != null && in.hasExtra("xa_mixer_low")) ? in.getBooleanExtra("xa_mixer_low", false) : prefs.getBoolean(Launcher.PREF_XA_MIXER_LOW, false);
         // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. The
         // launcher button in Mais opções is the only way to set it
         // (owner does not edit env files). The driver reads
@@ -462,6 +464,12 @@ public class Re7Activity extends SDLActivity {
         // HP_SL_BATCH=1: superlog producer batching (only matters
         // with telemetry ON). 0 = per-call atomics. Default 0.
         nativeSetenv("HP_SL_BATCH", slBatch ? "1" : "0");
+        // HP_XA_SLICE_YIELD=0: mixer skips the sched_yield between
+        // slices (unlock/relock stays). 1 = current behaviour.
+        nativeSetenv("HP_XA_SLICE_YIELD", xaNoYield ? "0" : "1");
+        // HP_XA_MIXER_NICE=-6: mixer nice -16 -> -6 (below game-main
+        // -12 and workers -8). 0 = off (HP_AUDIO_PRIO ladder, -16).
+        nativeSetenv("HP_XA_MIXER_NICE", xaMixerLow ? "-6" : "0");
         if (kraidOff) {
             nativeSetenv("FRR_KRAID", "0");
             nativeSetenv("FRR_LOG", "1");

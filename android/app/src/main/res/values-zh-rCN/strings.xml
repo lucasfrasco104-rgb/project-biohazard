@@ -104,6 +104,8 @@
     <string name="setting_present_probe">Present 计时探针（仅测量）: %1$s</string>
     <string name="setting_kraid_off">关闭 Kraid（FRR_KRAID=0）: %1$s</string>
     <string name="setting_sl_batch">superlog 批量统计（A/B 对比，仅遥测开启时有效）: %1$s</string>
+    <string name="setting_xa_no_yield">混音器切片间不做 yield（A/B，音频；解锁保留）：%1$s</string>
+    <string name="setting_xa_mixer_low">混音器 nice 降为 -6，低于游戏（A/B，音频）：%1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -459,6 +461,8 @@
     <string name="caption_present_probe">仅测量：每 150 帧在日志里记录 present 每一步花了多久。不改变游戏。默认开启，可关闭；下次启动游戏时生效。</string>
     <string name="caption_kraid_off">警告：使用 DXVK 2.7.1 时，打开此开关后游戏在启动约 43 秒后崩溃（SIGSEGV，2027-01-01 11:41 测试）；2.7.1 没有 R11G11B10 重映射，Kraid 是防止 kfail470 panic 的唯一保护。请保持关闭。在游戏进程中关闭 FristOneRR v4.0.1 的 Kraid 处理（FRR_KRAID=0，并加 FRR_LOG=1）。默认关闭；下次启动游戏时生效。</string>
     <string name="caption_sl_batch">仅在遥测开启时有效。每次边界先记到每线程的暂存里，每 1024 条再一次性写回，而不是每次调用都对线程间共享的计数器做原子加一。总计最多滞后每线程 1024 条。默认关闭；开启导出 HP_SL_BATCH=1，关闭导出 0；下次启动游戏时生效。</string>
+    <string name="caption_xa_no_yield">只去掉 XAudio2 混音器切片之间的 sched_yield；互斥锁的解锁/加锁保留。10117 遥测：切片间 sched_yield 占采样的 3,77%，全部在混音器，九成以上没有线程在等。默认关闭；开启导出 HP_XA_SLICE_YIELD=0，关闭导出 1（当前行为）；在混音器启动时读取一次。对比方法：关着玩一局、开着玩一局，看 hosttop 里的 sched_yield 一行和 fps。没有黑屏风险。下次启动游戏时生效。</string>
+    <string name="caption_xa_mixer_low">把 XAudio2 混音器的 nice 从 -16（高于 game-main 的 -12 和 worker 的 -8，在同样两个核心上）改为 -6（低于两者）。nice 阶梯仍会检查；env 文件里的 HP_AUDIO_PRIO=0 仍然优先。默认关闭；开启导出 HP_XA_MIXER_NICE=-6，关闭导出 0。在日志里看 "[xaudio2] mixer thread started"（nice -6 和 nice_achieved=）以及 yieldtop/main 时间。没有黑屏风险。下次启动游戏时生效。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>

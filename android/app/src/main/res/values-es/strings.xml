@@ -104,6 +104,8 @@
     <string name="setting_present_probe">Sonda de tiempo del present (solo medición): %1$s</string>
     <string name="setting_kraid_off">Kraid desactivado (FRR_KRAID=0): %1$s</string>
     <string name="setting_sl_batch">Lote en el superlog (A/B, solo con telemetría activada): %1$s</string>
+    <string name="setting_xa_no_yield">Mixer sin yield entre cortes (A/B, audio; unlock sigue): %1$s</string>
+    <string name="setting_xa_mixer_low">Mixer con nice -6, debajo del juego (A/B, audio): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (estable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -459,6 +461,8 @@
     <string name="caption_present_probe">Solo mide: cada 150 fotogramas escribe en el log cuánto tardó cada paso del present. No cambia el juego. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego.</string>
     <string name="caption_kraid_off">Aviso: con DXVK 2.7.1 el juego CRASHEÓ (SIGSEGV) unos 43 s después de abrir con este botón activado (prueba del 01/01/2027 11:41); el 2.7.1 no tiene el remap R11G11B10, así que Kraid es la única protección contra el panic kfail470. Déjalo desactivado. Desactiva la pasada Kraid de FristOneRR v4.0.1 en el proceso del juego (FRR_KRAID=0 y FRR_LOG=1). Desactivado por defecto; se aplica al próximo inicio del juego.</string>
     <string name="caption_sl_batch">Solo cuenta con la telemetría activada. Acumula cada frontera en un búfer por hilo y lo vuelca cada 1024 notas, en vez de un incremento atómico por llamada en contadores compartidos entre los hilos. Los totales se atrasan menos de 1024 notas por hilo. Desactivado por defecto; activado exporta HP_SL_BATCH=1, desactivado exporta 0; se aplica al próximo inicio del juego.</string>
+    <string name="caption_xa_no_yield">Quita solo el sched_yield entre los cortes del mixer de XAudio2; el unlock/relock del mutex sigue. Telemetría 10117: el sched_yield entre cortes era 3,77% de las muestras, todo en el mixer, más del 90% sin nadie esperando. Apagado por defecto; encendido exporta HP_XA_SLICE_YIELD=0, apagado exporta 1 (comportamiento actual); se lee una vez al inicio del mixer. Para comparar: juega una sesión apagado y otra encendido y mira la línea sched_yield del hosttop y los fps. Sin riesgo de pantalla negra. Aplica en el próximo inicio del juego.</string>
+    <string name="caption_xa_mixer_low">Cambia el nice del mixer de XAudio2 de -16 (encima del game-main, que está en -12, y de los workers, en -8, en los mismos dos núcleos) a -6 (debajo de ambos). La escalera de nice se sigue comprobando; HP_AUDIO_PRIO=0 en el archivo de env sigue teniendo prioridad. Apagado por defecto; encendido exporta HP_XA_MIXER_NICE=-6, apagado exporta 0. Mira en el log "[xaudio2] mixer thread started" (nice -6 y nice_achieved=) y el yieldtop/tiempo del main. Sin riesgo de pantalla negra. Aplica en el próximo inicio del juego.</string>
     <string name="caption_turbo">Impulso solo para Adreno. Sin efecto en Mali.</string>
     <string name="caption_perf_log">Graba telemetría detallada de rendimiento en el log para diagnóstico.</string>
     <string name="caption_gpu_prof">Graba tiempos de GPU en el log para diagnóstico; costo pequeño.</string>
