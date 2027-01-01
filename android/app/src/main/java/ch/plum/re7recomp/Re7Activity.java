@@ -238,6 +238,18 @@ public class Re7Activity extends SDLActivity {
          * contract; SDL/Activity handle it, we never read b). */
         setIntent(Launcher.normalizeIntent(getIntent()));
         super.onCreate(b);
+        // Shared marker for the Launcher (other process): its pid. The
+        // return-from-game backup polls /proc/<pid> until this process
+        // is gone (onDestroy ends with Process.killProcess), so it
+        // never reads saves while the game is still closing them.
+        try {
+            File pidFile = new File(Launcher.userDir(this), Launcher.GAME_PID_FILE);
+            File pidParent = pidFile.getParentFile();
+            if (pidParent != null) pidParent.mkdirs();
+            try (FileOutputStream fo = new FileOutputStream(pidFile)) {
+                fo.write(Integer.toString(Process.myPid()).getBytes());
+            }
+        } catch (Throwable ignored) { }
         /* Predictive back (Android 13+/16 gesture): with
          * enableOnBackInvokedCallback in the manifest, the system routes
          * gesture back here instead of onBackPressed/KEYCODE_BACK. Register
@@ -276,15 +288,25 @@ public class Re7Activity extends SDLActivity {
         if (padView != null) padView.setFpsCap(fpsCap);
         boolean thermalAdaptive = (in != null && in.hasExtra("thermal_adaptive")) ? in.getBooleanExtra("thermal_adaptive", false) : prefs.getBoolean(Launcher.PREF_THERMAL_ADAPTIVE, false);
         boolean topoAdapt = (in != null && in.hasExtra("topo_adapt")) ? in.getBooleanExtra("topo_adapt", true) : prefs.getBoolean(Launcher.PREF_TOPO_ADAPT, true);
-        boolean tsoFast = (in != null && in.hasExtra("tso_fast")) ? in.getBooleanExtra("tso_fast", false) : prefs.getBoolean(Launcher.PREF_TSO_FAST, false);
+        boolean tsoFast = (in != null && in.hasExtra("tso_fast")) ? in.getBooleanExtra("tso_fast", true) : prefs.getBoolean(Launcher.PREF_TSO_FAST, true);
         boolean workerYield = (in != null && in.hasExtra("worker_yield")) ? in.getBooleanExtra("worker_yield", false) : prefs.getBoolean(Launcher.PREF_WORKER_YIELD, false);
-        boolean jitL1Secpu = (in != null && in.hasExtra("jit_l1_secpu")) ? in.getBooleanExtra("jit_l1_secpu", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_SECPU, false);
-        boolean jitL1Once = (in != null && in.hasExtra("jit_l1_once")) ? in.getBooleanExtra("jit_l1_once", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_ONCE, false);
-        boolean jitPause = (in != null && in.hasExtra("jit_pause")) ? in.getBooleanExtra("jit_pause", false) : prefs.getBoolean(Launcher.PREF_JIT_PAUSE, false);
-        boolean jitFlags = (in != null && in.hasExtra("jit_flags")) ? in.getBooleanExtra("jit_flags", false) : prefs.getBoolean(Launcher.PREF_JIT_FLAGS, false);
-        boolean jitTsoRmw = (in != null && in.hasExtra("jit_tso_rmw")) ? in.getBooleanExtra("jit_tso_rmw", false) : prefs.getBoolean(Launcher.PREF_JIT_TSO_RMW, false);
-        boolean yieldFutex = (in != null && in.hasExtra("yield_futex")) ? in.getBooleanExtra("yield_futex", false) : prefs.getBoolean(Launcher.PREF_YIELD_FUTEX, false);
-        boolean presentProbe = (in != null && in.hasExtra("present_probe")) ? in.getBooleanExtra("present_probe", false) : prefs.getBoolean(Launcher.PREF_PRESENT_PROBE, false);
+        boolean jitL1Secpu = (in != null && in.hasExtra("jit_l1_secpu")) ? in.getBooleanExtra("jit_l1_secpu", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_SECPU, true);
+        boolean jitL1Once = (in != null && in.hasExtra("jit_l1_once")) ? in.getBooleanExtra("jit_l1_once", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_ONCE, true);
+        boolean jitPause = (in != null && in.hasExtra("jit_pause")) ? in.getBooleanExtra("jit_pause", true) : prefs.getBoolean(Launcher.PREF_JIT_PAUSE, true);
+        boolean jitFlags = (in != null && in.hasExtra("jit_flags")) ? in.getBooleanExtra("jit_flags", true) : prefs.getBoolean(Launcher.PREF_JIT_FLAGS, true);
+        boolean jitTsoRmw = (in != null && in.hasExtra("jit_tso_rmw")) ? in.getBooleanExtra("jit_tso_rmw", true) : prefs.getBoolean(Launcher.PREF_JIT_TSO_RMW, true);
+        boolean yieldFutex = (in != null && in.hasExtra("yield_futex")) ? in.getBooleanExtra("yield_futex", true) : prefs.getBoolean(Launcher.PREF_YIELD_FUTEX, true);
+        boolean presentProbe = (in != null && in.hasExtra("present_probe")) ? in.getBooleanExtra("present_probe", true) : prefs.getBoolean(Launcher.PREF_PRESENT_PROBE, true);
+        // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. The
+        // launcher button in Mais opções is the only way to set it
+        // (owner does not edit env files). The driver reads
+        // FRR_KRAID once at process boot; "0" disables the Kraid
+        // pass (mask 0x0). FRR_LOG=1 rides the same switch so the
+        // log prints "[FristOneRR] ... kraid mask=0x0" as proof for
+        // the A/B (it is not enabled on normal runs: the driver has
+        // many [FristOneRR] diagnostics). debug.re7recomp.env still
+        // wins natively (env_from_property runs after this).
+        boolean kraidOff = (in != null && in.hasExtra("kraid_off")) ? in.getBooleanExtra("kraid_off", false) : prefs.getBoolean(Launcher.PREF_KRAID_OFF, false);
         boolean fpsHud = (in != null && in.hasExtra("fps_hud")) ? in.getBooleanExtra("fps_hud", false) : prefs.getBoolean(Launcher.PREF_FPS_HUD, false);
         boolean adrenoTurbo = (in != null && in.hasExtra("adreno_turbo")) ? in.getBooleanExtra("adreno_turbo", false) : prefs.getBoolean(Launcher.PREF_ADRENO_TURBO, false);
         /* The 250 Hz sampling profiler (W64_PROF) is opt-in (default off
@@ -380,7 +402,8 @@ public class Re7Activity extends SDLActivity {
         // boot; toggling in the launcher applies next game start.
         // debug.re7recomp.env HP_TOPO_ADAPT=1/0 still wins natively.
         nativeSetenv("HP_TOPO_ADAPT", topoAdapt ? "1" : "0");
-        // TSO mode 4 (opt-in, default OFF): SE64_JIT_TSO=4 emits
+        // TSO mode 4 (default ON since 10116, owner order 2026-12-31;
+        // the launcher toggle can turn it OFF): SE64_JIT_TSO=4 emits
         // LDAPR/STLR (FEAT_LRCPC, hwcap-gated in the JIT with
         // automatic fallback to mode 3 and its own -t4- cache).
         // Off exports explicit 3, the proven LDAR/STLR default
@@ -406,10 +429,12 @@ public class Re7Activity extends SDLActivity {
         // next game start; measure frame ms, no FPS claim.
         nativeSetenv("HP_WORKER_YIELD", workerYield ? "1" : "0");
         // New opt-ins of the 10113/10114 wave (owner order 2026-12-31:
-        // a launcher button for each, Mais opções). All default OFF;
-        // off exports an explicit value that the parser rejects (0),
-        // the proven default. debug.re7recomp.env still wins natively
-        // (env_from_property runs after this). Applies next game start.
+        // a launcher button for each, Mais opções). Default ON since
+        // 10116 (he tested them ON in 10115 and said it clearly
+        // improved); off exports an explicit value that the parser
+        // rejects (0), the proven default. debug.re7recomp.env still
+        // wins natively (env_from_property runs after this). Applies
+        // next game start.
         // HP_JIT_L1_SECPU: 2 = SeCpu L1 with the 64-byte aligned
         // SeCpu (10112+); 0 = TLS L1 (proven 10104 default).
         nativeSetenv("HP_JIT_L1_SECPU", jitL1Secpu ? "2" : "0");
@@ -433,6 +458,10 @@ public class Re7Activity extends SDLActivity {
         // HP_DXVK_PRESENT_PROBE=1: measurement only (DXVK 3.2.1 logs
         // present phase avg/max ms every 150 presents). 0 = off.
         nativeSetenv("HP_DXVK_PRESENT_PROBE", presentProbe ? "1" : "0");
+        if (kraidOff) {
+            nativeSetenv("FRR_KRAID", "0");
+            nativeSetenv("FRR_LOG", "1");
+        }
         nativeSetenv("HP_CHEAT_HEALTH", cheatHealth ? "1" : "0");
         nativeSetenv("HP_CHEAT_AMMO", cheatAmmo ? "1" : "0");
         nativeSetenv("HP_CHEAT_NO_RELOAD", cheatNoReload ? "1" : "0");
@@ -1299,7 +1328,8 @@ public class Re7Activity extends SDLActivity {
                         "v" + BuildConfig.VERSION_NAME + " ("
                                 + BuildConfig.VERSION_CODE + ")",
                         p.getString(Launcher.PREF_AUTO_BACKUP_FP, ""),
-                        cut > 0 ? last.substring(0, cut) : last, null);
+                        cut > 0 ? last.substring(0, cut) : last, null,
+                        false);
                 p.edit().putLong(Launcher.PREF_AUTO_BACKUP_AT,
                         System.currentTimeMillis()).apply();
                 final int msg;

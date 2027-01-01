@@ -577,7 +577,13 @@ static inline int se_hle_fast(SeCpu *sc, uint64_t target)
 
 /* Called by Cranelift JIT when a guest CALL/JMP lands outside PE images
  * (HLE sentinels 0xE5E3xxxx, DXVK native COM vtables, or return sentinel 0). */
-static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
+/* 10116 (secao 27j): only for diagnostics -- the build uses
+ * -fvisibility=hidden, so dladdr() in the guest sampler showed this
+ * function as "? libmain". Default visibility + external linkage puts
+ * the name in .dynsym so the next hosttop line names it. No hot-path
+ * change (same code, same call through sc->dispatch). */
+__attribute__((visibility("default")))
+int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
 {
     uint64_t ret_addr = rd64(sc->r[4]);
     if (__builtin_expect(g_w64_prof_enabled, 0)) {

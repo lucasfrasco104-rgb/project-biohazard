@@ -102,6 +102,7 @@
     <string name="setting_jit_tso_rmw">Merged TSO RMW (recompiles cache on first use): %1$s</string>
     <string name="setting_yield_futex">Futex wait on yield (experimental): %1$s</string>
     <string name="setting_present_probe">Present timing probe (measurement only): %1$s</string>
+    <string name="setting_kraid_off">Kraid off (FRR_KRAID=0): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -142,6 +143,7 @@
     <string name="status_dxvk_cache_cleared">DXVK/pipeline cache cleared. Shaders will recompile on next launch; JIT cache was kept.</string>
     <string name="status_mesa_cache_cleared">Mesa/driver cache cleared. JIT and DXVK caches were kept.</string>
     <string name="status_jit_cache_empty">empty</string>
+    <string name="status_cache_measuring">measuring...</string>
     <string name="status_log_copied">Diagnostic header + runtime log copied to clipboard (%1$d KB).</string>
     <string name="status_log_empty">No runtime log found yet. Diagnostic header copied to clipboard.</string>
     <string name="status_log_exported">Log exported for GitHub (%1$d KB).</string>
@@ -445,15 +447,16 @@
     <string name="caption_shader_threads">Parallel shader compilation threads. 2 is gentler during gameplay; 4 compiles faster but can hitch.</string>
     <string name="caption_thermal_adaptive">Lowers the FPS cap when the phone heats up, to avoid a hard slowdown.</string>
     <string name="caption_topo_adapt">Lets game workers also use the two big cores, capped below the main thread. On by default; applies on next game start; test the same scene on/off.</string>
-    <string name="caption_tso_fast">Test only: lighter CPU memory ordering (LDAPR instead of LDAR). Off by default; applies on next game start. The first session with it on recompiles the JIT cache, so do not measure FPS in that session; measure from the second session on. Turning it off returns to the proven default.</string>
+    <string name="caption_tso_fast">Lighter CPU memory ordering (LDAPR instead of LDAR). On by default; can be turned off; applies on next game start. The first session with it on recompiles the JIT cache, so do not measure FPS in that session; measure from the second session on. Turning it off returns to the proven default.</string>
     <string name="caption_worker_yield">Test only: a worker thread spinning in a tight wait loop naps 0.1 ms instead of every 32nd yield, freeing its core. Off by default; applies on next game start. It can help or make frame time worse, so measure the same heavy stretch with it off and on. Turning it off returns to the proven default.</string>
-    <string name="caption_jit_l1_secpu">Keeps the JIT dispatch shortcut in the CPU core instead of the thread memory. Off by default; applies on next game start. If the game gets slower, turn it off.</string>
-    <string name="caption_jit_l1_once">Looks up the JIT shortcut once per call instead of every time. Off by default; applies on next game start.</string>
-    <string name="caption_jit_pause">The CPU PAUSE stops emitting a memory barrier. Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
-    <string name="caption_jit_flags">Lets the JIT drop more useless instructions (dead flags). Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
-    <string name="caption_jit_tso_rmw">Merges the two alignment checks of each TSO memory operation into one. Off by default; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
-    <string name="caption_yield_futex">A worker thread in a short wait sleeps up to 0.2 ms on a futex instead of calling sched_yield. Off by default; applies on next game start.</string>
-    <string name="caption_present_probe">Measures only: every 150 frames it writes to the log how long each present step took. It does not change the game. Off by default; applies on next game start.</string>
+    <string name="caption_jit_l1_secpu">Keeps the JIT dispatch shortcut in the CPU core instead of the thread memory. On by default; can be turned off; applies on next game start. If the game gets slower, turn it off.</string>
+    <string name="caption_jit_l1_once">Looks up the JIT shortcut once per call instead of every time. On by default; can be turned off; applies on next game start.</string>
+    <string name="caption_jit_pause">The CPU PAUSE stops emitting a memory barrier. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_jit_flags">Lets the JIT drop more useless instructions (dead flags). On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_jit_tso_rmw">Merges the two alignment checks of each TSO memory operation into one. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
+    <string name="caption_yield_futex">A worker thread in a short wait sleeps up to 0.2 ms on a futex instead of calling sched_yield. On by default; can be turned off; applies on next game start.</string>
+    <string name="caption_present_probe">Measures only: every 150 frames it writes to the log how long each present step took. It does not change the game. On by default; can be turned off; applies on next game start.</string>
+    <string name="caption_kraid_off">Turns off the Kraid pass of FristOneRR v4.0.1 in the game process (FRR_KRAID=0, plus FRR_LOG=1 so the log shows the driver\'s kraid mask at boot). Off by default; test switch; applies on next game start.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

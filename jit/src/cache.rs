@@ -761,10 +761,23 @@ fn scan_cache_file(
     magic: &[u8; 8],
     version: u32,
     pe_size: u64,
-    mut collect_vas: Option<&mut Vec<u64>>,
+    collect_vas: Option<&mut Vec<u64>>,
 ) -> Option<ScanResult> {
     let file_len = fs::metadata(path).map(|m| m.len()).ok()?;
     let file = File::open(path).ok()?;
+    scan_cache_reader(file, file_len, magic, version, pe_size, collect_vas)
+}
+
+/// Same scan over any Read+Seek source (file, or a counting wrapper in
+/// tests that asserts the buffer is not thrown away per record).
+fn scan_cache_reader<R: Read + Seek>(
+    file: R,
+    file_len: u64,
+    magic: &[u8; 8],
+    version: u32,
+    pe_size: u64,
+    mut collect_vas: Option<&mut Vec<u64>>,
+) -> Option<ScanResult> {
     let mut f = BufReader::with_capacity(1024 * 1024, file);
     let mut hdr = [0u8; 24];
     f.read_exact(&mut hdr).ok()?;
@@ -832,7 +845,15 @@ fn scan_cache_file(
             stop_reason = "bad_reloc";
             break;
         }
-        if f.seek(SeekFrom::Current(code_len as i64)).is_err() {
+        // seek_relative (not seek(SeekFrom::Current)): BufReader::seek
+        // discards the whole 1 MiB buffer on every call, so each record
+        // forced a fresh 1 MiB read from storage. Measured on a synthetic
+        // 18 MiB / 20k-record cache: seek() read 19452 MiB (one refill
+        // per record), seek_relative() read 18 MiB (the file once).
+        // On the device this scan is the jit-pre-spawn thread: it burned
+        // ~19 s sys + ~11 s user CPU in 4 min 19 s on a little core and
+        // was still running at the end of the session.
+        if f.seek_relative(code_len as i64).is_err() {
             stop_reason = "seek_error";
             break;
         }
@@ -1872,6 +1893,56 @@ mod tests {
         let (path, vas) = stale_manifest(&dir, sha, pe_size, &current, 0x14000_0000, 0x14100_0000).unwrap();
         assert_eq!(path, stale);
         assert_eq!(vas, vec![0x14000_2000, 0x14000_1000]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for the 2027-01-01 jit-pre-spawn CPU burn: the scan
+    /// used seek(SeekFrom::Current), and BufReader::seek drops its whole
+    /// buffer, so every record re-read a full 1 MiB from storage (a
+    /// 588 MiB cache became ~600 GiB of reads on the device thread).
+    /// The scan must read each byte of the file about once.
+    #[test]
+    fn scan_cache_file_reads_the_file_once_not_per_record() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Counting { inner: File, bytes: Arc<AtomicU64> }
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for Counting {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> { self.inner.seek(pos) }
+        }
+        let sha = "fedcba9876543210";
+        let pe_size = 0x1234_5000u64;
+        let dir = migrate_test_dir("scan_once");
+        let path = dir.join(format!("re2jit-v5-aarch64-c7-t0-r0-h{HELPER_COUNT}a{HELPER_ABI}-{sha}.bin"));
+        let good = || CompiledCode { bytes: vec![0xC3; 4096], relocs: vec![] };
+        let recs: Vec<(u64, u32, CompiledCode)> = (0..400u64)
+            .map(|i| (0x14000_1000 + i * 16, 0, good()))
+            .collect();
+        write_manual_cache_hdr(&path, PREV_CACHE_MAGIC, PREV_CACHE_VERSION, pe_size, &recs);
+        let file_len = fs::metadata(&path).unwrap().len();
+        assert!(file_len > 1024 * 1024, "fixture must exceed the 1 MiB BufReader buffer");
+        let counter = Arc::new(AtomicU64::new(0));
+        let counting = Counting { inner: File::open(&path).unwrap(), bytes: Arc::clone(&counter) };
+        let mut vas = Vec::new();
+        let scan = scan_cache_reader(
+            counting, file_len, PREV_CACHE_MAGIC, PREV_CACHE_VERSION, pe_size, Some(&mut vas),
+        ).unwrap();
+        assert_eq!(scan.records, 400);
+        assert_eq!(scan.stop_reason, "eof");
+        assert_eq!(vas.len(), 400);
+        let read = counter.load(Ordering::Relaxed);
+        // One pass over the file (plus at most the read that hits EOF).
+        // With seek(SeekFrom::Current) this was ~400x file_len.
+        assert!(
+            read <= file_len + 1024 * 1024,
+            "scan re-read the file: {read} bytes read for a {file_len}-byte cache"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

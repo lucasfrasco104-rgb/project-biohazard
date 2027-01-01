@@ -36,11 +36,22 @@ CCACHE_ARGS=""
 if command -v ccache >/dev/null 2>&1; then
   export CCACHE_DIR="${CCACHE_DIR:-$ROOT/work/ccache}"
   export CCACHE_BASEDIR="$ROOT"
+  # CI miss fix (2027-01-01): ccache's default compiler_check is
+  # "mtime". The CI Docker image is rebuilt from scratch every run
+  # (the NDK is downloaded again), so clang's mtime changes every
+  # run and EVERY object missed (runs 119/121/122: 2348 cacheable
+  # calls, 0 hits). "content" hashes the compiler binary instead,
+  # so an identical clang re-installed in a new image still hits.
+  # Same model as before: identical preprocessed source + flags +
+  # compiler content -> same object.
+  export CCACHE_COMPILERCHECK=content
   mkdir -p "$CCACHE_DIR"
-  ccache --max-size=2G >/dev/null 2>&1 || true
+  # 2G was hit: 29 cleanups in run 122 (cache 1.76/2.00 GB) threw
+  # away entries the next run needed. 3G fits one full backend set.
+  ccache --max-size=3G >/dev/null 2>&1 || true
   ccache --zero-stats >/dev/null 2>&1 || true
   CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
-  echo "ccache enabled: $CCACHE_DIR"
+  echo "ccache enabled: $CCACHE_DIR (compiler_check=$CCACHE_COMPILERCHECK)"
 fi
 # shellcheck disable=SC2086
 $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" $CCACHE_ARGS \

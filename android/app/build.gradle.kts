@@ -114,8 +114,15 @@ android {
         // recompile the JIT cache on first use). Plus [sys]
         // curmask/maxmhz/cpuset_top logging. Owner order: "pode
         // subir quando concluir".
-        versionCode = 10115
-        versionName = "1.0.41-aot.3"
+        // 10116 = 10115 + secao 24 (gate warm_cache_pdata encerra
+        // o jit-pre-spawn), 25, 26, 27 (hot_cfg no ThreadL1, ramos
+        // frios do nt_direct, se_dispatch_bridge visivel no dladdr)
+        // e 28 (CS/SRW inline com caminho contendido fora de linha),
+        // AutoBackup/backup em thread, insets imersivos, Kraid OFF
+        // default, export com appendHead 16 KB, 7 botoes + TSO
+        // rapido default ON. Owner order: "pode subir com tudo!!".
+        versionCode = 10116
+        versionName = "1.0.41-aot.4"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

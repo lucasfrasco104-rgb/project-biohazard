@@ -102,6 +102,7 @@
     <string name="setting_jit_tso_rmw">Zusammengeführtes TSO-RMW (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
     <string name="setting_yield_futex">Futex-Warten beim Yield (experimentell): %1$s</string>
     <string name="setting_present_probe">Present-Zeitmessung (nur Messung): %1$s</string>
+    <string name="setting_kraid_off">Kraid aus (FRR_KRAID=0): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -142,6 +143,7 @@
     <string name="status_dxvk_cache_cleared">DXVK-/Pipeline-Cache geleert. Shader werden beim nächsten Start neu kompiliert; der JIT-Cache blieb erhalten.</string>
     <string name="status_mesa_cache_cleared">Mesa-/Treiber-Cache geleert. JIT- und DXVK-Cache blieben erhalten.</string>
     <string name="status_jit_cache_empty">leer</string>
+    <string name="status_cache_measuring">messend...</string>
     <string name="status_log_copied">Diagnose-Header + Runtime-Log in die Zwischenablage kopiert (%1$d KB).</string>
     <string name="status_log_empty">Noch kein Runtime-Log vorhanden. Diagnose-Header wurde kopiert.</string>
     <string name="status_log_exported">Log für GitHub exportiert (%1$d KB).</string>
@@ -445,15 +447,16 @@
     <string name="caption_shader_threads">Parallele Shader-Kompilier-Threads. 2 ist im Spiel schonender; 4 kompiliert schneller, kann aber ruckeln.</string>
     <string name="caption_thermal_adaptive">Senkt die FPS-Grenze bei Hitze, um einen harten Einbruch zu vermeiden.</string>
     <string name="caption_topo_adapt">Lässt Spiel-Worker auch die zwei starken Kerne nutzen, unterhalb des Haupt-Threads. Standardmäßig an; gilt ab dem nächsten Spielstart; gleiche Szene ein/aus testen.</string>
-    <string name="caption_tso_fast">Nur zum Testen: leichtere CPU-Speicherordnung (LDAPR statt LDAR). Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit wird der JIT-Cache neu kompiliert, also keine FPS in dieser Sitzung messen; erst ab der zweiten messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
+    <string name="caption_tso_fast">Leichtere CPU-Speicherordnung (LDAPR statt LDAR). Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit wird der JIT-Cache neu kompiliert, also keine FPS in dieser Sitzung messen; erst ab der zweiten messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
     <string name="caption_worker_yield">Nur zum Testen: Ein Worker-Thread, der in einer engen Warteschleife kreist, pausiert 0,1 ms statt jedes 32. Yields und gibt seinen Kern frei. Standardmäßig aus; gilt ab dem nächsten Spielstart. Es kann helfen oder die Frame-Zeit verschlechtern, also dieselbe schwere Stelle aus und an messen. Ausschalten kehrt zum bewährten Standard zurück.</string>
-    <string name="caption_jit_l1_secpu">Hält die JIT-Dispatch-Abkürzung im CPU-Kern statt im Thread-Speicher. Standardmäßig aus; gilt ab dem nächsten Spielstart. Wenn das Spiel langsamer wird, ausschalten.</string>
-    <string name="caption_jit_l1_once">Sucht die JIT-Abkürzung einmal pro Aufruf statt jedes Mal. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
-    <string name="caption_jit_pause">Das CPU-PAUSE gibt keine Speicherbarriere mehr aus. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
-    <string name="caption_jit_flags">Lässt den JIT mehr nutzlose Befehle (tote Flags) weglassen. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
-    <string name="caption_jit_tso_rmw">Führt die zwei Ausrichtungsprüfungen jeder TSO-Speicheroperation zu einer zusammen. Standardmäßig aus; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
-    <string name="caption_yield_futex">Ein Worker-Thread in kurzer Wartezeit schläft bis zu 0,2 ms an einem Futex statt sched_yield aufzurufen. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
-    <string name="caption_present_probe">Misst nur: Alle 150 Frames schreibt es ins Log, wie lange jeder Present-Schritt gedauert hat. Es ändert das Spiel nicht. Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_jit_l1_secpu">Hält die JIT-Dispatch-Abkürzung im CPU-Kern statt im Thread-Speicher. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. Wenn das Spiel langsamer wird, ausschalten.</string>
+    <string name="caption_jit_l1_once">Sucht die JIT-Abkürzung einmal pro Aufruf statt jedes Mal. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_jit_pause">Das CPU-PAUSE gibt keine Speicherbarriere mehr aus. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_jit_flags">Lässt den JIT mehr nutzlose Befehle (tote Flags) weglassen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_jit_tso_rmw">Führt die zwei Ausrichtungsprüfungen jeder TSO-Speicheroperation zu einer zusammen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
+    <string name="caption_yield_futex">Ein Worker-Thread in kurzer Wartezeit schläft bis zu 0,2 ms an einem Futex statt sched_yield aufzurufen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_present_probe">Misst nur: Alle 150 Frames schreibt es ins Log, wie lange jeder Present-Schritt gedauert hat. Es ändert das Spiel nicht. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_kraid_off">Schaltet den Kraid-Durchlauf von FristOneRR v4.0.1 im Spielprozess ab (FRR_KRAID=0, dazu FRR_LOG=1, damit das Log die Kraid-Maske des Treibers beim Start zeigt). Standardmäßig aus; Testschalter; gilt ab dem nächsten Spielstart.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>

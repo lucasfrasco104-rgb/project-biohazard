@@ -388,6 +388,18 @@ jobs:
         if: always()
         run: sudo rm -f work/release.keystore
 
+      - name: Fix cache ownership (Docker build runs as root)
+        # 2027-01-01: the Docker build writes work/gradle, work/ccache,
+        # work/cargo and third_party as root, so actions/cache/save failed with
+        # "tar: ... Cannot open: Permission denied" (run 122: third_party
+        # and Gradle caches were never saved, and the next run restored
+        # nothing: "Cache not found"). Only out/ was chowned before.
+        if: always()
+        run: |
+          for d in work/gradle work/ccache work/cargo third_party; do
+            if [ -e "$d" ]; then sudo chown -R "$(id -u):$(id -g)" "$d" || true; fi
+          done
+
       - name: Verify APK contains all required native libs
         run: |
           # CI gate: refuse to upload an APK missing a backend .so. The loader

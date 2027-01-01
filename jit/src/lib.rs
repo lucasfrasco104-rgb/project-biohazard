@@ -643,6 +643,25 @@ fn engine() -> &'static JitEngine {
     ENGINE.get_or_init(JitEngine::new)
 }
 
+/// 10116 (secao 27): lookup through the per-thread cached engine
+/// pointer (same table as nt_fast_lookup_global_at, no OnceLock load).
+#[inline(always)]
+pub(crate) unsafe fn nt_fast_lookup_engine_at(
+    eng: *const JitEngine,
+    entry: u64,
+    l1: *mut crate::arena::ThreadL1,
+    slot: *mut *mut core::ffi::c_void,
+) -> Option<(SeNtFn64, bool)> {
+    (*eng).nt_fast_lookup_at(entry, l1, slot)
+}
+/// 10116 (secao 27): raw engine pointer for the per-thread hot config
+/// (arena::ThreadL1.hot_engine). ENGINE is a OnceLock that is never
+/// reset, so the pointer is valid for the whole process.
+#[inline(always)]
+pub(crate) fn engine_ptr() -> *const JitEngine {
+    engine() as *const JitEngine
+}
+
 #[inline(always)]
 pub(crate) fn nt_fast_lookup_global(
     entry: u64,

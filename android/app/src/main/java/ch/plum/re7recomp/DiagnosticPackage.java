@@ -63,6 +63,10 @@ final class DiagnosticPackage {
      *  recording whole; the cap only guards against a corrupt or
      *  planted oversized file. */
     static final long MAX_HOTFIRST_BYTES = 1024L * 1024L;
+    /** Head of mali_crash_log.txt kept beside the tail: the driver
+     *  prints its boot lines (e.g. "[FristOneRR] ... kraid mask=0x0")
+     *  at the very top, which the tail cap drops once the log grows. */
+    static final long MAX_CRASH_HEAD_BYTES = 16L * 1024L;
     static final int MAX_TEXT_BYTES = 256 * 1024;
     /** Resumo parses at most this much of the runtime tail (the same
      *  bound the session-summary dialog uses). */
@@ -76,6 +80,8 @@ final class DiagnosticPackage {
     static final String ENTRY_RUNTIME = "runtime.log";
     static final String ENTRY_ETIQUETAS = "etiquetas.txt";
     static final String ENTRY_HOTFIRST = "hp_hotfirst.txt";
+    static final String ENTRY_PREV_RUNTIME = "logs/runtime_prev.log";
+    static final String ENTRY_CRASH_HEAD = "mali_crash_log_head.txt";
 
     private DiagnosticPackage() { }
 
@@ -99,6 +105,7 @@ final class DiagnosticPackage {
         byte[] data = new byte[0];
         long originalBytes = -1; // -1 = absent/refused
         String note = "";        // manifest note when absent/refused
+        String name = "";        // zip entry name when it differs (logs/runtime_*.log)
         boolean truncated() { return originalBytes > data.length; }
     }
 
@@ -125,13 +132,31 @@ final class DiagnosticPackage {
         Tail crash = readTail(userDir == null ? null
                 : new File(userDir, "mali_crash_log.txt"), MAX_CRASH_BYTES);
         String crashName = "mali_crash_log.txt";
+        File crashFile = userDir == null ? null
+                : new File(userDir, "mali_crash_log.txt");
         if (crash.originalBytes < 0 && userDir != null) {
             Tail stderr = readTail(new File(userDir, "stderr.log"), MAX_CRASH_BYTES);
             if (stderr.originalBytes >= 0) {
                 crash = stderr;
                 crashName = "stderr.log";
+                crashFile = new File(userDir, "stderr.log");
             }
         }
+        // Boot head of the crash log, only when the tail had to drop
+        // the beginning (small logs already ship whole).
+        Tail crashHead = new Tail();
+        if (crashFile != null && crash.originalBytes >= 0
+                && crash.truncated()) {
+            crashHead = readBounded(crashFile, MAX_CRASH_HEAD_BYTES, false);
+            if (crashHead.originalBytes < 0) crashHead.data = new byte[0];
+        }
+        /* archive_prev_log() in android_main.c moves the previous session's
+         * runtime.log into logs/runtime_YYYYMMDD_HHMMSS.log at each app
+         * start; without the newest one the package only carries the
+         * short session that started after the one that matters. */
+        Tail prevRuntime = readPrevRuntime(userDir);
+        String prevRuntimeName = prevRuntime.name.isEmpty()
+                ? ENTRY_PREV_RUNTIME : prevRuntime.name;
         Tail hotFirst = readHotFirst(userDir);
 
         List<Payload> payloads = new ArrayList<>();
@@ -142,13 +167,18 @@ final class DiagnosticPackage {
         if (hasTags) payloads.add(new Payload(ENTRY_ETIQUETAS, capText(tagsText)));
         if (runtime.originalBytes >= 0)
             payloads.add(new Payload(ENTRY_RUNTIME, runtime.data));
+        if (prevRuntime.originalBytes >= 0)
+            payloads.add(new Payload(prevRuntimeName, prevRuntime.data));
         if (crash.originalBytes >= 0)
             payloads.add(new Payload(crashName, crash.data));
+        if (crashHead.data.length > 0)
+            payloads.add(new Payload(ENTRY_CRASH_HEAD, crashHead.data));
         if (hotFirst.originalBytes >= 0)
             payloads.add(new Payload(ENTRY_HOTFIRST, hotFirst.data));
 
         String manifest = manifestText(appLabel, nowMs, payloads,
-                runtime, crash, crashName, hasTags, hotFirst);
+                runtime, crash, crashName, hasTags, hotFirst, prevRuntime,
+                prevRuntimeName, crashHead);
         List<Payload> all = new ArrayList<>();
         all.add(new Payload(ENTRY_MANIFEST,
                 manifest.getBytes(StandardCharsets.UTF_8)));
@@ -219,6 +249,31 @@ final class DiagnosticPackage {
                 MAX_HOTFIRST_BYTES, false);
     }
 
+    /** Newest archived session log (logs/runtime_*.log), read from the
+     *  tail like runtime.log. name carries "logs/<file>" for the zip
+     *  entry and the manifest; absent when there is none. */
+    private static Tail readPrevRuntime(File userDir) {
+        Tail none = new Tail();
+        none.note = "nenhuma sessão arquivada em logs/";
+        if (userDir == null) { none.note = "sem pasta de usuário"; return none; }
+        File dir = new File(userDir, "logs");
+        if (Files.isSymbolicLink(dir.toPath())) { none.note = "logs/ é symlink (recusado)"; return none; }
+        File[] list = dir.isDirectory() ? dir.listFiles() : null;
+        if (list == null) return none;
+        File best = null;
+        for (File f : list) {
+            String n = f.getName();
+            if (!n.startsWith("runtime_") || !n.endsWith(".log")) continue;
+            if (Files.isSymbolicLink(f.toPath()) || !f.isFile() || f.length() <= 0L) continue;
+            if (best == null || f.lastModified() > best.lastModified()
+                    || (f.lastModified() == best.lastModified() && n.compareTo(best.getName()) > 0))
+                best = f;
+        }
+        if (best == null) return none;
+        Tail t = readTail(best, MAX_RUNTIME_BYTES);
+        if (t.originalBytes >= 0) t.name = "logs/" + best.getName();
+        return t;
+    }
     private static Tail readTail(File f, long maxBytes) {
         return readBounded(f, maxBytes, true);
     }
@@ -413,7 +468,9 @@ final class DiagnosticPackage {
     private static String manifestText(String appLabel, long nowMs,
                                        List<Payload> payloads, Tail runtime,
                                        Tail crash, String crashName,
-                                       boolean hasTags, Tail hotFirst) {
+                                       boolean hasTags, Tail hotFirst,
+                                       Tail prevRuntime, String prevRuntimeName,
+                                       Tail crashHead) {
         SimpleDateFormat iso = new SimpleDateFormat(
                 "yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US);
         iso.setTimeZone(TimeZone.getDefault());
@@ -433,8 +490,14 @@ final class DiagnosticPackage {
             if (p.name.equals(crashName) && crash.truncated())
                 sb.append(", cauda de ").append(crash.originalBytes)
                   .append(" bytes — começo truncado");
+            if (p.name.equals(prevRuntimeName) && prevRuntime.truncated())
+                sb.append(", cauda de ").append(prevRuntime.originalBytes)
+                  .append(" bytes — começo truncado");
             if (p.name.equals(ENTRY_HOTFIRST) && hotFirst.truncated())
                 sb.append(", começo de ").append(hotFirst.originalBytes)
+                  .append(" bytes — fim truncado");
+            if (p.name.equals(ENTRY_CRASH_HEAD))
+                sb.append(", começo de ").append(crashHead.originalBytes)
                   .append(" bytes — fim truncado");
             sb.append(")\n");
         }

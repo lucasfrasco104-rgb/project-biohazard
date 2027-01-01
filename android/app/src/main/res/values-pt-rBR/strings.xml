@@ -102,6 +102,7 @@
     <string name="setting_jit_tso_rmw">TSO RMW fundido (recompila o cache na 1ª vez): %1$s</string>
     <string name="setting_yield_futex">Espera por futex no yield (experimental): %1$s</string>
     <string name="setting_present_probe">Sonda de tempo do present (só medição): %1$s</string>
+    <string name="setting_kraid_off">Kraid desligado (FRR_KRAID=0): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (estável)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -142,6 +143,7 @@
     <string name="status_dxvk_cache_cleared">Cache DXVK/pipeline limpo. Os shaders vão recompilar na próxima inicialização; o cache JIT foi mantido.</string>
     <string name="status_mesa_cache_cleared">Cache Mesa/driver limpo. Os caches JIT e DXVK foram mantidos.</string>
     <string name="status_jit_cache_empty">vazio</string>
+    <string name="status_cache_measuring">medindo...</string>
     <string name="status_log_copied">Cabeçalho de diagnóstico + log de execução copiados (%1$d KB).</string>
     <string name="status_log_empty">Nenhum log de execução encontrado ainda. Cabeçalho de diagnóstico copiado.</string>
     <string name="status_log_exported">Log exportado para o GitHub (%1$d KB).</string>
@@ -445,15 +447,16 @@
     <string name="caption_shader_threads">Threads paralelas de compilação de shader. 2 é mais leve durante o jogo; 4 compila mais rápido, mas pode travar.</string>
     <string name="caption_thermal_adaptive">Baixa o teto de FPS quando o celular esquenta, pra evitar uma queda brusca.</string>
     <string name="caption_topo_adapt">Deixa os workers do jogo usarem também os 2 núcleos fortes, abaixo da thread principal. Ligado por padrão; vale no próximo início do jogo; teste a mesma cena ligado/desligado.</string>
-    <string name="caption_tso_fast">Só pra teste: ordenação de memória da CPU mais leve (LDAPR no lugar de LDAR). Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado ele recompila o cache do JIT, então não meça FPS nessa sessão; meça da segunda em diante. Desligar volta ao padrão provado.</string>
+    <string name="caption_tso_fast">Ordenação de memória da CPU mais leve (LDAPR no lugar de LDAR). Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado ele recompila o cache do JIT, então não meça FPS nessa sessão; meça da segunda em diante. Desligar volta ao padrão provado.</string>
     <string name="caption_worker_yield">Só pra teste: thread trabalhadora girando em loop de espera apertado dorme 0,1 ms no lugar de cada 32º yield, liberando o núcleo dela. Desligado por padrão; vale no próximo início do jogo. Pode ajudar ou piorar o tempo do frame, então meça o mesmo trecho pesado desligado e ligado. Desligar volta ao padrão provado.</string>
-    <string name="caption_jit_l1_secpu">Guarda o atalho de despacho do JIT no núcleo da CPU em vez da memória da thread. Desligado por padrão; vale no próximo início do jogo. Se o jogo ficar mais lento, desligue.</string>
-    <string name="caption_jit_l1_once">Procura o atalho do JIT uma vez por chamada em vez de toda hora. Desligado por padrão; vale no próximo início do jogo.</string>
-    <string name="caption_jit_pause">O PAUSE da CPU deixa de emitir uma barreira de memória. Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
-    <string name="caption_jit_flags">Deixa o JIT apagar mais instruções inúteis (flags mortas). Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
-    <string name="caption_jit_tso_rmw">Junta as duas checagens de alinhamento de cada operação de memória do TSO numa só. Desligado por padrão; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
-    <string name="caption_yield_futex">Thread trabalhadora em espera curta dorme até 0,2 ms num futex em vez de chamar sched_yield. Desligado por padrão; vale no próximo início do jogo.</string>
-    <string name="caption_present_probe">Só mede: a cada 150 frames grava no log quanto tempo cada etapa do present levou. Não muda o jogo. Desligado por padrão; vale no próximo início do jogo.</string>
+    <string name="caption_jit_l1_secpu">Guarda o atalho de despacho do JIT no núcleo da CPU em vez da memória da thread. Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Se o jogo ficar mais lento, desligue.</string>
+    <string name="caption_jit_l1_once">Procura o atalho do JIT uma vez por chamada em vez de toda hora. Ligado por padrão; dá pra desligar; vale no próximo início do jogo.</string>
+    <string name="caption_jit_pause">O PAUSE da CPU deixa de emitir uma barreira de memória. Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
+    <string name="caption_jit_flags">Deixa o JIT apagar mais instruções inúteis (flags mortas). Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
+    <string name="caption_jit_tso_rmw">Junta as duas checagens de alinhamento de cada operação de memória do TSO numa só. Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
+    <string name="caption_yield_futex">Thread trabalhadora em espera curta dorme até 0,2 ms num futex em vez de chamar sched_yield. Ligado por padrão; dá pra desligar; vale no próximo início do jogo.</string>
+    <string name="caption_present_probe">Só mede: a cada 150 frames grava no log quanto tempo cada etapa do present levou. Não muda o jogo. Ligado por padrão; dá pra desligar; vale no próximo início do jogo.</string>
+    <string name="caption_kraid_off">Desliga o passe Kraid do FristOneRR v4.0.1 no processo do jogo (FRR_KRAID=0, e FRR_LOG=1 pro log mostrar a máscara do Kraid do driver no boot). Desligado por padrão; botão de teste; vale no próximo início do jogo.</string>
     <string name="caption_turbo">Impulso só pra Adreno. Sem efeito no Mali.</string>
     <string name="caption_perf_log">Grava telemetria detalhada de desempenho no log pra diagnóstico.</string>
     <string name="caption_gpu_prof">Grava tempos de GPU no log pra diagnóstico; custo pequeno.</string>

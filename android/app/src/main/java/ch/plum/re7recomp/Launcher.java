@@ -31,6 +31,10 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.widget.Button;
@@ -146,6 +150,11 @@ public class Launcher extends Activity {
     // below still bound the actual work and disk use.
     private static final int MAX_CACHE_ZIP_ENTRIES = 65536;
     static final String PREFS = "re7recomp";
+    /** Shared marker (userDir, visible to both processes): pid of the
+     *  running :game process, written by Re7Activity.onCreate. The
+     *  launcher polls /proc/<pid> before the return-from-game backup
+     *  so it never reads saves while the game is still shutting down. */
+    static final String GAME_PID_FILE = ".game_pid";
     static final String PREF_RES = "res_mode";     // 360 | 540 | 720 | 900 | 1080 | native
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
     static final String PREF_FPS = "fps_cap";      // 30 | 40 | 48 | 60 | 0=Livre (FpsCap)
@@ -176,13 +185,16 @@ public class Launcher extends Activity {
     static final String PREF_MOUSE_SENS = "mouse_sens";       // float 0.5..2.0
     static final String PREF_THERMAL_ADAPTIVE = "thermal_adaptive"; // opt-in, default OFF (A2): lower live pacer cap at MODERATE/SEVERE thermal status; telemetry logged either way
     static final String PREF_TOPO_ADAPT = "topo_adapt"; // default ON since 1.0.0 (owner order; saved choice always wins): HP_TOPO_ADAPT worker spill onto big cores (2+6 only, nice hierarchy in native); read at game-process boot, applies next game start
-    static final String PREF_TSO_FAST = "tso_fast"; // opt-in, default OFF: SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
+    static final String PREF_TSO_FAST = "tso_fast"; // default ON since 10116 (owner order 2026-12-31, tested ON in 10115): SE64_JIT_TSO=4 (LDAPR/STLR via FEAT_LRCPC, hwcap-gated, auto-fallback to mode 3); off exports SE64_JIT_TSO=3, the proven default; read at game-process boot, applies next game start
     static final String PREF_WORKER_YIELD = "worker_yield"; // opt-in, default OFF (10111, weeks-plan item 2): HP_WORKER_YIELD=1 naps a tight worker poll loop 100 us instead of every 32nd sched_yield; off exports HP_WORKER_YIELD=0, the proven default; read at game-process boot, applies next game start
     // Owner order 2026-12-31 ("coloque um botão pra todas as novas otimizações"):
     // the seven opt-ins of the 10113/10114 wave get a launcher toggle in
-    // Mais opções. All opt-in, default OFF, exported by Re7Activity at
-    // game-process boot (applies next game start); debug.re7recomp.env
-    // still wins natively.
+    // Mais opções. Default ON since 10116 (owner order 2026-12-31: he
+    // tested them ON in 10115 and said it clearly improved; the toggle
+    // stays so each one can be turned OFF, which exports the same
+    // explicit 0 as before). Exported by Re7Activity at game-process
+    // boot (applies next game start); debug.re7recomp.env still wins
+    // natively.
     static final String PREF_JIT_L1_SECPU = "jit_l1_secpu"; // HP_JIT_L1_SECPU=2 (SeCpu L1, 64B aligned) | off exports 0 (TLS L1)
     static final String PREF_JIT_L1_ONCE = "jit_l1_once"; // HP_JIT_L1_ONCE=1 (reuse ThreadL1 in the CALL lookup) | off exports 0
     static final String PREF_JIT_PAUSE = "jit_pause"; // HP_JIT_PAUSE=nop (PAUSE without DMB ISH; AOT -p1- bundle or lazy) | off exports 0
@@ -190,6 +202,7 @@ public class Launcher extends Activity {
     static final String PREF_JIT_TSO_RMW = "jit_tso_rmw"; // HP_JIT_TSO_RMW=merge (one alignment check per non-LOCK RMW; AOT -m1- or lazy) | off exports 0
     static final String PREF_YIELD_FUTEX = "yield_futex"; // HP_YIELD_FUTEX=1 (tight worker yield waits on a futex up to 200 us) | off exports 0
     static final String PREF_PRESENT_PROBE = "present_probe"; // HP_DXVK_PRESENT_PROBE=1 (DXVK 3.2.1 present timing every 150 presents; measurement only) | off exports 0
+    static final String PREF_KRAID_OFF = "kraid_off"; // FRR_KRAID=0 (+ FRR_LOG=1) for FristOneRR v4.0.1: default OFF; on disables the Kraid pass in the :game process, applies next game start
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -217,7 +230,7 @@ public class Launcher extends Activity {
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button jitL1SecpuBtn, jitL1OnceBtn, jitPauseBtn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn;
+    private Button jitL1SecpuBtn, jitL1OnceBtn, jitPauseBtn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -322,6 +335,51 @@ public class Launcher extends Activity {
     // return from the game.
     private boolean launchingGame;
     private boolean gameLaunchPaused;
+    // Immersive sticky launcher (owner report 2026-12-31: the system
+    // status bar was drawn over the "Sistema" tab and the gesture area
+    // swallowed the bottom row). targetSdk 35 forces edge-to-edge, so
+    // the window draws behind the bars and the shell receives the
+    // system-bar + cutout insets as padding (background stays behind).
+    private View insetShell;
+    private int insetL, insetT, insetR, insetB;
+    // Cache sizes measured on one background thread; the UI only reads
+    // the last snapshot (no dirSize on the main thread).
+    private volatile CacheSizes cacheSizes;
+    private boolean cacheSizesBusy;
+    private boolean cacheSizesDirty;
+    private final List<Runnable> cacheSizeWaiters = new ArrayList<>();
+    // Save-profile rows are rebuilt only when their content changes.
+    private String saveProfileListSig;
+    // Cutscene scan runs off the UI thread (onResume used to stat the
+    // user folder synchronously).
+    private boolean cutsceneScanBusy;
+    private boolean cutsceneScanAgain;
+    // Mirrors setBusy's argument so async completions never re-enable
+    // a button that an import/update is holding disabled.
+    private boolean uiBusy;
+    // One cache-clear thread at a time (JIT/DXVK/Mesa); setBusy(true)
+    // keeps PLAY and the clear buttons disabled while it deletes.
+    // Process-wide (static) so a 180-degree rotation, which recreates
+    // the Activity, cannot re-enable PLAY under the running delete;
+    // the finishing UI work lands on the live instance via the owner.
+    private static volatile boolean cacheClearRunning;
+    private static volatile java.lang.ref.WeakReference<Launcher>
+            cacheClearUiOwner;
+    // Auto backup while the :game process is still alive: wait and retry.
+    private boolean autoBackupRetryScheduled;
+    private int autoBackupRetries;
+    private String autoBackupRetryReason;
+    private boolean autoBackupRetryBypass;
+    private final Runnable autoBackupRetry = new Runnable() {
+        @Override public void run() {
+            autoBackupRetryScheduled = false;
+            if (isFinishing() || isDestroyed()) return;
+            maybeAutoBackup(autoBackupRetryReason, autoBackupRetryBypass);
+        }
+    };
+    private static final int AUTO_BACKUP_MAX_RETRIES = 10;
+    private static final long AUTO_BACKUP_RETRY_MS = 6000L;
+    private static final long AUTO_BACKUP_RETURN_DELAY_MS = 5000L;
     private Button[] settingsTabBtns;
     private View[] settingsPages;
     private TextView settingsHeaderTitle, settingsHeaderSub;
@@ -374,6 +432,33 @@ public class Launcher extends Activity {
             ui.postDelayed(this, AUTO_BACKUP_PERIOD_MS);
         }
     };
+    /** Return-from-game backup is deferred a few seconds so the
+     *  launcher settles first (insets, hero, list) instead of
+     *  competing with the backup's first I/O. */
+    private int returnBackupPolls;
+    private final Runnable delayedReturnBackup = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            if (launchingGame) return;
+            // The :game process can outlive Re7Activity for a while
+            // (native teardown, cache sync, save close). Reading the
+            // saves while it is still writing could copy a half save
+            // and adds FUSE contention to the game's shutdown, so the
+            // backup only starts once its pid is really gone.
+            if (gameStillExiting()) {
+                if (returnBackupPolls < AUTO_BACKUP_MAX_POLLS) {
+                    returnBackupPolls++;
+                    ui.postDelayed(this, AUTO_BACKUP_POLL_MS);
+                } else {
+                    maybeAutoBackup("return", true);
+                }
+                return;
+            }
+            maybeAutoBackup("return", true);
+        }
+    };
+    private static final int AUTO_BACKUP_MAX_POLLS = 55;
+    private static final long AUTO_BACKUP_POLL_MS = 1000L;
     private static final long AUTO_BACKUP_PERIOD_MS = 30L * 60L * 1000L;
     private static final long AUTO_BACKUP_MIN_INTERVAL_MS = 10L * 60L * 1000L;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -529,6 +614,188 @@ public class Launcher extends Activity {
         long s = 0L;
         for (File c : list) s += dirSize(c);
         return s;
+    }
+
+    /** Last measured cache sizes. {@code valid=false} means no
+     *  measurement finished yet on this Activity: callers that must
+     *  decide something (overwrite prompts, pre-import guard) fall
+     *  back to a direct dirSize on their own background thread; the
+     *  UI only ever renders a valid snapshot (or "..." while the
+     *  first measurement runs). */
+    private static final class CacheSizes {
+        boolean valid;
+        long jit, dxvk, mesa, opt;
+    }
+
+    /** Snapshot for display; null until the first measurement lands. */
+    private CacheSizes cacheSizesNow() {
+        return cacheSizes != null && cacheSizes.valid ? cacheSizes : null;
+    }
+
+    /** Drops the snapshot so the next render shows "medindo..." until
+     *  the fresh measurement lands (used after deleting caches). */
+    private void invalidateCacheSizes() {
+        cacheSizes = null;
+    }
+
+    /** Runs {@code cb} with the cache snapshot, measuring first (off
+     *  the UI thread) when there is none yet. UI dialogs use this
+     *  instead of calling optimizedCacheBytes directly. */
+    private void withCacheSizes(final java.util.function.Consumer<CacheSizes> cb) {
+        CacheSizes s = cacheSizesNow();
+        if (s != null) { cb.accept(s); return; }
+        refreshCacheSizes(() -> {
+            CacheSizes t = cacheSizesNow();
+            if (t == null) return; // measurement failed; leave the dialog closed
+            cb.accept(t);
+        });
+    }
+
+    /** Measures jit/dxvk/mesa/opt cache sizes off the main thread, one
+     *  worker at a time. {@code then} (optional) runs on the UI thread
+     *  after the snapshot is published. */
+    private void refreshCacheSizes(final Runnable then) {
+        if (then != null) cacheSizeWaiters.add(then);
+        if (cacheSizesBusy) { cacheSizesDirty = true; return; }
+        cacheSizesBusy = true;
+        final File u = userDir(this);
+        final File jit = jitCacheDir(this);
+        final File[] dxvk = new File[] {
+                new File(u, "dxvk_cache"), new File(u, "dxvk269_cache"),
+                new File(u, "dxvk1103_cache"), new File(u, "dxvk321_cache"),
+                new File(u, "dxvk271_cache"), new File(u, "dxvk311_cache"),
+                new File(u, "dxvk173_cache"), new File(u, "dxvk172_cache"),
+                new File(u, "dxvk155_cache"), new File(u, "dxvkpan_cache"),
+                new File(u, "dxvk320_cache"), new File(u, "dxvk310_cache"),
+                new File(u, "dxvk270_cache"), new File(u, "dxvk262_cache"),
+                new File(u, "app_process64.dxvk-cache"),
+                new File(u, "vk_pipeline.cache"),
+                new File(u, "vk_pipeline.cache.tmp") };
+        final File[] mesa = new File[] {
+                new File(u, "mesa_cache"),
+                new File(getCacheDir(), "mesa_cache"),
+                new File(getCacheDir(), "mesa_cache_frist370"),
+                new File(getCacheDir(), "adrenotools") };
+        final File optDxvk = new File(u, "dxvk269_cache");
+        Thread t = new Thread(() -> {
+            CacheSizes s = new CacheSizes();
+            try {
+                s.jit = dirSize(jit);
+                long d = 0L;
+                for (File f : dxvk) d += dirSize(f);
+                s.dxvk = d;
+                long m = 0L;
+                for (File f : mesa) m += dirSize(f);
+                s.mesa = m;
+                s.opt = s.jit + dirSize(optDxvk);
+                s.valid = true;
+            } catch (Throwable ignored) { }
+            ui.post(() -> {
+                cacheSizesBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (s.valid) cacheSizes = s;
+                List<Runnable> waiters = new ArrayList<>(cacheSizeWaiters);
+                cacheSizeWaiters.clear();
+                renderCacheSizes();
+                for (Runnable r : waiters) {
+                    try { r.run(); } catch (Throwable ignored) { }
+                }
+                if (cacheSizesDirty) {
+                    cacheSizesDirty = false;
+                    refreshCacheSizes(null);
+                }
+            });
+        }, "cache-sizes");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** UI half of the cache snapshot: labels only, no I/O. */
+    private void renderCacheSizes() {
+        CacheSizes s = cacheSizesNow();
+        String pending = getString(R.string.status_cache_measuring);
+        String jitTxt = s == null ? pending : cacheSizeLabel(s.jit);
+        String dxvkTxt = s == null ? pending : cacheSizeLabel(s.dxvk);
+        String mesaTxt = s == null ? pending : cacheSizeLabel(s.mesa);
+        if (clearJitBtn != null) {
+            clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, jitTxt));
+            clearJitBtn.setEnabled(s != null && s.jit > 0L && !uiBusy);
+        }
+        if (clearDxvkBtn != null) {
+            clearDxvkBtn.setText(getString(R.string.btn_clear_dxvk_cache, dxvkTxt));
+            clearDxvkBtn.setEnabled(s != null && s.dxvk > 0L && !uiBusy);
+        }
+        if (clearMesaBtn != null) {
+            clearMesaBtn.setText(getString(R.string.btn_clear_mesa_cache, mesaTxt));
+            clearMesaBtn.setEnabled(s != null && s.mesa > 0L && !uiBusy);
+        }
+        if (heroCachePill != null) {
+            heroCachePill.setText(getString(R.string.hero_cache_pill,
+                    s == null ? pending : cacheSizeLabel(s.opt)));
+        }
+        if (jklHeroEyebrow != null && s != null) {
+            jklHeroEyebrow.setText(getString(
+                    s.opt > 0 ? R.string.jkl_hero_eyebrow_cache
+                            : R.string.jkl_hero_eyebrow_tape,
+                    BuildConfig.VERSION_NAME));
+        }
+        restyleSettingRows();
+    }
+
+    /** Immersive sticky mode: system bars hidden, revealed only by a
+     *  swipe from the edge. Works on API 30+ via WindowInsetsController
+     *  and on API 29 via the legacy flags. */
+    @SuppressWarnings("deprecation")
+    private void applyImmersive() {
+        Window w = getWindow();
+        if (w == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                w.setDecorFitsSystemWindows(false);
+                WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsBehavior(WindowInsetsController
+                            .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    c.hide(WindowInsets.Type.systemBars());
+                }
+            } else {
+                View decor = w.getDecorView();
+                decor.setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Applies system-bar + cutout insets as padding on the shell so
+     *  no control sits under a bar or the gesture area; the root
+     *  background keeps drawing behind them. */
+    private void applyShellInsets(WindowInsets insets) {
+        if (insetShell == null) return;
+        int l, t, r, b;
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+            l = bars.left; t = bars.top; r = bars.right; b = bars.bottom;
+        } else {
+            l = insets.getSystemWindowInsetLeft();
+            t = insets.getSystemWindowInsetTop();
+            r = insets.getSystemWindowInsetRight();
+            b = insets.getSystemWindowInsetBottom();
+        }
+        if (l == insetL && t == insetT && r == insetR && b == insetB) return;
+        insetL = l; insetT = t; insetR = r; insetB = b;
+        insetShell.setPadding(l, t, r, b);
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyImmersive();
     }
 
     private static void deleteRecursive(File f) {
@@ -729,24 +996,26 @@ public class Launcher extends Activity {
         if (thermalBtn != null) thermalBtn.setText(getString(R.string.setting_thermal_adaptive, getString(thermalAdaptive ? R.string.opt_on : R.string.opt_off)));
         boolean topoAdapt = p.getBoolean(PREF_TOPO_ADAPT, true);
         if (topoAdaptBtn != null) topoAdaptBtn.setText(getString(R.string.setting_topo_adapt, getString(topoAdapt ? R.string.opt_on : R.string.opt_off)));
-        boolean tsoFast = p.getBoolean(PREF_TSO_FAST, false);
+        boolean tsoFast = p.getBoolean(PREF_TSO_FAST, true);
         if (tsoFastBtn != null) tsoFastBtn.setText(getString(R.string.setting_tso_fast, getString(tsoFast ? R.string.opt_on : R.string.opt_off)));
         boolean workerYield = p.getBoolean(PREF_WORKER_YIELD, false);
         if (workerYieldBtn != null) workerYieldBtn.setText(getString(R.string.setting_worker_yield, getString(workerYield ? R.string.opt_on : R.string.opt_off)));
-        boolean jitL1Secpu = p.getBoolean(PREF_JIT_L1_SECPU, false);
+        boolean jitL1Secpu = p.getBoolean(PREF_JIT_L1_SECPU, true);
         if (jitL1SecpuBtn != null) jitL1SecpuBtn.setText(getString(R.string.setting_jit_l1_secpu, getString(jitL1Secpu ? R.string.opt_on : R.string.opt_off)));
-        boolean jitL1Once = p.getBoolean(PREF_JIT_L1_ONCE, false);
+        boolean jitL1Once = p.getBoolean(PREF_JIT_L1_ONCE, true);
         if (jitL1OnceBtn != null) jitL1OnceBtn.setText(getString(R.string.setting_jit_l1_once, getString(jitL1Once ? R.string.opt_on : R.string.opt_off)));
-        boolean jitPause = p.getBoolean(PREF_JIT_PAUSE, false);
+        boolean jitPause = p.getBoolean(PREF_JIT_PAUSE, true);
         if (jitPauseBtn != null) jitPauseBtn.setText(getString(R.string.setting_jit_pause, getString(jitPause ? R.string.opt_on : R.string.opt_off)));
-        boolean jitFlags = p.getBoolean(PREF_JIT_FLAGS, false);
+        boolean jitFlags = p.getBoolean(PREF_JIT_FLAGS, true);
         if (jitFlagsBtn != null) jitFlagsBtn.setText(getString(R.string.setting_jit_flags, getString(jitFlags ? R.string.opt_on : R.string.opt_off)));
-        boolean jitTsoRmw = p.getBoolean(PREF_JIT_TSO_RMW, false);
+        boolean jitTsoRmw = p.getBoolean(PREF_JIT_TSO_RMW, true);
         if (jitTsoRmwBtn != null) jitTsoRmwBtn.setText(getString(R.string.setting_jit_tso_rmw, getString(jitTsoRmw ? R.string.opt_on : R.string.opt_off)));
-        boolean yieldFutex = p.getBoolean(PREF_YIELD_FUTEX, false);
+        boolean yieldFutex = p.getBoolean(PREF_YIELD_FUTEX, true);
         if (yieldFutexBtn != null) yieldFutexBtn.setText(getString(R.string.setting_yield_futex, getString(yieldFutex ? R.string.opt_on : R.string.opt_off)));
-        boolean presentProbe = p.getBoolean(PREF_PRESENT_PROBE, false);
+        boolean presentProbe = p.getBoolean(PREF_PRESENT_PROBE, true);
         if (presentProbeBtn != null) presentProbeBtn.setText(getString(R.string.setting_present_probe, getString(presentProbe ? R.string.opt_on : R.string.opt_off)));
+        boolean kraidOff = p.getBoolean(PREF_KRAID_OFF, false);
+        if (kraidOffBtn != null) kraidOffBtn.setText(getString(R.string.setting_kraid_off, getString(kraidOff ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -1610,13 +1879,17 @@ public class Launcher extends Activity {
         if (heroDriverPill != null) {
             heroDriverPill.setText(getString(R.string.hero_driver_pill, shortDrv));
         }
-        long cacheBytes = optimizedCacheBytes();
+        // Cache sizes come from the background snapshot only; this
+        // method runs on every tap and must not touch the disk.
+        CacheSizes cs = cacheSizesNow();
         if (heroCachePill != null) {
-            heroCachePill.setText(getString(R.string.hero_cache_pill, cacheSizeLabel(cacheBytes)));
+            heroCachePill.setText(getString(R.string.hero_cache_pill,
+                    cs == null ? getString(R.string.status_cache_measuring)
+                            : cacheSizeLabel(cs.opt)));
         }
         // J hero/card + rail footer, from the same live values.
-        if (jklHeroEyebrow != null) jklHeroEyebrow.setText(getString(
-                cacheBytes > 0 ? R.string.jkl_hero_eyebrow_cache
+        if (jklHeroEyebrow != null && cs != null) jklHeroEyebrow.setText(getString(
+                cs.opt > 0 ? R.string.jkl_hero_eyebrow_cache
                         : R.string.jkl_hero_eyebrow_tape,
                 BuildConfig.VERSION_NAME));
         if (jklDriverSub != null) jklDriverSub.setText(getString(
@@ -1908,11 +2181,38 @@ public class Launcher extends Activity {
     private void updateCutsceneButton() {
         if (cutsceneConverting) { showCutsceneConvertingUi(); return; }
         if (convertCutscenesBtn == null) return;
-        CutsceneConverter.Status st = CutsceneConverter.scan(userDir(this));
-        convertCutscenesBtn.setText(getString(R.string.btn_convert_cutscenes,
-                st.pending.size(), st.ready, st.missing));
-        convertCutscenesBtn.setEnabled(true);
-        restyleSettingRows();
+        // The scan lists the user folder (FUSE) and parses the
+        // missing-videos list: run it on a worker thread so onResume
+        // never blocks the UI behind a directory listing.
+        if (cutsceneScanBusy) { cutsceneScanAgain = true; return; }
+        cutsceneScanBusy = true;
+        final File user = userDir(this);
+        Thread t = new Thread(() -> {
+            CutsceneConverter.Status st = null;
+            try {
+                st = CutsceneConverter.scan(user);
+            } catch (Throwable ignored) { }
+            final CutsceneConverter.Status res = st;
+            ui.post(() -> {
+                cutsceneScanBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (cutsceneConverting) {
+                    showCutsceneConvertingUi();
+                } else if (res != null && convertCutscenesBtn != null) {
+                    convertCutscenesBtn.setText(getString(
+                            R.string.btn_convert_cutscenes,
+                            res.pending.size(), res.ready, res.missing));
+                    convertCutscenesBtn.setEnabled(!uiBusy && !updateBusy);
+                    restyleSettingRows();
+                }
+                if (cutsceneScanAgain) {
+                    cutsceneScanAgain = false;
+                    updateCutsceneButton();
+                }
+            });
+        }, "cutscene-scan");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void convertCutscenes() {
@@ -2027,42 +2327,11 @@ public class Launcher extends Activity {
     }
 
     private void updateJitCacheButton() {
-        File u = userDir(this);
-        long jitBytes = dirSize(jitCacheDir(this));
-        long dxvkBytes = dirSize(new File(u, "dxvk_cache"))
-                + dirSize(new File(u, "dxvk269_cache"))
-                + dirSize(new File(u, "dxvk1103_cache"))
-                + dirSize(new File(u, "dxvk321_cache"))
-                + dirSize(new File(u, "dxvk271_cache"))
-                + dirSize(new File(u, "dxvk311_cache"))
-                + dirSize(new File(u, "dxvk173_cache"))
-                + dirSize(new File(u, "dxvk172_cache"))
-                + dirSize(new File(u, "dxvk155_cache"))
-                + dirSize(new File(u, "dxvkpan_cache"))
-                + dirSize(new File(u, "dxvk320_cache"))
-                + dirSize(new File(u, "dxvk310_cache"))
-                + dirSize(new File(u, "dxvk270_cache"))
-                + dirSize(new File(u, "dxvk262_cache"))
-                + dirSize(new File(u, "app_process64.dxvk-cache"))
-                + dirSize(new File(u, "vk_pipeline.cache"))
-                + dirSize(new File(u, "vk_pipeline.cache.tmp"));
-        long mesaBytes = dirSize(new File(u, "mesa_cache"))
-                + dirSize(new File(getCacheDir(), "mesa_cache"))
-                + dirSize(new File(getCacheDir(), "mesa_cache_frist370"))
-                + dirSize(new File(getCacheDir(), "adrenotools"));
-        if (clearJitBtn != null) {
-            clearJitBtn.setText(getString(R.string.btn_clear_jit_cache, cacheSizeLabel(jitBytes)));
-            clearJitBtn.setEnabled(jitBytes > 0L);
-        }
-        if (clearDxvkBtn != null) {
-            clearDxvkBtn.setText(getString(R.string.btn_clear_dxvk_cache, cacheSizeLabel(dxvkBytes)));
-            clearDxvkBtn.setEnabled(dxvkBytes > 0L);
-        }
-        if (clearMesaBtn != null) {
-            clearMesaBtn.setText(getString(R.string.btn_clear_mesa_cache, cacheSizeLabel(mesaBytes)));
-            clearMesaBtn.setEnabled(mesaBytes > 0L);
-        }
-        restyleSettingRows();
+        // Sizes come from the background snapshot (refreshCacheSizes);
+        // this only renders it, so no recursive dirSize ever runs on
+        // the main thread (the jit cache is ~1.9 GB of FUSE files).
+        renderCacheSizes();
+        refreshCacheSizes(null);
     }
 
     private interface CacheSource {
@@ -2086,7 +2355,13 @@ public class Launcher extends Activity {
         }
     }
 
+    /** Optimized cache size (jit_cache + dxvk269_cache): the measured
+     *  snapshot when there is one, otherwise a direct measure. Only
+     *  call from a background thread or a waiter of
+     *  refreshCacheSizes (UI dialogs use cacheSizesNow/refresh). */
     private long optimizedCacheBytes() {
+        CacheSizes s = cacheSizesNow();
+        if (s != null) return s.opt;
         return dirSize(jitCacheDir(this)) + dirSize(new File(userDir(this), "dxvk269_cache"));
     }
 
@@ -2180,7 +2455,7 @@ public class Launcher extends Activity {
         // updateBusy: shares status/bar/cancelBtn with the
         // updater; skip silently, next onResume retries.
         if (cacheImporting || importer != null || saveProfileBusy
-                || updateBusy)
+                || updateBusy || cacheClearRunning)
             return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
         long assetSize = -1L;
@@ -2224,10 +2499,13 @@ public class Launcher extends Activity {
      *  Android; the manual document picker below is the reliable fallback. */
     private boolean maybeAutoImportDownloadCache() {
         if (cacheImporting || importer != null || saveProfileBusy
-                || updateBusy)
+                || updateBusy || cacheClearRunning)
             return false;
         if (hasUsableJitCache() || hasRecordedCacheImportOk()) return false;
-        if (dirSize(new File(userDir(this), "dxvk269_cache")) > 0L) return false;
+        // Non-recursive existence checks only (this runs on the UI
+        // thread in onResume; dirSize over a warm DXVK cache walks
+        // thousands of FUSE entries).
+        if (dirHasEntries(new File(userDir(this), "dxvk269_cache"))) return false;
         File zip = findDownloadCacheZip();
         if (zip == null) return false;
         String signature = zip.getAbsolutePath() + "|" + zip.length() + "|" + zip.lastModified();
@@ -2236,8 +2514,18 @@ public class Launcher extends Activity {
             @Override public InputStream open() throws Exception { return new FileInputStream(zip); }
             @Override public long size() { return zip.length(); }
             @Override public String label() { return CACHE_ZIP_NAME; }
-        }, dirSize(jitCacheDir(this)) > 0L, signature, true);
+        }, dirHasEntries(jitCacheDir(this)), signature, true);
         return true;
+    }
+
+    /** True when {@code dir} (or the file itself) exists and has at
+     *  least one entry. O(1)-ish: lists one directory, never recurses. */
+    private static boolean dirHasEntries(File dir) {
+        if (dir == null) return false;
+        if (dir.isFile()) return dir.length() > 0L;
+        if (!dir.isDirectory()) return false;
+        String[] list = dir.list();
+        return list != null && list.length > 0;
     }
 
     private void pickCacheZip() {
@@ -2290,20 +2578,23 @@ public class Launcher extends Activity {
             @Override public long size() { return queryDocumentSize(uri); }
             @Override public String label() { return queryDocumentName(uri); }
         };
-        long existing = optimizedCacheBytes();
-        if (existing <= 0L) {
-            startCacheImport(source, false, null, false);
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.status_cache_import_confirm_title)
-                .setMessage(getString(R.string.status_cache_import_confirm_message,
-                        cacheSizeLabel(existing)))
-                .setNegativeButton(android.R.string.cancel, (d, w) ->
-                        status.setText(R.string.status_cache_import_cancelled))
-                .setPositiveButton(R.string.btn_import_optimized_cache, (d, w) ->
-                        startCacheImport(source, true, null, false))
-                .show();
+        withCacheSizes(cs -> {
+            long existing = cs.opt;
+            if (isFinishing() || isDestroyed()) return;
+            if (existing <= 0L) {
+                startCacheImport(source, false, null, false);
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.status_cache_import_confirm_title)
+                    .setMessage(getString(R.string.status_cache_import_confirm_message,
+                            cacheSizeLabel(existing)))
+                    .setNegativeButton(android.R.string.cancel, (d, w) ->
+                            status.setText(R.string.status_cache_import_cancelled))
+                    .setPositiveButton(R.string.btn_import_optimized_cache, (d, w) ->
+                            startCacheImport(source, true, null, false))
+                    .show();
+        });
     }
 
 
@@ -2314,24 +2605,27 @@ public class Launcher extends Activity {
     private void confirmAndDownloadCache() {
         if (blockIfUpdateBusy()) return;
         if (cacheImporting || importer != null || saveProfileBusy) return;
-        long existing = optimizedCacheBytes();
-        String message = existing > 0L
-                ? getString(R.string.status_cache_download_confirm_replace,
-                        cacheSizeLabel(existing))
-                : getString(R.string.status_cache_download_confirm_message);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.status_cache_download_confirm_title)
-                .setMessage(message)
-                .setNegativeButton(android.R.string.cancel, (d, w) ->
-                        status.setText(R.string.status_cache_import_cancelled))
-                .setPositiveButton(R.string.btn_download_optimized_cache, (d, w) ->
-                        startCacheDownload(existing > 0L))
-                .show();
+        withCacheSizes(cs -> {
+            long existing = cs.opt;
+            if (isFinishing() || isDestroyed()) return;
+            String message = existing > 0L
+                    ? getString(R.string.status_cache_download_confirm_replace,
+                            cacheSizeLabel(existing))
+                    : getString(R.string.status_cache_download_confirm_message);
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.status_cache_download_confirm_title)
+                    .setMessage(message)
+                    .setNegativeButton(android.R.string.cancel, (d, w) ->
+                            status.setText(R.string.status_cache_import_cancelled))
+                    .setPositiveButton(R.string.btn_download_optimized_cache, (d, w) ->
+                            startCacheDownload(existing > 0L))
+                    .show();
+        });
     }
 
     private void startCacheDownload(boolean overwriteConfirmed) {
         if (blockIfUpdateBusy()) return;
-        if (cacheImporting || importer != null) return;
+        if (cacheImporting || importer != null || cacheClearRunning) return;
         if (saveProfileBusy) {
             status.setText(R.string.save_profile_busy);
             return;
@@ -2891,7 +3185,7 @@ public class Launcher extends Activity {
         // updateBusy silently in maybeAutoImport*, so this
         // status only reaches manual flows.
         if (blockIfUpdateBusy()) return;
-        if (cacheImporting || importer != null) return;
+        if (cacheImporting || importer != null || cacheClearRunning) return;
         // Central gate: picker/confirm dialogs can outlive the moment
         // a profile ensure/switch starts; the pre-import backup reads
         // the live saves, so it must never overlap one.
@@ -3325,15 +3619,16 @@ public class Launcher extends Activity {
           .append(" jitPrecompile=").append(p.getBoolean(PREF_JIT_PRECOMPILE, true))
           .append(" jitPrecompileAll=").append(p.getBoolean(PREF_JIT_PRECOMPILE_ALL, false))
           .append(" jitPrecompileWait=").append(p.getBoolean(PREF_JIT_PRECOMPILE_WAIT, false))
-          .append(" tsoFast=").append(p.getBoolean(PREF_TSO_FAST, false))
+          .append(" tsoFast=").append(p.getBoolean(PREF_TSO_FAST, true))
           .append(" workerYield=").append(p.getBoolean(PREF_WORKER_YIELD, false))
-          .append(" jitL1Secpu=").append(p.getBoolean(PREF_JIT_L1_SECPU, false))
-          .append(" jitL1Once=").append(p.getBoolean(PREF_JIT_L1_ONCE, false))
-          .append(" jitPause=").append(p.getBoolean(PREF_JIT_PAUSE, false))
-          .append(" jitFlags=").append(p.getBoolean(PREF_JIT_FLAGS, false))
-          .append(" jitTsoRmw=").append(p.getBoolean(PREF_JIT_TSO_RMW, false))
-          .append(" yieldFutex=").append(p.getBoolean(PREF_YIELD_FUTEX, false))
-          .append(" presentProbe=").append(p.getBoolean(PREF_PRESENT_PROBE, false))
+          .append(" jitL1Secpu=").append(p.getBoolean(PREF_JIT_L1_SECPU, true))
+          .append(" jitL1Once=").append(p.getBoolean(PREF_JIT_L1_ONCE, true))
+          .append(" jitPause=").append(p.getBoolean(PREF_JIT_PAUSE, true))
+          .append(" jitFlags=").append(p.getBoolean(PREF_JIT_FLAGS, true))
+          .append(" jitTsoRmw=").append(p.getBoolean(PREF_JIT_TSO_RMW, true))
+          .append(" yieldFutex=").append(p.getBoolean(PREF_YIELD_FUTEX, true))
+          .append(" presentProbe=").append(p.getBoolean(PREF_PRESENT_PROBE, true))
+          .append(" kraidOff=").append(p.getBoolean(PREF_KRAID_OFF, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -3385,6 +3680,30 @@ public class Launcher extends Activity {
             }
         }
         sb.append("=================================================\n");
+    }
+
+    /** First {@code maxBytes} of a log file, line-aligned (the last
+     *  partial line is dropped). Used for driver boot lines that the
+     *  tail cap of appendTailFiltered would drop. */
+    private void appendHead(StringBuilder sb, File f, long maxBytes, String tag) {
+        if (!f.isFile() || f.length() <= 0L) return;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            int cap = (int) Math.min(f.length(), maxBytes);
+            byte[] buf = new byte[cap];
+            raf.readFully(buf);
+            String text = new String(buf, StandardCharsets.UTF_8);
+            if (f.length() > cap) {
+                int nl = text.lastIndexOf('\n');
+                if (nl > 0) text = text.substring(0, nl + 1);
+            }
+            sb.append("[").append(tag).append("] first ").append(cap / 1024L)
+              .append(" KB of ").append(f.getName()).append(":\n");
+            sb.append(text);
+            if (!text.endsWith("\n")) sb.append('\n');
+        } catch (Exception e) {
+            sb.append("[").append(tag).append("] read error (")
+              .append(f.getName()).append("): ").append(e.getMessage()).append('\n');
+        }
     }
 
     private void appendTailFiltered(StringBuilder sb, File f, long maxBytes, String tag) {
@@ -3774,6 +4093,43 @@ public class Launcher extends Activity {
         return false;
     }
 
+    /** True while the :game process is still on its way out. Looks at
+     *  the pid the Re7Activity recorded when it started (a file under
+     *  userDir, readable from both processes) and at the activity
+     *  manager list as a fallback. A pid that is gone, or that now
+     *  belongs to another process name (pid reuse), is dead. */
+    private boolean gameStillExiting() {
+        try {
+            File f = new File(userDir(this), GAME_PID_FILE);
+            if (f.isFile() && f.length() > 0 && f.length() < 32) {
+                String s = readSmallFile(f).trim();
+                int pid = 0;
+                try { pid = Integer.parseInt(s); } catch (Exception ignored) { }
+                if (pid > 0) {
+                    File proc = new File("/proc/" + pid);
+                    if (!proc.exists()) return false;
+                    // /proc/<pid>/cmdline reports length()==0 (stat
+                    // size), so readSmallFile would return "": read a
+                    // fixed buffer instead.
+                    String cmd = "";
+                    try (FileInputStream fis = new FileInputStream(
+                            new File(proc, "cmdline"))) {
+                        byte[] b = new byte[256];
+                        int n = fis.read(b);
+                        if (n > 0) cmd = new String(b, 0, n,
+                                StandardCharsets.UTF_8).trim();
+                    } catch (Exception ignored) { }
+                    // A different process that reused the pid: the game is gone.
+                    // cmdline of the game process is "<package>:game".
+                    if (!cmd.isEmpty()
+                            && !cmd.contains(getPackageName() + ":game")) return false;
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return gameProcessAlive();
+    }
+
     private interface SaveProfileOp {
         SaveProfiles.State run() throws Exception;
     }
@@ -4156,8 +4512,33 @@ public class Launcher extends Activity {
         saveProfileRenameBtn.setEnabled(!blocked && sel != null);
         saveProfileDeleteBtn.setEnabled(!blocked && selInactive
                 && saveProfileState.profiles.size() > 1);
+        // Rebuild the list rows only when something they show changed.
+        // Every tap and every updateSettingButtons() used to remove and
+        // recreate all row Buttons (each with a fresh background), which
+        // churned the UI while the backup thread was busy.
+        if (saveProfileState == null) {
+            saveProfileListSig = null;
+            saveProfileListLayout.removeAllViews();
+            return;
+        }
+        StringBuilder sig = new StringBuilder();
+        sig.append(saveProfileState.activeId).append('|')
+                .append(selectedSaveProfileId).append('|')
+                .append(blocked).append('|')
+                .append(getString(R.string.save_profile_row_active)).append('|')
+                .append(getString(R.string.save_profile_row_selected)).append('|')
+                .append(getString(R.string.save_profile_row)).append('|');
+        for (SaveProfiles.Profile prof : saveProfileState.profiles) {
+            sig.append(prof.id).append('\u0001').append(prof.name)
+                    .append('\u0001').append(prof.fileCount)
+                    .append('\u0001').append(prof.bytes).append('\u0002');
+        }
+        String signature = sig.toString();
+        if (signature.equals(saveProfileListSig)
+                && saveProfileListLayout.getChildCount()
+                        == saveProfileState.profiles.size()) return;
+        saveProfileListSig = signature;
         saveProfileListLayout.removeAllViews();
-        if (saveProfileState == null) return;
         for (SaveProfiles.Profile prof : saveProfileState.profiles) {
             boolean isActive = prof.id.equals(saveProfileState.activeId);
             boolean isSelected = prof.id.equals(selectedSaveProfileId);
@@ -4210,8 +4591,33 @@ public class Launcher extends Activity {
             pendingAutoBackupBypass |= bypassThrottle;
             return;
         }
+        // Never back up while the :game process is alive (it can sit
+        // behind the launcher still writing saves). Wait and retry
+        // instead of dropping the trigger; a PLAY cancels the retry.
+        if (launchingGame) {
+            // PLAY wins: drop any pending retry so it cannot fire
+            // while the game is in the foreground, and start clean
+            // for the next return.
+            ui.removeCallbacks(autoBackupRetry);
+            autoBackupRetryScheduled = false;
+            autoBackupRetries = 0;
+            return;
+        }
+        if (gameProcessAlive()) {
+            if (!autoBackupRetryScheduled
+                    && autoBackupRetries < AUTO_BACKUP_MAX_RETRIES) {
+                autoBackupRetryScheduled = true;
+                autoBackupRetries++;
+                autoBackupRetryReason = reason;
+                autoBackupRetryBypass = bypassThrottle;
+                ui.postDelayed(autoBackupRetry, AUTO_BACKUP_RETRY_MS);
+            }
+            return;
+        }
+        autoBackupRetries = 0;
         if (cacheImporting || importer != null || autoBackupRunning
-                || manualBackupRunning || saveProfileBusy) return;
+                || manualBackupRunning || saveProfileBusy
+                || cacheClearRunning) return;
         if (!bypassThrottle) {
             long lastAt = getSharedPreferences(PREFS, MODE_PRIVATE)
                     .getLong(PREF_AUTO_BACKUP_AT, 0L);
@@ -4226,7 +4632,7 @@ public class Launcher extends Activity {
             android.os.Process.setThreadPriority(
                     android.os.Process.THREAD_PRIORITY_BACKGROUND);
             try {
-                runAutoBackupSync(reason, false, cancellation);
+                runAutoBackupSync(reason, false, cancellation, false);
             } finally {
                 if (autoBackupCancellation == cancellation) {
                     autoBackupCancellation = null;
@@ -4251,7 +4657,8 @@ public class Launcher extends Activity {
      *  {@code cancellation} is null for pre-import, which PLAY must
      *  never cancel. */
     private AutoBackup.Result runAutoBackupSync(String reason, boolean quiet,
-                                                AutoBackup.Cancellation cancellation) {
+                                                AutoBackup.Cancellation cancellation,
+                                                boolean includeJit) {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         String last = p.getString(PREF_AUTO_BACKUP_LAST, "");
         int cut = last.indexOf(" (");
@@ -4259,7 +4666,8 @@ public class Launcher extends Activity {
                 new File(userDir(this), "steam_saves"), userDir(this), reason,
                 "v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")",
                 p.getString(PREF_AUTO_BACKUP_FP, ""),
-                cut > 0 ? last.substring(0, cut) : last, cancellation);
+                cut > 0 ? last.substring(0, cut) : last, cancellation,
+                includeJit);
         if (r.kind == AutoBackup.Kind.CANCELLED) return r;
         // Attempt throttle: unchanged/empty/no-space/failed runs also
         // count, so launcher-open does not retry them back to back.
@@ -4308,7 +4716,9 @@ public class Launcher extends Activity {
         try {
             if (optimizedCacheBytes() <= 0L) return;
             // Null token: pre-import is never PLAY-cancelled.
-            runAutoBackupSync("pre-import", true, null);
+            // includeJit=true: this is the one backup that must still
+            // cover the whole cache being replaced.
+            runAutoBackupSync("pre-import", true, null, true);
         } catch (Exception e) {
             android.util.Log.w(AutoBackup.TAG,
                     "pre-import backup failed: " + e);
@@ -4347,10 +4757,34 @@ public class Launcher extends Activity {
         sb.append("\n=== runtime.log ===\n");
         appendTailFiltered(sb, new File(u, "runtime.log"), 2L * 1024L * 1024L, "export-log");
 
+        /* archive_prev_log() in android_main.c moves the previous session's
+         * runtime.log into logs/runtime_YYYYMMDD_HHMMSS.log at each app
+         * start, so the export also carries the newest archived session. */
+        File logsDir = new File(u, "logs");
+        File[] prevLogs = logsDir.listFiles((dir, name) ->
+                name.startsWith("runtime_") && name.endsWith(".log"));
+        if (prevLogs != null && prevLogs.length > 0) {
+            java.util.Arrays.sort(prevLogs,
+                    (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            File newestPrev = prevLogs[0];
+            if (newestPrev != null && newestPrev.isFile() && newestPrev.length() > 0L) {
+                sb.append("\n=== logs/").append(newestPrev.getName()).append(" ===\n");
+                appendTailFiltered(sb, newestPrev, 2L * 1024L * 1024L, "export-log");
+            }
+        }
+
         File errFile = new File(u, "mali_crash_log.txt");
         if (!errFile.isFile()) errFile = new File(u, "stderr.log");
         if (errFile.isFile() && errFile.length() > 0L) {
             sb.append("\n=== ").append(errFile.getName()).append(" ===\n");
+            /* The driver prints its boot lines (e.g. "[FristOneRR]
+             * ... kraid mask=0x0" with FRR_LOG=1) at the very top,
+             * which the 512 KB tail below drops once the log grows.
+             * Keep the first 16 KB too, labelled, so the A/B proof
+             * is always in the export. */
+            if (errFile.length() > 512L * 1024L) {
+                appendHead(sb, errFile, 16L * 1024L, "export-log-head");
+            }
             appendTailFiltered(sb, errFile, 512L * 1024L, "export-log");
         }
 
@@ -4371,14 +4805,60 @@ public class Launcher extends Activity {
 
         sb.append("\n=== logcat (recent process lines) ===\n");
         try {
-            Process proc = new ProcessBuilder("logcat", "-d", "-t", "200", "--pid=" + android.os.Process.myPid())
-                    .redirectErrorStream(true).start();
+            /* The game runs in android:process=":game", not in this launcher
+             * process: read the game pid from ActivityManager. If it is gone
+             * (crash before the export), take the recent system buffer and
+             * drop the native RE2Recomp mirror of runtime.log. */
+            int gamePid = -1;
+            try {
+                android.app.ActivityManager am =
+                        (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                if (am != null) {
+                    List<android.app.ActivityManager.RunningAppProcessInfo> procs =
+                            am.getRunningAppProcesses();
+                    if (procs != null) {
+                        for (android.app.ActivityManager.RunningAppProcessInfo pi : procs) {
+                            if (pi != null && pi.processName != null
+                                    && pi.processName.endsWith(":game")) {
+                                gamePid = pi.pid;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                gamePid = -1;
+            }
+            final int maxChars = 200 * 1024;
+            Process proc;
+            if (gamePid > 0) {
+                proc = new ProcessBuilder("logcat", "-d", "-t", "800", "--pid=" + gamePid)
+                        .redirectErrorStream(true).start();
+            } else {
+                proc = new ProcessBuilder("logcat", "-d", "-t", "2000")
+                        .redirectErrorStream(true).start();
+            }
             try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
-                int totalChars = 0;
-                while ((line = br.readLine()) != null && totalChars < 65536) {
-                    sb.append(line).append('\n');
-                    totalChars += line.length() + 1;
+                if (gamePid > 0) {
+                    int totalChars = 0;
+                    while ((line = br.readLine()) != null && totalChars < maxChars) {
+                        sb.append(line).append('\n');
+                        totalChars += line.length() + 1;
+                    }
+                } else {
+                    java.util.ArrayDeque<String> kept = new java.util.ArrayDeque<>();
+                    while ((line = br.readLine()) != null) {
+                        if (line.contains(" RE2Recomp:")) continue;
+                        if (kept.size() == 400) kept.removeFirst();
+                        kept.addLast(line);
+                    }
+                    int totalChars = 0;
+                    for (String k : kept) totalChars += k.length() + 1;
+                    while (totalChars > maxChars && !kept.isEmpty()) {
+                        totalChars -= kept.removeFirst().length() + 1;
+                    }
+                    for (String k : kept) sb.append(k).append('\n');
                 }
             }
             proc.destroy();
@@ -4916,6 +5396,11 @@ public class Launcher extends Activity {
          * a MAIN/LAUNCHER intent normally carries no extras. */
         setIntent(normalizeIntent(getIntent()));
         super.onCreate(b);
+        // Launcher runs immersive: status/navigation bars stay hidden
+        // (revealed only by an edge swipe) and the shell is padded by
+        // the system-bar + cutout insets, so no control sits under a
+        // bar or the gesture area (targetSdk 35 forces edge-to-edge).
+        applyImmersive();
         /* Predictive back (Android 13+ gesture; default-on for
          * targetSdk 35): the system routes gesture back to this
          * callback instead of onBackPressed, so without it swiping
@@ -5359,14 +5844,15 @@ public class Launcher extends Activity {
             p.edit().putBoolean(PREF_TOPO_ADAPT, !p.getBoolean(PREF_TOPO_ADAPT, true)).apply();
             updateSettingButtons();
         });
-        // TSO mode 4 toggle (opt-in, default OFF): Re7Activity
-        // exports SE64_JIT_TSO=4/3 at game-process boot, so it
-        // applies from the next game start (caption says so,
-        // including the first-session JIT cache recompile).
+        // TSO mode 4 toggle (default ON since 10116; the toggle stays
+        // so it can be turned OFF): Re7Activity exports
+        // SE64_JIT_TSO=4/3 at game-process boot, so it applies from
+        // the next game start (caption says so, including the
+        // first-session JIT cache recompile).
         tsoFastBtn = new Button(this);
         tsoFastBtn.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(PREF_TSO_FAST, !p.getBoolean(PREF_TSO_FAST, false)).apply();
+            p.edit().putBoolean(PREF_TSO_FAST, !p.getBoolean(PREF_TSO_FAST, true)).apply();
             updateSettingButtons();
         });
         // Worker busy-wait nap toggle (10111, weeks-plan item 2;
@@ -5382,8 +5868,9 @@ public class Launcher extends Activity {
         });
         // Owner order 2026-12-31 ("coloque um botão pra todas as
         // novas otimizações"): one toggle per opt-in of the
-        // 10113/10114 wave, all default OFF, exported by Re7Activity
-        // as env at game-process boot (next game start). The three
+        // 10113/10114 wave, default ON since 10116 (owner tested
+        // them ON in 10115), exported by Re7Activity as env at
+        // game-process boot (next game start). The three
         // codegen ones (PAUSE, FLAGS, TSO_RMW) use a dedicated JIT
         // cache/bundle, so their first enabled session recompiles;
         // captions say so.
@@ -5394,6 +5881,11 @@ public class Launcher extends Activity {
         jitTsoRmwBtn = makeOptInButton(PREF_JIT_TSO_RMW);
         yieldFutexBtn = makeOptInButton(PREF_YIELD_FUTEX);
         presentProbeBtn = makeOptInButton(PREF_PRESENT_PROBE);
+        // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. Unlike the
+        // 10113/10114 toggles above it defaults OFF (new perf switch
+        // stays opt-in until a log proves it), so it uses the default
+        // false variant.
+        kraidOffBtn = makeOptInButton(PREF_KRAID_OFF, false);
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
@@ -5467,55 +5959,75 @@ public class Launcher extends Activity {
             clearJitBtn = new Button(this);
             clearJitBtn.setOnClickListener(v -> {
                 if (!confirmClear(1, "JIT")) return;
-                deleteRecursive(jitCacheDir(this));
-                updateJitCacheButton();
-                // Clearing is the explicit "start over": forget any
-                // remembered auto-import failure and extract the
-                // embedded cache now instead of on some future launch.
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .remove(PREF_CACHE_ZIP_ATTEMPT)
-                        .remove(PREF_CACHE_IMPORT_OK).apply();
-                if (!maybeAutoImportEmbeddedCache()) {
-                    status.setText(R.string.status_jit_cache_cleared);
-                }
+                if (cacheClearRunning) return;
+                cacheClearRunning = true;
+                cacheClearUiOwner = new java.lang.ref.WeakReference<>(this);
+                setBusy(true);
+                final File jitDir = jitCacheDir(this);
+                // Deleting the JIT cache is ~1.9 GB of FUSE files: do
+                // it on a worker thread so the launcher stays responsive.
+                // The busy gate (setBusy above) disables PLAY and the
+                // clear buttons until the delete and the embedded-cache
+                // re-import (if any) are done.
+                Thread t = new Thread(() -> {
+                    deleteRecursive(jitDir);
+                    ui.post(() -> finishCacheClear(1));
+                }, "clear-jit");
+                t.setDaemon(true);
+                t.start();
             });
             toolsRow.addView(clearJitBtn, wp);
         }
         clearDxvkBtn = new Button(this);
         clearDxvkBtn.setOnClickListener(v -> {
             if (!confirmClear(2, "DXVK/pipeline")) return;
-            File u = userDir(this);
-            deleteRecursive(new File(u, "dxvk_cache"));
-            deleteRecursive(new File(u, "dxvk269_cache"));
-            deleteRecursive(new File(u, "dxvk1103_cache"));
-            deleteRecursive(new File(u, "dxvk321_cache"));
-            deleteRecursive(new File(u, "dxvk271_cache"));
-            deleteRecursive(new File(u, "dxvk311_cache"));
-            deleteRecursive(new File(u, "dxvk173_cache"));
-            deleteRecursive(new File(u, "dxvk172_cache"));
-            deleteRecursive(new File(u, "dxvk155_cache"));
-            deleteRecursive(new File(u, "dxvkpan_cache"));
-            deleteRecursive(new File(u, "dxvk320_cache"));
-            deleteRecursive(new File(u, "dxvk310_cache"));
-            deleteRecursive(new File(u, "dxvk270_cache"));
-            deleteRecursive(new File(u, "dxvk262_cache"));
-            new File(u, "app_process64.dxvk-cache").delete();
-            new File(u, "vk_pipeline.cache").delete();
-            new File(u, "vk_pipeline.cache.tmp").delete();
-            updateJitCacheButton();
-            status.setText(R.string.status_dxvk_cache_cleared);
+            if (cacheClearRunning) return;
+            cacheClearRunning = true;
+            cacheClearUiOwner = new java.lang.ref.WeakReference<>(this);
+            setBusy(true);
+            final File u = userDir(this);
+            Thread t = new Thread(() -> {
+                deleteRecursive(new File(u, "dxvk_cache"));
+                deleteRecursive(new File(u, "dxvk269_cache"));
+                deleteRecursive(new File(u, "dxvk1103_cache"));
+                deleteRecursive(new File(u, "dxvk321_cache"));
+                deleteRecursive(new File(u, "dxvk271_cache"));
+                deleteRecursive(new File(u, "dxvk311_cache"));
+                deleteRecursive(new File(u, "dxvk173_cache"));
+                deleteRecursive(new File(u, "dxvk172_cache"));
+                deleteRecursive(new File(u, "dxvk155_cache"));
+                deleteRecursive(new File(u, "dxvkpan_cache"));
+                deleteRecursive(new File(u, "dxvk320_cache"));
+                deleteRecursive(new File(u, "dxvk310_cache"));
+                deleteRecursive(new File(u, "dxvk270_cache"));
+                deleteRecursive(new File(u, "dxvk262_cache"));
+                new File(u, "app_process64.dxvk-cache").delete();
+                new File(u, "vk_pipeline.cache").delete();
+                new File(u, "vk_pipeline.cache.tmp").delete();
+                ui.post(() -> finishCacheClear(2));
+            }, "clear-dxvk");
+            t.setDaemon(true);
+            t.start();
         });
         toolsRow.addView(clearDxvkBtn, wp);
         clearMesaBtn = new Button(this);
         clearMesaBtn.setOnClickListener(v -> {
             if (!confirmClear(3, "Mesa/driver")) return;
-            File u = userDir(this);
-            deleteRecursive(new File(u, "mesa_cache"));
-            deleteRecursive(new File(getCacheDir(), "mesa_cache"));
-            deleteRecursive(new File(getCacheDir(), "mesa_cache_frist370"));
-            deleteRecursive(new File(getCacheDir(), "adrenotools"));
-            updateJitCacheButton();
-            status.setText(R.string.status_mesa_cache_cleared);
+            if (cacheClearRunning) return;
+            cacheClearRunning = true;
+            cacheClearUiOwner = new java.lang.ref.WeakReference<>(this);
+            setBusy(true);
+            final File u = userDir(this);
+            final File cd = getCacheDir();
+            Thread t = new Thread(() -> {
+                deleteRecursive(new File(u, "mesa_cache"));
+                deleteRecursive(new File(cd, "mesa_cache"));
+                deleteRecursive(new File(cd, "mesa_cache_frist370"));
+                deleteRecursive(new File(cd, "adrenotools"));
+                ui.post(() -> finishCacheClear(3));
+            }, "clear-mesa");
+            t.setDaemon(true);
+            t.start();
         });
         toolsRow.addView(clearMesaBtn, wp);
         col.addView(toolsRow);
@@ -5720,6 +6232,11 @@ public class Launcher extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.HORIZONTAL);
+        insetShell = shell;
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            applyShellInsets(insets);
+            return insets;
+        });
         root.addView(shell, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -6287,6 +6804,7 @@ public class Launcher extends Activity {
         addSettingRow(moreBox, jitTsoRmwBtn, R.string.caption_jit_tso_rmw);
         addSettingRow(moreBox, yieldFutexBtn, R.string.caption_yield_futex);
         addSettingRow(moreBox, presentProbeBtn, R.string.caption_present_probe);
+        addSettingRow(moreBox, kraidOffBtn, R.string.caption_kraid_off);
         // Live active-config summary, compact until tapped.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -6538,6 +7056,8 @@ public class Launcher extends Activity {
         }
 
         setContentView(root);
+        root.requestApplyInsets();
+        applyImmersive();
         updateSettingButtons();
         updateJitCacheButton();
         refresh();
@@ -6591,12 +7111,18 @@ public class Launcher extends Activity {
     }
 
     /** Opt-in toggle button bound to one boolean pref: tap flips
-     *  it (default OFF) and refreshes every label/summary. */
+     *  it (default ON since 10116; OFF stays exportable) and
+     *  refreshes every label/summary. */
     private Button makeOptInButton(String prefKey) {
+        return makeOptInButton(prefKey, true);
+    }
+
+    /** Same toggle, explicit default for prefs that ship OFF. */
+    private Button makeOptInButton(String prefKey, boolean defaultOn) {
         Button b = new Button(this);
         b.setOnClickListener(v -> {
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-            p.edit().putBoolean(prefKey, !p.getBoolean(prefKey, false)).apply();
+            p.edit().putBoolean(prefKey, !p.getBoolean(prefKey, defaultOn)).apply();
             updateSettingButtons();
         });
         return b;
@@ -7050,6 +7576,7 @@ public class Launcher extends Activity {
         // defers at the gate if it finishes meanwhile.
         if (appUpdater != null) appUpdater.holdInstall();
         ui.removeCallbacks(autoBackupTick);
+        ui.removeCallbacks(delayedReturnBackup);
         if (launchingGame) gameLaunchPaused = true;
         if (videoBackground != null) videoBackground.setWanted(false);
         updateHeroAnimation();
@@ -7060,6 +7587,13 @@ public class Launcher extends Activity {
     @Override protected void onResume() {
         super.onResume();
         launcherResumed = true;
+        if (cacheClearRunning) {
+            // A cache clear survived a rotation: keep PLAY and the
+            // clear buttons disabled on this new instance until the
+            // worker finishes (finishCacheClear lands here).
+            cacheClearUiOwner = new java.lang.ref.WeakReference<>(this);
+            setBusy(true);
+        }
         // Conversion callbacks target the live instance; if a
         // batch is running (incl. after recreation),
         // updateCutsceneButton()/refresh() below re-show it with
@@ -7100,8 +7634,18 @@ public class Launcher extends Activity {
         // Skipped on the autostart blip and while a cache import runs
         // (the import path backs up first, see backupBeforeCacheImport).
         if (!launchBlip) {
-            maybeAutoBackup(returnedFromGame ? "return" : "launcher",
-                    returnedFromGame);
+            // The return-from-game backup waits 5 s so the launcher
+            // finishes its own onResume work first; it also refuses
+            // to run while the :game process is still alive.
+            ui.removeCallbacks(delayedReturnBackup);
+            if (returnedFromGame) {
+                autoBackupRetries = 0;
+                returnBackupPolls = 0;
+                ui.postDelayed(delayedReturnBackup,
+                        AUTO_BACKUP_RETURN_DELAY_MS);
+            } else {
+                maybeAutoBackup("launcher", false);
+            }
             ui.removeCallbacks(autoBackupTick);
             ui.postDelayed(autoBackupTick, AUTO_BACKUP_PERIOD_MS);
         }
@@ -7574,6 +8118,12 @@ public class Launcher extends Activity {
     }
 
     private void setBusy(boolean busy) {
+        // An unrelated completion calling setBusy(false) (e.g. the
+        // save-profile ensure that runs on the return onResume) must
+        // not lift the busy gate while a cache-clear thread is still
+        // deleting: PLAY would start under a half-deleted cache.
+        if (!busy && cacheClearRunning) return;
+        uiBusy = busy;
         play.setEnabled(!busy && !cacheImporting && !saveProfileBusy
                 && saveProfileReady && !saveProfileBlocking
                 && !manualBackupRunning && !cutsceneConverting
@@ -7611,7 +8161,8 @@ public class Launcher extends Activity {
             if (clearDxvkBtn != null) clearDxvkBtn.setEnabled(false);
             if (clearMesaBtn != null) clearMesaBtn.setEnabled(false);
         } else {
-            updateJitCacheButton();
+            renderCacheSizes();
+            refreshCacheSizes(null);
         }
         // Shared row: setBusy(false) from an unrelated
         // completion must not hide the update's bar/cancel.
@@ -7662,6 +8213,39 @@ public class Launcher extends Activity {
         }, "unpack").start();
     }
 
+    /** UI half of a cache clear (1 JIT, 2 DXVK, 3 Mesa), on the UI
+     *  thread of whichever instance is alive now (a rotation during
+     *  the delete recreates the Activity). Clears the process-wide
+     *  flag first so the setBusy(false) below is not held back. */
+    private void finishCacheClear(int which) {
+        cacheClearRunning = false;
+        Launcher owner = cacheClearUiOwner != null
+                ? cacheClearUiOwner.get() : null;
+        Launcher t = (owner != null && !owner.isDestroyed()) ? owner : this;
+        if (t.isFinishing() || t.isDestroyed()) return;
+        t.invalidateCacheSizes();
+        t.updateJitCacheButton();
+        if (which == 1) {
+            // Clearing is the explicit "start over": forget any
+            // remembered auto-import failure and extract the
+            // embedded cache now instead of on some future launch.
+            t.getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .remove(PREF_CACHE_ZIP_ATTEMPT)
+                    .remove(PREF_CACHE_IMPORT_OK).apply();
+            if (!t.maybeAutoImportEmbeddedCache()) {
+                // No embedded re-import started: release the busy
+                // gate here. When an import starts, it owns the gate
+                // and releases it on finish.
+                t.setBusy(false);
+                t.status.setText(R.string.status_jit_cache_cleared);
+            }
+        } else {
+            t.setBusy(false);
+            t.status.setText(which == 2
+                    ? R.string.status_dxvk_cache_cleared
+                    : R.string.status_mesa_cache_cleared);
+        }
+    }
     /** 2-tap confirm for cache-clear buttons: first tap arms for 3 s and explains the cost. */
     private boolean confirmClear(int which, String label) {
         long now = System.currentTimeMillis();
@@ -7682,7 +8266,7 @@ public class Launcher extends Activity {
             showCutsceneConvertingUi();
             return;
         }
-        if (cacheImporting) {
+        if (cacheImporting || cacheClearRunning) {
             status.setText(R.string.status_cache_import_wait);
             return;
         }
@@ -7742,6 +8326,10 @@ public class Launcher extends Activity {
             // above while an import runs).
             AutoBackup.Cancellation backupCancel = autoBackupCancellation;
             if (backupCancel != null) backupCancel.cancel();
+            ui.removeCallbacks(delayedReturnBackup);
+            ui.removeCallbacks(autoBackupRetry);
+            autoBackupRetryScheduled = false;
+            autoBackupRetries = 0;
             SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
             Intent i = new Intent(this, Re7Activity.class);
             i.putExtra("game_dir", gameDir(this).getAbsolutePath());
@@ -7768,15 +8356,16 @@ public class Launcher extends Activity {
             i.putExtra("frame_queue", p.getInt(PREF_FRAME_QUEUE, 1));
             i.putExtra("tbdr_safe", p.getBoolean(PREF_TBDR_SAFE, true));
             i.putExtra("thermal_adaptive", p.getBoolean(PREF_THERMAL_ADAPTIVE, false));
-            i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, false));
+            i.putExtra("tso_fast", p.getBoolean(PREF_TSO_FAST, true));
             i.putExtra("worker_yield", p.getBoolean(PREF_WORKER_YIELD, false));
-            i.putExtra("jit_l1_secpu", p.getBoolean(PREF_JIT_L1_SECPU, false));
-            i.putExtra("jit_l1_once", p.getBoolean(PREF_JIT_L1_ONCE, false));
-            i.putExtra("jit_pause", p.getBoolean(PREF_JIT_PAUSE, false));
-            i.putExtra("jit_flags", p.getBoolean(PREF_JIT_FLAGS, false));
-            i.putExtra("jit_tso_rmw", p.getBoolean(PREF_JIT_TSO_RMW, false));
-            i.putExtra("yield_futex", p.getBoolean(PREF_YIELD_FUTEX, false));
-            i.putExtra("present_probe", p.getBoolean(PREF_PRESENT_PROBE, false));
+            i.putExtra("jit_l1_secpu", p.getBoolean(PREF_JIT_L1_SECPU, true));
+            i.putExtra("jit_l1_once", p.getBoolean(PREF_JIT_L1_ONCE, true));
+            i.putExtra("jit_pause", p.getBoolean(PREF_JIT_PAUSE, true));
+            i.putExtra("jit_flags", p.getBoolean(PREF_JIT_FLAGS, true));
+            i.putExtra("jit_tso_rmw", p.getBoolean(PREF_JIT_TSO_RMW, true));
+            i.putExtra("yield_futex", p.getBoolean(PREF_YIELD_FUTEX, true));
+            i.putExtra("present_probe", p.getBoolean(PREF_PRESENT_PROBE, true));
+            i.putExtra("kraid_off", p.getBoolean(PREF_KRAID_OFF, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.

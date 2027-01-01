@@ -580,28 +580,57 @@ unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     SE_OK
 }
 
+/// 10116 (secao 27i): cold exits of the direct CALL helper kept out of
+/// line so the hot body only carries the success path. Same semantics.
+#[cold]
+#[inline(never)]
+unsafe fn nt_direct_err(c: *mut SeCpu) -> i32 {
+    (*c).error
+}
+#[cold]
+#[inline(never)]
+unsafe fn nt_direct_limit(c: *mut SeCpu) -> i32 {
+    (*c).error = SE_STEPS;
+    SE_STEPS
+}
+#[cold]
+#[inline(never)]
+unsafe fn nt_direct_finish(c: *mut SeCpu, rc: i32, resume: u64) -> i32 {
+    nt_finish_call(c, rc, resume)
+}
+/// 10116 (secao 27i): the non-l1_once path (W64_JIT_DEEP direct-link
+/// cache) is not the default build and stays out of line.
+#[cold]
+#[inline(never)]
+unsafe fn nt_direct_link_path(c: *mut SeCpu, target: u64, resume: u64, new_rsp: u64) -> i32 {
+    if let Some((func, has_eh)) = crate::nt_direct_lookup_global(resume, target, crate::l1_slot(c)) {
+        invoke_jit(c, target, func, has_eh)
+    } else {
+        nt_dispatch_one(c, target, resume, new_rsp)
+    }
+}
 /// Ultra-fast direct NT CALL helper for constant guest-code targets.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
     let l1 = bump(c, false);
     let cpu = &mut *c;
     if cpu.error != SE_OK {
-        return cpu.error;
+        return nt_direct_err(c);
     }
     if cpu.call_depth >= cpu.call_limit {
-        cpu.error = SE_STEPS;
-        return SE_STEPS;
+        return nt_direct_limit(c);
     }
     let new_rsp = cpu.r[4].wrapping_sub(8);
     cpu.r[4] = new_rsp;
     core::ptr::write_unaligned(new_rsp as *mut u64, resume);
     cpu.call_depth += 1;
-    // Direct-link site cache keyed by this call site's resume PC; on a
-    // miss the normal lookup/compile runs and publishes the site.
-    let rc = if crate::l1_once_active() {
+    // 10116 (secao 27h): immutable config (engine + l1_once) cached in
+    // the ThreadL1 bump() already resolved (one byte test, no ldar).
+    let (eng, l1_once) = crate::arena::hot_cfg(l1);
+    let rc = if l1_once {
         // 10112+: reuse the ThreadL1 bump() already resolved.
         if (0x14000_0000..0x20000_0000).contains(&target) {
-            if let Some((func, has_eh)) = crate::nt_fast_lookup_global_at(target, l1, crate::l1_slot(c)) {
+            if let Some((func, has_eh)) = crate::nt_fast_lookup_engine_at(eng, target, l1, crate::l1_slot(c)) {
                 invoke_jit(c, target, func, has_eh)
             } else {
                 nt_dispatch_fallback(c, target)
@@ -609,16 +638,14 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
         } else {
             nt_dispatch_fallback(c, target)
         }
-    } else if let Some((func, has_eh)) = crate::nt_direct_lookup_global(resume, target, crate::l1_slot(c)) {
-        invoke_jit(c, target, func, has_eh)
     } else {
-        nt_dispatch_one(c, target, resume, new_rsp)
+        nt_direct_link_path(c, target, resume, new_rsp)
     };
     if rc == SE_OK && cpu.rip == resume {
         cpu.call_depth -= 1;
         return SE_OK;
     }
-    nt_finish_call(c, rc, resume)
+    nt_direct_finish(c, rc, resume)
 }
 
 /// Fast parallel NT CALL helper (`identity_mem == true`) for indirect / HLE / COM calls.
@@ -639,23 +666,27 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
     cpu.call_depth += 1;
     // 10112+: with HP_JIT_L1_ONCE=1 resolve the ThreadL1 once here and
     // dispatch with it instead of letting nt_dispatch_one call l1_for.
-    let rc = if crate::l1_once_active() {
+    // 10116 (secao 27h): same per-thread config cache as the direct
+    // helper; HLE/COM targets (outside the guest PE range) never touch
+    // l1_for, as before.
+    let rc = if (0x14000_0000..0x20000_0000).contains(&target) {
         // Skip l1_for (pthread_getspecific on the TLS path) for HLE/COM
         // targets outside the guest PE range.
-        if (0x14000_0000..0x20000_0000).contains(&target) {
-            let l1 = crate::arena::l1_for(crate::l1_slot(c));
+        let l1 = crate::arena::l1_for(crate::l1_slot(c));
+        let (eng, l1_once) = crate::arena::hot_cfg(l1);
+        if l1_once {
             if let Some((func, has_eh)) =
-                crate::nt_fast_lookup_global_at(target, l1, crate::l1_slot(c))
+                crate::nt_fast_lookup_engine_at(eng, target, l1, crate::l1_slot(c))
             {
                 invoke_jit(c, target, func, has_eh)
             } else {
                 nt_dispatch_fallback(c, target)
             }
         } else {
-            nt_dispatch_fallback(c, target)
+            nt_dispatch_one_at(c, target, resume, new_rsp, l1)
         }
     } else {
-        nt_dispatch_one(c, target, resume, new_rsp)
+        nt_dispatch_fallback(c, target)
     };
     if rc == SE_OK && cpu.rip == resume {
         cpu.call_depth -= 1;

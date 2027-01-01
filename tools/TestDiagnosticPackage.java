@@ -164,6 +164,35 @@ public final class TestDiagnosticPackage {
         ok(z4.get("resumo.txt").contains("cauda do log"),
                 "resumo notes tail parse");
 
+        // --- Oversized crash log: tail capped, 16 KB boot head kept ---
+        File u4c = new File(root, "u4c");
+        u4c.mkdirs();
+        StringBuilder bigCrash = new StringBuilder("[FristOneRR] kraid mask=0x0\n");
+        String padLine = "shader compile padding padding padding padding\n";
+        while (bigCrash.length() < DiagnosticPackage.MAX_CRASH_BYTES + 100000)
+            bigCrash.append(padLine);
+        bigCrash.append("CRASH-TAIL-MARKER\n");
+        write(new File(u4c, "mali_crash_log.txt"), bigCrash.toString());
+        DiagnosticPackage.Result r4c = DiagnosticPackage.create(
+                new File(root, "diag4c"), u4c, "CFG", "", "vX", now);
+        Map<String, String> z4c = unzip(r4c.file);
+        ok(z4c.get("mali_crash_log.txt").contains("CRASH-TAIL-MARKER"),
+                "crash tail keeps the end");
+        ok(!z4c.get("mali_crash_log.txt").contains("kraid mask=0x0"),
+                "crash tail drops the boot head");
+        ok(z4c.containsKey(DiagnosticPackage.ENTRY_CRASH_HEAD)
+                && z4c.get(DiagnosticPackage.ENTRY_CRASH_HEAD)
+                        .contains("kraid mask=0x0"),
+                "crash boot head kept in its own entry");
+        ok(z4c.get(DiagnosticPackage.ENTRY_CRASH_HEAD).length()
+                <= DiagnosticPackage.MAX_CRASH_HEAD_BYTES,
+                "crash head capped at 16 KiB");
+        ok(z4c.get("MANIFEST.txt").contains(DiagnosticPackage.ENTRY_CRASH_HEAD),
+                "manifest lists the crash head");
+        // Small crash logs ship whole: no head entry.
+        ok(!z.containsKey(DiagnosticPackage.ENTRY_CRASH_HEAD),
+                "no head entry when crash log fits in the tail");
+
         // --- Symlink sources are refused, never followed ---
         File u5 = new File(root, "u5");
         u5.mkdirs();

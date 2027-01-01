@@ -1497,6 +1497,10 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
         fflush(stderr);
     }
     setenv("DXVK_LOG_LEVEL", "info", 0); /* DXVK's own *_d3d11/_dxgi logs in DXVK_LOG_PATH=userdir */
+    /* panvk/Kraid (Mesa) messages go to stderr, already redirected to
+     * mali_crash_log.txt (exported in the log package); overwrite=0 so
+     * debug.re7recomp.env MESA_LOG=... still wins. */
+    setenv("MESA_LOG", "stderr", 0);
     {
         static uint8_t altstack[1 << 16];
         stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };

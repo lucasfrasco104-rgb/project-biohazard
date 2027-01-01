@@ -796,12 +796,17 @@ static pthread_mutex_t g_cs_init_mu = PTHREAD_MUTEX_INITIALIZER;
 #define CS_REG_N 8192
 static cs_lock_t *g_cs_reg[CS_REG_N];
 static int g_cs_reg_n, g_cs_reg_overflow;
-static cs_lock_t *cs_lock_of(uint64_t cs)
+/* 10116 (secao 28a): the one-time allocation moved out of line
+ * (cold). The inline fast path is exactly the single acquire load
+ * the old cs_lock_of did first, so Enter/LeaveCriticalSection
+ * (33.5% of all HLE fast boundaries in the 03:12 log) no longer
+ * pay a call + 32-byte frame just to read the pointer. Same
+ * mutex, same registry, same release store; NULL and ~0 still
+ * take the slow path. */
+static __attribute__((noinline, cold)) cs_lock_t *cs_lock_of_slow(uint64_t cs)
 {
-    cs_lock_t *m = (cs_lock_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)cs, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(m != NULL && (uint64_t)(uintptr_t)m != ~0ull, 1)) return m;
     pthread_mutex_lock(&g_cs_init_mu);
-    m = (cs_lock_t *)(uintptr_t)rd64(cs);
+    cs_lock_t *m = (cs_lock_t *)(uintptr_t)rd64(cs);
     if (!m || (uint64_t)(uintptr_t)m == ~0ull) {
         if (posix_memalign((void **)&m, 64, sizeof *m) != 0) m = calloc(1, sizeof *m);
         else memset(m, 0, sizeof *m);
@@ -814,26 +819,19 @@ static cs_lock_t *cs_lock_of(uint64_t cs)
     pthread_mutex_unlock(&g_cs_init_mu);
     return m;
 }
-static inline void cs_enter(cs_lock_t *m, uint64_t me)
+static inline cs_lock_t *cs_lock_of(uint64_t cs)
 {
-    int stats = cs_stats_on_fast();
-    if (stats)
-        atomic_fetch_add_explicit(&m->entries, 1, memory_order_relaxed);
-    /* 10107 (audit B6): me == 0 (no TEB / guest-zeroed tid) must
-     * not match a free lock's owner == 0 and "enter" recursively
-     * without acquiring anything. */
-    if (__builtin_expect(me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me, 0)) {
-        m->rec++;
-        if (stats) m->recursive++;
-        return;
-    }
-    uint32_t zero = 0;
-    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed), 1)) {
-        atomic_store_explicit(&m->owner, me, memory_order_relaxed);
-        m->rec = 1;
-        return;
-    }
+    cs_lock_t *m = (cs_lock_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)cs, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(m != NULL && (uint64_t)(uintptr_t)m != ~0ull, 1)) return m;
+    return cs_lock_of_slow(cs);
+}
+/* 10116 (secao 28a): contended path out of line (cold). Only the
+ * first failed CAS gets here, so the inline enter keeps just the
+ * recursive check and the one uncontended CAS; the spin/futex body
+ * and its frame stay out of every caller. Order of counters is the
+ * same as before (entries first, then contended). */
+static __attribute__((noinline, cold)) void cs_enter_slow(cs_lock_t *m, uint64_t me, int stats)
+{
     /* Contended: dispute measurement starts here (stats only).
      * t0 is taken after the first failed CAS, so wait_ns is the
      * spin+futex wait, never the uncontended fast path. */
@@ -843,7 +841,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
     for (int spin = 0, lim = spin_budget_get(&m->spin_budget);
          spin < lim; spin++) {
         if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
-            zero = 0;
+            uint32_t zero = 0;
             if (atomic_compare_exchange_weak_explicit(
                     &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed)) {
                 atomic_store_explicit(&m->owner, me, memory_order_relaxed);
@@ -876,6 +874,28 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
     if (stats)
         lock_stats_note_wait(&m->wait_ns, &m->futex_ns, t0, t_futex);
 }
+static inline void cs_enter(cs_lock_t *m, uint64_t me)
+{
+    int stats = cs_stats_on_fast();
+    if (stats)
+        atomic_fetch_add_explicit(&m->entries, 1, memory_order_relaxed);
+    /* 10107 (audit B6): me == 0 (no TEB / guest-zeroed tid) must
+     * not match a free lock's owner == 0 and "enter" recursively
+     * without acquiring anything. */
+    if (__builtin_expect(me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me, 0)) {
+        m->rec++;
+        if (stats) m->recursive++;
+        return;
+    }
+    uint32_t zero = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed), 1)) {
+        atomic_store_explicit(&m->owner, me, memory_order_relaxed);
+        m->rec = 1;
+        return;
+    }
+    cs_enter_slow(m, me, stats);
+}
 static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
 {
     if (me && atomic_load_explicit(&m->owner, memory_order_relaxed) == me) {
@@ -896,6 +916,10 @@ static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
         atomic_fetch_add_explicit(&m->try_fail, 1, memory_order_relaxed);
     return 0;
 }
+static __attribute__((noinline, cold)) void cs_leave_wake(cs_lock_t *m)
+{
+    syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
 static inline void cs_leave(cs_lock_t *m)
 {
     if (__builtin_expect(m->rec > 1, 0)) {
@@ -905,7 +929,7 @@ static inline void cs_leave(cs_lock_t *m)
     m->rec = 0;
     atomic_store_explicit(&m->owner, 0, memory_order_relaxed);
     if (__builtin_expect(atomic_exchange_explicit(&m->state, 0, memory_order_release) == 2, 0))
-        syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        cs_leave_wake(m);
 }
 static void InitializeCriticalSection_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RETV(); }
 static void InitializeCriticalSectionAndSpinCount_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RET(1); }
@@ -1004,12 +1028,16 @@ _Static_assert(sizeof(srw_t) == 128, "srw_t: hot line + stats line");
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static srw_t *srw_of(uint64_t p)
+/* 10116 (secao 28b): same split as cs_lock_of (28a). The inline
+ * fast path is the one acquire load srw_of already did first; the
+ * allocation (and its 64-byte frame) is cold. Every SRW fast
+ * wrapper (Acquire/ReleaseSRWLockShared/Exclusive, 5.1% of HLE
+ * fast boundaries in the 03:12 log) previously paid bl srw_of +
+ * frame just to read the pointer. */
+static __attribute__((noinline, cold)) srw_t *srw_of_slow(uint64_t p)
 {
-    srw_t *s = (srw_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)p, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(s != NULL, 1)) return s;
     pthread_mutex_lock(&g_lazy_mu);
-    s = (srw_t *)(uintptr_t)rd64(p);
+    srw_t *s = (srw_t *)(uintptr_t)rd64(p);
     if (!s) {
         if (posix_memalign((void **)&s, 64, sizeof *s) != 0) s = calloc(1, sizeof *s);
         else memset(s, 0, sizeof *s);
@@ -1021,6 +1049,12 @@ static srw_t *srw_of(uint64_t p)
     }
     pthread_mutex_unlock(&g_lazy_mu);
     return s;
+}
+static inline srw_t *srw_of(uint64_t p)
+{
+    srw_t *s = (srw_t *)(uintptr_t)__atomic_load_n((uint64_t *)(uintptr_t)p, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s != NULL, 1)) return s;
+    return srw_of_slow(p);
 }
 static cond_t *cond_of(uint64_t p)
 {
@@ -1038,15 +1072,15 @@ static cond_t *cond_of(uint64_t p)
     pthread_mutex_unlock(&g_lazy_mu);
     return s;
 }
-static void srw_lock_x(srw_t *s)
+/* 10116 (secao 28c): SRW contended paths moved out of line (cold),
+ * same split as cs_enter (28a). AcquireSRWLockShared was 2.55% of
+ * the HLE fast boundaries in the 03:12 log with only 172 contended
+ * entries out of 265.7k in the whole session (0.06%), so the inline
+ * body keeps just the shared fast CAS; the spin/futex loops, their
+ * 64/80-byte frames and the stats clocks no longer ride in every
+ * call. Counter order is unchanged (entries first, then contended). */
+static __attribute__((noinline, cold)) void srw_lock_x_slow(srw_t *s, int stats)
 {
-    int stats = cs_stats_on_fast();
-    if (stats)
-        atomic_fetch_add_explicit(&s->entries_x, 1, memory_order_relaxed);
-    uint32_t z = 0;
-    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
-        return;
     atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
     uint64_t t0 = stats ? lock_now_ns() : 0;
     if (stats)
@@ -1056,7 +1090,7 @@ static void srw_lock_x(srw_t *s)
         /* Load first: CASing a held lock every retry just bounces the
          * cache line between contenders and delays the holder's release. */
         if (atomic_load_explicit(&s->state, memory_order_relaxed) == 0) {
-            z = 0;
+            uint32_t z = 0;
             if (atomic_compare_exchange_weak_explicit(
                     &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
                 atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
@@ -1095,28 +1129,29 @@ static void srw_lock_x(srw_t *s)
         syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
     }
 }
-static void srw_lock_s(srw_t *s)
+static inline void srw_lock_x(srw_t *s)
 {
     int stats = cs_stats_on_fast();
     if (stats)
-        atomic_fetch_add_explicit(&s->entries_s, 1, memory_order_relaxed);
-    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
-    if (__builtin_expect((cur & SRW_WRITER) == 0 &&
-                         atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0, 1)) {
-        if (__builtin_expect(atomic_compare_exchange_weak_explicit(
-                &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
-            return;
-    }
-    /* Note: a weak-CAS spurious failure above also lands here
-     * and counts as contended (pre-existing 10105 semantics);
-     * wait_ns then measures the retry, which is the honest
+        atomic_fetch_add_explicit(&s->entries_x, 1, memory_order_relaxed);
+    uint32_t z = 0;
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
+        return;
+    srw_lock_x_slow(s, stats);
+}
+static __attribute__((noinline, cold)) void srw_lock_s_slow(srw_t *s, int stats)
+{
+    /* Note: a weak-CAS spurious failure in the inline fast path also
+     * lands here and counts as contended (pre-existing 10105
+     * semantics); wait_ns then measures the retry, which is the honest
      * cost either way. */
     uint64_t t0 = stats ? lock_now_ns() : 0;
     if (stats)
         atomic_fetch_add_explicit(&s->contended, 1, memory_order_relaxed);
     for (int spin = 0, lim = spin_budget_get(&s->spin_budget);
          spin < lim; spin++) {
-        cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+        uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
         if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
             if (atomic_compare_exchange_weak_explicit(
                     &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
@@ -1141,7 +1176,7 @@ static void srw_lock_s(srw_t *s)
     uint64_t t_futex = stats ? lock_now_ns() : 0;
     atomic_fetch_add_explicit(&s->waiters, 1, memory_order_seq_cst);
     for (;;) {
-        cur = atomic_load_explicit(&s->state, memory_order_acquire);
+        uint32_t cur = atomic_load_explicit(&s->state, memory_order_acquire);
         if ((cur & SRW_WRITER) == 0) {
             if (atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
                 if (atomic_compare_exchange_weak_explicit(
@@ -1161,6 +1196,20 @@ static void srw_lock_s(srw_t *s)
         }
         syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
     }
+}
+static inline void srw_lock_s(srw_t *s)
+{
+    int stats = cs_stats_on_fast();
+    if (stats)
+        atomic_fetch_add_explicit(&s->entries_s, 1, memory_order_relaxed);
+    uint32_t cur = atomic_load_explicit(&s->state, memory_order_relaxed);
+    if (__builtin_expect((cur & SRW_WRITER) == 0 &&
+                         atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0, 1)) {
+        if (__builtin_expect(atomic_compare_exchange_weak_explicit(
+                &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
+            return;
+    }
+    srw_lock_s_slow(s, stats);
 }
 static void srw_unlock_x(srw_t *s)
 {

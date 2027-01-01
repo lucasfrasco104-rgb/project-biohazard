@@ -1890,6 +1890,21 @@ fn maybe_spawn_inner(
             true,
         )
     } else {
+        // Warm cache: a loaded count already at/above half of every
+        // executable .pdata start can never pass the warm_cache gate
+        // below (the manifest VAs are a deduped subset of pdata_vas).
+        // Skip the stale-cache scan entirely instead of reading each
+        // candidate file first: on the device (10115, 2.7.1) that scan
+        // ran for the whole 4:21 session on a little core. Logged with
+        // its own reason so a log can tell this apart from a scan that
+        // ran and then hit warm_cache.
+        let pdata = pdata_vas(&pe).len();
+        if pdata > 0 && loaded.saturating_mul(2) >= pdata {
+            eprintln!(
+                "[jit-pre] off reason=warm_cache_pdata loaded={loaded} pdata={pdata}"
+            );
+            return;
+        }
         let Some((manifest_path, vas)) = cache::stale_manifest(
             &cache_dir_path,
             &pe_sha16,

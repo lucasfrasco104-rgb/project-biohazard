@@ -102,6 +102,7 @@
     <string name="setting_jit_tso_rmw">TSO RMW 合并（首次会重编译缓存）: %1$s</string>
     <string name="setting_yield_futex">yield 改用 futex 等待（实验性）: %1$s</string>
     <string name="setting_present_probe">Present 计时探针（仅测量）: %1$s</string>
+    <string name="setting_kraid_off">关闭 Kraid（FRR_KRAID=0）: %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -142,6 +143,7 @@
     <string name="status_dxvk_cache_cleared">DXVK/管线缓存已清除。着色器将在下次启动时重新编译; JIT 缓存已保留。</string>
     <string name="status_mesa_cache_cleared">Mesa/驱动缓存已清除。JIT 和 DXVK 缓存已保留。</string>
     <string name="status_jit_cache_empty">空</string>
+    <string name="status_cache_measuring">测量中...</string>
     <string name="status_log_copied">诊断头 + 运行日志已复制到剪贴板 (%1$d KB)。</string>
     <string name="status_log_empty">尚未找到运行日志。诊断头已复制到剪贴板。</string>
     <string name="status_log_exported">日志已导出供 GitHub 使用 (%1$d KB)。</string>
@@ -445,15 +447,16 @@
     <string name="caption_shader_threads">并行着色器编译线程。2 在游戏中更轻；4 编译更快但可能卡顿。</string>
     <string name="caption_thermal_adaptive">手机发热时降低帧率上限，避免突然大幅掉帧。</string>
     <string name="caption_topo_adapt">让游戏工作线程也能使用两个大核，优先级低于主线程。默认开启；下次启动游戏时生效；请在同一场景对比开关效果。</string>
-    <string name="caption_tso_fast">仅供测试：更轻的 CPU 内存排序（用 LDAPR 代替 LDAR）。默认关闭；下次启动游戏时生效。开启后的第一次运行会重新编译 JIT 缓存，不要在那次测 FPS；从第二次起再测。关闭即恢复已验证的默认设置。</string>
+    <string name="caption_tso_fast">更轻的 CPU 内存排序（用 LDAPR 代替 LDAR）。默认开启，可关闭；下次启动游戏时生效。开启后的第一次运行会重新编译 JIT 缓存，不要在那次测 FPS；从第二次起再测。关闭即恢复已验证的默认设置。</string>
     <string name="caption_worker_yield">仅供测试：在紧密等待循环中空转的工作线程，每第 32 次 yield 改为休眠 0.1 ms，释放其核心。默认关闭；下次启动游戏时生效。它可能有帮助，也可能让帧时间变差，所以请在同一重负载场景下分别关闭和开启测量。关闭即恢复已验证的默认设置。</string>
-    <string name="caption_jit_l1_secpu">把 JIT 分派快捷指针放在 CPU 核内而不是线程内存里。默认关闭；下次启动游戏时生效。如果游戏变慢，请关闭。</string>
-    <string name="caption_jit_l1_once">每次调用只查找一次 JIT 快捷指针，而不是每次都查。默认关闭；下次启动游戏时生效。</string>
-    <string name="caption_jit_pause">CPU 的 PAUSE 不再发出内存屏障。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
-    <string name="caption_jit_flags">让 JIT 去掉更多无用指令（死标志）。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
-    <string name="caption_jit_tso_rmw">把每条 TSO 内存操作的两个对齐检查合并成一个。默认关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
-    <string name="caption_yield_futex">短等待中的工作线程在 futex 上最多休眠 0.2 ms，而不是调用 sched_yield。默认关闭；下次启动游戏时生效。</string>
-    <string name="caption_present_probe">仅测量：每 150 帧在日志里记录 present 每一步花了多久。不改变游戏。默认关闭；下次启动游戏时生效。</string>
+    <string name="caption_jit_l1_secpu">把 JIT 分派快捷指针放在 CPU 核内而不是线程内存里。默认开启，可关闭；下次启动游戏时生效。如果游戏变慢，请关闭。</string>
+    <string name="caption_jit_l1_once">每次调用只查找一次 JIT 快捷指针，而不是每次都查。默认开启，可关闭；下次启动游戏时生效。</string>
+    <string name="caption_jit_pause">CPU 的 PAUSE 不再发出内存屏障。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_jit_flags">让 JIT 去掉更多无用指令（死标志）。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_jit_tso_rmw">把每条 TSO 内存操作的两个对齐检查合并成一个。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
+    <string name="caption_yield_futex">短等待中的工作线程在 futex 上最多休眠 0.2 ms，而不是调用 sched_yield。默认开启，可关闭；下次启动游戏时生效。</string>
+    <string name="caption_present_probe">仅测量：每 150 帧在日志里记录 present 每一步花了多久。不改变游戏。默认开启，可关闭；下次启动游戏时生效。</string>
+    <string name="caption_kraid_off">在游戏进程中关闭 FristOneRR v4.0.1 的 Kraid 处理（FRR_KRAID=0，并加 FRR_LOG=1，让日志在启动时显示驱动的 Kraid 掩码）。默认关闭；测试开关；下次启动游戏时生效。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>

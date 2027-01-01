@@ -266,12 +266,12 @@ final class AutoBackup {
     static Result run(File backupDir, File saveDir, File fallbackSaveDir,
                       File userDir, String reason, String appVersion,
                       String lastFingerprint, String lastBackupName,
-                      Cancellation cancellation) {
+                      Cancellation cancellation, boolean includeJit) {
         synchronized (LOCK) {
             try {
                 return runLocked(backupDir, saveDir, fallbackSaveDir,
                         userDir, reason, appVersion, lastFingerprint,
-                        lastBackupName, cancellation);
+                        lastBackupName, cancellation, includeJit);
             } catch (Exception e) {
                 Log.w(TAG, "backup failed (" + reason + "): " + e);
                 return new Result(Kind.FAILED, null, 0L, "",
@@ -285,7 +285,8 @@ final class AutoBackup {
                                     String reason, String appVersion,
                                     String lastFingerprint,
                                     String lastBackupName,
-                                    Cancellation cancellation)
+                                    Cancellation cancellation,
+                                    boolean includeJit)
             throws IOException {
         // PLAY already tapped while this run was queued: publish
         // and prune nothing at all.
@@ -323,6 +324,14 @@ final class AutoBackup {
         }
         long cacheBytes = 0L;
         for (String top : CACHE_DIRS) {
+            // Automatic backups (return/launcher/periodic/quick-menu)
+            // leave the JIT cache out: it is ~1.9 GB of big binaries
+            // that change every session (the fingerprint never
+            // repeats), so every backup read ~1.9 GB and wrote ~590 MB
+            // in 70-80 s of FUSE I/O that froze the launcher. Saves and
+            // DXVK pipelines stay (tens of MB, a few seconds). Only the
+            // pre-import guard still takes the whole cache.
+            if (!includeJit && "jit_cache".equals(top)) continue;
             File dir = new File(userDir, top);
             if (!dir.isDirectory()) continue;
             long[] stats = new long[3];
@@ -344,7 +353,13 @@ final class AutoBackup {
             sourceBytes += e.size;
             cacheBytes += e.size;
         }
-        String fingerprint = fp.toString();
+        // Backups without the JIT cache cover a different set of files
+        // than the full (pre-import) ones, so they live in their own
+        // fingerprint namespace. Without the "nj:" prefix the quick-menu
+        // backup taken inside the game (saves + DXVK only) would equal
+        // the automatic return-from-game backup and dedup would skip
+        // the one that actually carries the newest save.
+        String fingerprint = (includeJit ? "" : "nj:") + fp.toString();
         // Cancelled while collecting: no space-gate prune either.
         if (isCancelled(cancellation)) return cancelledResult(reason);
         if (entries.isEmpty()) {
@@ -415,6 +430,8 @@ final class AutoBackup {
                         + "App: " + appVersion + "\n"
                         + "Save files: " + saveCount + "\n"
                         + "Cache bytes: " + cacheBytes + "\n"
+                        + "JIT cache included: " + (includeJit ? "yes" : "no")
+                        + "\n"
                         + "Backups folder: " + backupDir.getAbsolutePath() + "\n"
                         + "\nRestore (manual only, game closed):\n"
                         + "1. Copy saves/* into the accessible saves folder:\n"

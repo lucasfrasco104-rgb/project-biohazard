@@ -100,6 +100,18 @@ pub(crate) struct ThreadL1 {
     pub(crate) direct_pending: u64,
     global_mode: bool,
     mode_known: bool,
+    /// 10116 (secao 27): immutable process config cached per thread
+    /// (engine OnceLock pointer + HP_JIT_L1_ONCE active flag). Both are
+    /// OnceLock values that never change after first init, so a
+    /// per-thread copy initialized once is exact. Same lazy pattern as
+    /// global_mode: one byte test on the hot path instead of two
+    /// acquire loads + two byte loads from globals per direct CALL.
+    /// New fields: the order is chosen by rustc (repr(Rust)), so do
+    /// not hardcode offsets for anything here (tail_pending/direct_pending
+    /// keep their offsets; hot_engine landed in the old padding).
+    hot_engine: *const crate::JitEngine,
+    hot_l1_once: bool,
+    hot_known: bool,
 }
 
 impl ThreadL1 {
@@ -117,8 +129,35 @@ impl ThreadL1 {
             direct_pending: 0,
             global_mode: false,
             mode_known: false,
+            hot_engine: core::ptr::null(),
+            hot_l1_once: false,
+            hot_known: false,
         }
     }
+}
+
+/// 10116 (secao 27): per-thread cache of the immutable JIT config.
+/// `l1` must be a resolved ThreadL1 (never null: l1_for always returns
+/// the SeCpu slot or the TLS L1). Returns (engine, l1_once_active).
+#[inline(always)]
+pub(crate) unsafe fn hot_cfg(l1: *mut ThreadL1) -> (*const crate::JitEngine, bool) {
+    let l = &mut *l1;
+    if l.hot_known {
+        (l.hot_engine, l.hot_l1_once)
+    } else {
+        hot_cfg_init(l1)
+    }
+}
+#[cold]
+#[inline(never)]
+unsafe fn hot_cfg_init(l1: *mut ThreadL1) -> (*const crate::JitEngine, bool) {
+    let l = &mut *l1;
+    let eng = crate::engine_ptr();
+    let once = l1_once_active();
+    l.hot_engine = eng;
+    l.hot_l1_once = once;
+    l.hot_known = true;
+    (eng, once)
 }
 
 /// 10105: resolve this thread's dispatcher L1. `slot` points
@@ -175,22 +214,38 @@ pub(crate) unsafe fn l1_for(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 
         if !cur.is_null() {
             return cur as *mut ThreadL1;
         }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = l1_secpu_opt_in(std::env::var("HP_JIT_L1_SECPU").ok().as_deref());
-            eprintln!(
-                "[jit] dispatcher L1 in SeCpu {} (default TLS L1; HP_JIT_L1_SECPU=1 or 2 opts in)",
-                if on { "on" } else { "off" }
-            );
-            on
-        });
-        if on {
-            let l1 = Box::leak(Box::new(ThreadL1::new()));
-            *slot = l1 as *mut ThreadL1 as *mut core::ffi::c_void;
+        let l1 = l1_slot_alloc(slot);
+        if !l1.is_null() {
             return l1;
         }
     }
     L1_CACHE.with(|cell| cell.get())
+}
+/// 10116 (seção 26): first-use allocation of the SeCpu L1 slot. Kept
+/// out of line and cold: with `ThreadL1::new()` (90_240 B) inlined in
+/// `l1_for`, every caller (se_jit_call_nt_direct/guest, nt_finish_call,
+/// nt_dispatch_one, w64_jit_call/raw) opened a 0x16060-byte stack frame
+/// with a 22-page stack probe on every guest transition, even though
+/// the allocation runs once per thread. Now the hot path is the slot
+/// load + null check above and the TLS fallback only.
+#[cold]
+#[inline(never)]
+unsafe fn l1_slot_alloc(slot: *mut *mut core::ffi::c_void) -> *mut ThreadL1 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = l1_secpu_opt_in(std::env::var("HP_JIT_L1_SECPU").ok().as_deref());
+        eprintln!(
+            "[jit] dispatcher L1 in SeCpu {} (default TLS L1; HP_JIT_L1_SECPU=1 or 2 opts in)",
+            if on { "on" } else { "off" }
+        );
+        on
+    });
+    if on {
+        let l1 = Box::leak(Box::new(ThreadL1::new()));
+        *slot = l1 as *mut ThreadL1 as *mut core::ffi::c_void;
+        return l1;
+    }
+    core::ptr::null_mut()
 }
 
 const COUNTER_FLUSH_BATCH: u64 = 8192;
