@@ -280,6 +280,11 @@ void w64_thread_affinity_reset(void);
 /* HP_TOPO=1 only (core.c/hp_sched.h): place a guest worker on the
  * worker mask; no-op otherwise (workers stay unrestricted). */
 void w64_thread_affinity_topo_worker(const char *role);
+/* HP_CPUSET_FOLLOW only (core.c): background host threads (timer
+ * pools, wait dispatch) take the audio/IO mask (first two little
+ * cores) so they never compete with main/present on the big cores
+ * when the system cpuset opens. No-op without the switch. */
+void w64_thread_affinity_follow_bg(const char *role);
 /* HP_TOPO_ADAPT (core.c/hp_sched.h, launcher pref topo_adapt,
  * default ON since 1.0.0): adaptive worker spill on proven 2+6 topologies.
  * boost_self runs the game-main/present-submit nice ladder (-12,

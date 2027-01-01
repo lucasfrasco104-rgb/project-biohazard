@@ -212,6 +212,82 @@ int main(void)
         assert(hp_topo_adapt_clamp_nice(-12, HP_TOPO_ADAPT_NO_CAP) == -12);
     }
 
+    /* HP_CPUSET_FOLLOW: SoC-wide masks, independent of the cpuset of
+     * the moment. G99 2+6: whole SoC 0xff, big cluster 0xc0. A hole
+     * in the capacity table drops that cpu from both masks. */
+    {
+        long cap[8] = { 512, 512, 512, 512, 512, 512, 1024, 1024 };
+        long hole[8] = { 512, -1, 512, 512, 512, 512, 1024, 1024 };
+        long flat[4] = { 512, 512, 512, 512 };
+        long none[4] = { -1, -1, -1, -1 };
+        long mid[8] = { 512, 512, 512, 512, 768, 768, 1024, 1024 };
+        assert(hp_topo_soc_mask(cap, 8) == 0xff);
+        assert(hp_topo_big_mask_all(cap, 8) == 0xc0);
+        assert(hp_topo_soc_mask(hole, 8) == 0xfd);
+        assert(hp_topo_big_mask_all(hole, 8) == 0xc0);
+        assert(hp_topo_big_mask_all(flat, 4) == 0xf); /* homogeneous */
+        assert(hp_topo_soc_mask(flat, 4) == 0xf);
+        assert(hp_topo_soc_mask(mid, 8) == 0xff);
+        assert(hp_topo_big_mask_all(mid, 8) == 0xc0); /* only max */
+        assert(hp_topo_soc_mask(none, 4) == 0);
+        assert(hp_topo_big_mask_all(none, 4) == 0);
+        assert(hp_topo_soc_mask(NULL, 8) == 0);
+        assert(hp_topo_big_mask_all(NULL, 8) == 0);
+        assert(hp_topo_soc_mask(cap, 0) == 0);
+        assert(hp_topo_big_mask_all(cap, 65) == 0);
+        /* Follow placement: big role keeps big & cpuset, never empty;
+         * when the cpuset has no big core the big role follows it. */
+        uint64_t soc = hp_topo_soc_mask(cap, 8);
+        uint64_t big = hp_topo_big_mask_all(cap, 8);
+        assert(hp_topo_is_2plus6(cap, 8, soc) == 1); /* adapt on */
+        assert((big & 0xc0) == 0xc0); /* cpuset closed: big unchanged */
+        assert((big & 0xff) == 0xc0); /* cpuset open: big pinned */
+        assert((big & 0x3f) == 0);    /* little-only: follow it */
+        assert((big & 0x7f) == 0x40); /* one A76 left: pin it */
+        /* Final own masks written by pref() in follow mode: SoC class
+         * masks, never intersected with the cpuset (so they follow it
+         * when the system opens 0-7 or closes back to 0xc0). */
+        assert(hp_topo_follow_mask(cap, 8, HP_TOPO_BIG) == 0xc0);
+        assert(hp_topo_follow_mask(cap, 8, HP_TOPO_AUDIO_IO) == 0x03);
+        assert(hp_topo_follow_mask(cap, 8, HP_TOPO_WORKER) == 0x3c);
+        assert(hp_topo_follow_mask(cap, 8, HP_TOPO_WORKER_ADAPT) == 0xfc);
+        assert(hp_topo_follow_mask(hole, 8, HP_TOPO_BIG) == 0xc0);
+        assert(hp_topo_follow_mask(hole, 8, HP_TOPO_AUDIO_IO) == 0x05);
+        assert(hp_topo_follow_mask(hole, 8, HP_TOPO_WORKER) == 0x38);
+        assert(hp_topo_follow_mask(none, 4, HP_TOPO_BIG) == 0);
+        assert(hp_topo_follow_mask(NULL, 8, HP_TOPO_WORKER) == 0);
+        assert(hp_topo_follow_mask(flat, 4, HP_TOPO_BIG) == 0xf);
+        /* Big role on a closed cpuset (0xc0): own must still be set
+         * to 0xc0 (the "already" shortcut is little/worker only),
+         * so it never slips onto an A55 when the cpuset opens. */
+        uint64_t own_big = hp_topo_follow_mask(cap, 8, HP_TOPO_BIG);
+        assert(own_big != 0 && own_big == 0xc0);
+        /* Follow own-mask clamp (EINVAL when want has no cpu in the
+         * cpuset, lulu measured): audio/IO 0x03 and workers 0x3c are
+         * disjoint from a closed cpuset 0xc0, so own becomes
+         * want | cpuset = 0xc3 / 0xfc (closed effective 0xc0; open
+         * effective = the wanted little cores + big). A mask that
+         * already touches the cpuset is unchanged; BIG 0xc0 stays
+         * 0xc0; open cpuset 0xff keeps every class mask; no cpuset
+         * data or no want stays 0 (full). */
+        uint64_t cls_a = hp_topo_follow_mask(cap, 8, HP_TOPO_AUDIO_IO);
+        uint64_t cls_w = hp_topo_follow_mask(cap, 8, HP_TOPO_WORKER);
+        uint64_t cls_wa = hp_topo_follow_mask(cap, 8, HP_TOPO_WORKER_ADAPT);
+        assert(hp_topo_follow_clamp(cls_a, 0xc0) == 0xc3);
+        assert(hp_topo_follow_clamp(cls_w, 0xc0) == 0xfc);
+        assert(hp_topo_follow_clamp(cls_wa, 0xc0) == 0xfc); /* already touches */
+        assert(hp_topo_follow_clamp(own_big, 0xc0) == 0xc0);
+        assert(hp_topo_follow_clamp(cls_a, 0xff) == 0x03);
+        assert(hp_topo_follow_clamp(cls_w, 0xff) == 0x3c);
+        assert(hp_topo_follow_clamp(cls_a, 0x01) == 0x03); /* touches cpu0 */
+        assert(hp_topo_follow_clamp(cls_w, 0x01) == 0x3d); /* touches cpu0 */
+        assert(hp_topo_follow_clamp(cls_a, 0x30) == 0x33); /* closed little 4-5 */
+        assert(hp_topo_follow_clamp(cls_a, 0x00) == 0x03); /* no data: keep want */
+        assert(hp_topo_follow_clamp(0, 0xc0) == 0);
+        assert((hp_topo_follow_clamp(cls_a, 0xc0) & 0xc0) == 0xc0);
+        assert((hp_topo_follow_clamp(cls_w, 0xc0) & 0x3c) == 0x3c);
+    }
+
     /* Swapchain max3: cap only when Vulkan floor allows. */
     assert(hp_swapchain_count(4, 2, 1) == 3);
     assert(hp_swapchain_count(3, 2, 1) == 3);

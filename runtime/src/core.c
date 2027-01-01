@@ -328,8 +328,64 @@ uint64_t w64_now_ns(void)
 static cpu_set_t g_aff_orig;
 static int g_aff_orig_set;
 static pthread_mutex_t g_aff_mu = PTHREAD_MUTEX_INITIALIZER;
+/* HP_CPUSET_FOLLOW=1 (opt-in, default OFF, log 16:41): the boot-time
+ * mask g_aff_orig (0xc0 on the Redmi, captured while the top-app
+ * cpuset was big-only) is not a ceiling any more. In cgroup v2 a
+ * thread's own mask is kept by the kernel: once reset() wrote 0xc0
+ * into every worker, the thread stayed on cpu6/7 even in windows
+ * where the system opened the cpuset to 0-7 (SDLActivity/RenderThread
+ * showed cpus=0-7 and the A55 worked; all 34 workers, game-main and
+ * present-submit stayed in 6-7). With the switch on:
+ *  - w64_thread_affinity_reset() leaves the thread on the full mask
+ *    (0..63) so it follows the cpuset of the moment;
+ *  - aff_capture_allowed() probes the effective cpuset (own mask
+ *    full, then sched_getaffinity = mask intersected with cpuset)
+ *    instead of returning the frozen g_aff_orig;
+ *  - w64_thread_affinity_pref() writes the SoC topology mask of the
+ *    role's class as the thread's OWN mask (hp_topo_follow_mask:
+ *    game-main/present-submit 0xc0, audio/IO 0x03, workers 0xfc with
+ *    the adapt session on or 0x3c otherwise, profiler full). The own
+ *    mask is never the cpuset of the moment: effective = own AND
+ *    cpuset, so the thread follows the system cpuset as it opens or
+ *    closes (verified on cgroup v2 by lulu), and the big roles never
+ *    slip onto an A55. Big roles are written even when the cpuset
+ *    already equals the big mask (Zezé/lulu review: skipping would
+ *    leave own = full and the main thread would follow the opening).
+ * Off (unset/"0"): exact old behaviour, bit for bit. */
+static _Atomic int g_follow_on = -1; /* -1 undecided, 0 off, 1 on */
+static int aff_follow_on(void)
+{
+    int v = atomic_load_explicit(&g_follow_on, memory_order_relaxed);
+    if (v >= 0) return v;
+    v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW")) ? 1 : 0;
+    atomic_store_explicit(&g_follow_on, v, memory_order_relaxed);
+    if (v)
+        w64_log("[affinity] follow=on (HP_CPUSET_FOLLOW=1): threads nascem no cpuset atual (mask full) e a sonda le o cpuset efetivo");
+    return v;
+}
+static uint64_t aff_mask_bits(const cpu_set_t *s)
+{
+    uint64_t m = 0;
+    for (int c = 0; c < 64; c++)
+        if (CPU_ISSET(c, s)) m |= 1ull << c;
+    return m;
+}
+/* Own user mask := all cpus 0..63. The kernel intersects it with the
+ * cpuset, so the effective mask becomes the cpuset and keeps following
+ * it when the system opens or closes it. Returns 0 on success. */
+static int aff_set_full_self(void)
+{
+    cpu_set_t full;
+    CPU_ZERO(&full);
+    for (int c = 0; c < 64; c++) CPU_SET(c, &full);
+    return sched_setaffinity(0, sizeof full, &full);
+}
 void w64_thread_affinity_reset(void)
 {
+    if (aff_follow_on()) {
+        (void)aff_set_full_self();
+        return;
+    }
     pthread_mutex_lock(&g_aff_mu);
     if (g_aff_orig_set)
         sched_setaffinity(0, sizeof g_aff_orig, &g_aff_orig);
@@ -369,6 +425,15 @@ static int aff_read_caps(long cap[64], long *mn, long *mx)
  * Returns 1 and fills *allowed on success. */
 static int aff_capture_allowed(cpu_set_t *allowed)
 {
+    if (aff_follow_on()) {
+        /* Effective cpuset of this moment: widen own mask, read it
+         * back (the kernel returns own mask AND cpuset). The caller
+         * pins or leaves the thread right after. */
+        if (aff_set_full_self() == 0
+                && sched_getaffinity(0, sizeof *allowed, allowed) == 0)
+            return 1;
+        /* probe failed: fall back to the frozen boot mask below */
+    }
     pthread_mutex_lock(&g_aff_mu);
     if (!g_aff_orig_set && sched_getaffinity(0, sizeof g_aff_orig, &g_aff_orig) == 0)
         g_aff_orig_set = 1;
@@ -483,6 +548,13 @@ void w64_topo_adapt_boost_self(const char *role)
     if (aff_capture_allowed(&allowed))
         for (int cpu = 0; cpu < 64; cpu++)
             if (CPU_ISSET(cpu, &allowed)) allowed_bits |= 1ull << cpu;
+    /* HP_CPUSET_FOLLOW=1: the cpuset of the moment oscillates (0xc0 /
+     * 0xff), so the topology that decides the nice hierarchy is the
+     * SoC itself, not the instantaneous cpuset: the threads can run on
+     * any core as the system opens it. Without the switch this is the
+     * captured boot mask exactly as before. */
+    if (aff_follow_on())
+        allowed_bits = hp_topo_soc_mask(cap, 64);
     /* HP_DYNPRIO off (hp_dynp_parse_mode: unset/empty = protect,
      * zero/garbage = off) removes the registry/sweep that
      * re-applies the worker cap when present-submit lands worse
@@ -572,6 +644,90 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
     long cap[64];
     long mn, mx;
     int ncap = aff_read_caps(cap, &mn, &mx);
+    if (aff_follow_on()) {
+        /* HP_CPUSET_FOLLOW=1: the boot mask g_aff_orig is not a ceiling.
+         * aff_capture_allowed() just put this thread on the full 0..63
+         * own mask and read the effective cpuset of the moment (own
+         * mask AND cpuset). The final OWN mask is then the SoC topology
+         * mask of the role's class (hp_topo_follow_mask), never the
+         * cpuset: the kernel keeps effective = own AND cpuset, so the
+         * thread follows the system cpuset when it opens (0xff: the 6
+         * A55 become usable) or closes (0xc0), and is never frozen on
+         * a narrowed mask again.
+         *  - game-main / present-submit: SoC big cluster (0xc0), set
+         *    even when the cpuset already equals it (skipping there
+         *    would leave own = full and let the main thread slip onto
+         *    an A55 as soon as the cpuset opens: Zezé/lulu review);
+         *  - audio/IO roles: first two little cores (0x03);
+         *  - workers (HP_TOPO on): workers|big 0xfc with the adapt
+         *    session on, little-only 0x3c otherwise (HP_TOPO off:
+         *    workers keep the full mask);
+         *  - profiler: full mask on purpose, its effective mask is the
+         *    cpuset of the moment and that is what [sys] curmask /
+         *    cpus_allowed report for the A/B;
+         *  - no capacity data / mask 0: full mask (follow the cpuset). */
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (!aff_capture_allowed(&allowed)) {
+            int e = errno;
+            w64_log("[affinity] role=%s pref=%s follow=on nice=%d result=failed(getaffinity errno=%d)",
+                    role, big_pref ? "big" : "little", aff_nice_now(), e);
+            return;
+        }
+        uint64_t cpuset_bits = aff_mask_bits(&allowed);
+        int is_profiler = role && !strcmp(role, "profiler");
+        int is_audio_io = strstr(role, "audio") || strstr(role, "xaudio")
+            || strstr(role, "wasapi") || strstr(role, "prefetch")
+            || strstr(role, "cache-save") || strstr(role, "memreport");
+        int adapt = 0;
+        int cls = -1;
+        if (is_profiler) {
+            cls = -1; /* full: effective mask = cpuset (log probe) */
+        } else if (big_pref) {
+            cls = HP_TOPO_BIG;
+        } else if (is_audio_io) {
+            cls = HP_TOPO_AUDIO_IO;
+        } else if (hp_sched_env_on(getenv("HP_TOPO"))) {
+            uint64_t soc_bits = hp_topo_soc_mask(cap, 64);
+            adapt = w64_topo_adapt_session_on()
+                && (hp_topo_is_2plus6(cap, 64, soc_bits)
+                    || hp_topo_is_big_only(cap, 64, soc_bits));
+            cls = adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
+        }
+        uint64_t cls_bits = cls >= 0 ? hp_topo_follow_mask(cap, 64, cls) : 0;
+        if (!cls_bits) {
+            (void)aff_set_full_self();
+            w64_log("[affinity] role=%s pref=%s follow=on nice=%d mask=%#llx result=full(cpuset)",
+                    role, big_pref ? "big" : "little", aff_nice_now(),
+                    (unsigned long long)cpuset_bits);
+            return;
+        }
+        /* Own mask that touches the cpuset: a class mask with no cpu in
+         * the cpuset (little pair 0x03 while top-app is closed at 0xc0)
+         * would fail with EINVAL and leave the thread as it was (lulu
+         * review). Clamped: 0x03 | 0xc0 = 0xc3 = closed 0xc0, open 0-1
+         * + big. */
+        uint64_t own_bits = hp_topo_follow_clamp(cls_bits, cpuset_bits);
+        cpu_set_t want;
+        CPU_ZERO(&want);
+        for (int cpu = 0; cpu < 64; cpu++)
+            if (own_bits & (1ull << cpu)) CPU_SET(cpu, &want);
+        if (sched_setaffinity(0, sizeof want, &want) != 0) {
+            int e = errno;
+            (void)aff_set_full_self(); /* keep following the cpuset */
+            w64_log("[affinity] role=%s pref=%s follow=on nice=%d mask=%#llx result=failed(errno=%d, full kept)",
+                    role, big_pref ? "big" : "little", aff_nice_now(),
+                    (unsigned long long)own_bits, e);
+            return;
+        }
+        w64_log("[affinity] role=%s pref=%s follow=on adapt=%s nice=%d mask=%#llx (was %#llx%s, cpuset was %#llx) result=ok",
+                role, big_pref ? "big" : "little", adapt ? "on" : "off",
+                aff_nice_now(), (unsigned long long)own_bits,
+                (unsigned long long)cls_bits,
+                own_bits != cls_bits ? " clamped(cpuset)" : "",
+                (unsigned long long)cpuset_bits);
+        return;
+    }
     if (ncap < 2 || mn == mx) {
         w64_log("[affinity] role=%s pref=%s adapt=off nice=%d result=none(%s)",
                 role, big_pref ? "big" : "little", aff_nice_now(),
@@ -679,6 +835,10 @@ void w64_thread_affinity_topo_worker(const char *role)
         cpu_set_t allowed, want;
         CPU_ZERO(&allowed);
         CPU_ZERO(&want);
+        /* follow mode: aff_capture_allowed() widens the own mask to
+         * 0..63 and reads the cpuset of the moment, so an empty
+         * intersection below leaves the thread following the cpuset
+         * (full mask), not the mask it had before this call. */
         if (!mask || end == wm || !aff_capture_allowed(&allowed)) {
             w64_log("[affinity] role=%s worker_mask=%s result=ignored(invalid)",
                     role, wm);
@@ -704,8 +864,56 @@ void w64_thread_affinity_topo_worker(const char *role)
                 role, (unsigned long long)applied);
         return;
     }
+    if (aff_follow_on() && role && !strcmp(role, "tp-worker")) {
+        /* follow: thread-pool work threads are background, keep them
+         * on the little pair instead of workers|big. */
+        w64_thread_affinity_follow_bg(role);
+        return;
+    }
     if (hp_sched_env_on(getenv("HP_TOPO")))
         w64_thread_affinity_pref(0, role);
+}
+
+/* HP_CPUSET_FOLLOW only: put a runtime background thread (thread-pool
+ * timers, wait/timer dispatch) on the audio/IO class mask (first two
+ * little cores, 0x03 on the G99) instead of leaving it on the full
+ * mask. Without follow this is a no-op: those threads keep exactly
+ * the mask reset() gave them (Zezé review: with own = full the timers
+ * could compete with main/present on the big cores when the cpuset
+ * opens). HP_AFFINITY=0 still wins. */
+void w64_thread_affinity_follow_bg(const char *role)
+{
+    if (!aff_follow_on()) return;
+    const char *e = getenv("HP_AFFINITY");
+    if (e && *e && atoi(e) == 0) return;
+    long cap[64], mn, mx;
+    aff_read_caps(cap, &mn, &mx);
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (!aff_capture_allowed(&allowed)) return;
+    uint64_t cpuset_bits = aff_mask_bits(&allowed);
+    uint64_t cls_bits = hp_topo_follow_mask(cap, 64, HP_TOPO_AUDIO_IO);
+    if (!cls_bits) {
+        w64_log("[affinity] role=%s follow=on mask=%#llx result=full(cpuset)",
+                role, (unsigned long long)cpuset_bits);
+        return;
+    }
+    uint64_t own_bits = hp_topo_follow_clamp(cls_bits, cpuset_bits);
+    cpu_set_t want;
+    CPU_ZERO(&want);
+    for (int cpu = 0; cpu < 64; cpu++)
+        if (own_bits & (1ull << cpu)) CPU_SET(cpu, &want);
+    if (sched_setaffinity(0, sizeof want, &want) != 0) {
+        int err = errno;
+        (void)aff_set_full_self();
+        w64_log("[affinity] role=%s follow=on mask=%#llx result=failed(errno=%d, full kept)",
+                role, (unsigned long long)own_bits, err);
+        return;
+    }
+    w64_log("[affinity] role=%s follow=on mask=%#llx (was %#llx%s, cpuset was %#llx) result=ok",
+            role, (unsigned long long)own_bits, (unsigned long long)cls_bits,
+            own_bits != cls_bits ? " clamped(cpuset)" : "",
+            (unsigned long long)cpuset_bits);
 }
 
 /* ------------------------------------------------------------------ registry */

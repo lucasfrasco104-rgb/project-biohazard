@@ -168,6 +168,39 @@ static inline int hp_topo_is_big_only(const long *cap, int ncpu,
     }
     return n > 0 && c0 == mx && slower;
 }
+/* HP_CPUSET_FOLLOW=1 (log 16:41): the top-app cpuset of the system
+ * oscillates between big-only (0xc0) and full (0xff). A thread whose
+ * own mask is the full 0..63 follows that cpuset by itself; these two
+ * helpers look at the SoC layout (cpu_capacity, independent of the
+ * cpuset of the moment):
+ *  - hp_topo_soc_mask: every cpu with known capacity (the whole SoC);
+ *    the adapt topology check uses it in follow mode because the
+ *    thread can run on any core as the cpuset opens/closes.
+ *  - hp_topo_big_mask_all: every cpu at the SoC's maximum capacity
+ *    (the big cluster: 0xc0 on the G99). Big roles (game-main,
+ *    present-submit) are pinned to it intersected with the cpuset so
+ *    they never spill onto an A55 when the cpuset opens. 0 when no
+ *    capacity data. */
+static inline uint64_t hp_topo_soc_mask(const long *cap, int ncpu)
+{
+    uint64_t m = 0;
+    if (!cap || ncpu <= 0 || ncpu > 64) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++)
+        if (cap[cpu] > 0) m |= 1ull << cpu;
+    return m;
+}
+static inline uint64_t hp_topo_big_mask_all(const long *cap, int ncpu)
+{
+    long mx = -1;
+    uint64_t m = 0;
+    if (!cap || ncpu <= 0 || ncpu > 64) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++)
+        if (cap[cpu] > mx) mx = cap[cpu];
+    if (mx <= 0) return 0;
+    for (int cpu = 0; cpu < ncpu; cpu++)
+        if (cap[cpu] == mx) m |= 1ull << cpu;
+    return m;
+}
 /* Legacy (HP_TOPO off) preferential mask: preferred cluster + one escape
  * core of the other cluster. When the allowed cpuset has no core of the
  * preferred class (big-only cpuset, little-pref thread), return 0 = "do
@@ -235,6 +268,37 @@ static inline uint64_t hp_topo_mask(const long *cap, int ncpu,
         }
     }
     return mask;
+}
+
+/* HP_CPUSET_FOLLOW placement mask for a class: the SoC topology mask
+ * itself (independent of the cpuset of the moment), written as the
+ * thread's OWN mask. The kernel keeps effective = own AND cpuset, so
+ * the thread follows the cpuset when the system opens or closes it
+ * (log 16:41: top-app 0xc0 / 0xff) and never stays frozen on a
+ * narrowed mask. Deliberately NOT intersected with the cpuset: writing
+ * a narrowed mask as own is what trapped every worker on 0xc0. */
+static inline uint64_t hp_topo_follow_mask(const long *cap, int ncpu, int cls)
+{
+    uint64_t soc = hp_topo_soc_mask(cap, ncpu);
+    if (!soc) return 0;
+    if (cls == HP_TOPO_BIG) return hp_topo_big_mask_all(cap, ncpu);
+    return hp_topo_mask(cap, ncpu, soc, cls);
+}
+/* HP_CPUSET_FOLLOW own-mask clamp: sched_setaffinity with a mask that
+ * has no cpu in common with the thread's cpuset fails with EINVAL
+ * (lulu, measured on cgroup v2: cpuset {1}, set {0} -> errno 22, own
+ * mask unchanged). A thread created while the top-app cpuset is
+ * closed (0xc0) with a little-only class mask (0x03 audio/IO, 0x3c
+ * workers without adapt) would therefore keep whatever it had. The
+ * follow own mask is want when it touches the cpuset, otherwise
+ * want | cpuset (0x03 with cpuset 0xc0 -> 0xc3: effective 0xc0 while
+ * closed, and the wanted little cores plus the big cores once the
+ * system opens the cpuset). Never an empty or out-of-cpuset mask. */
+static inline uint64_t hp_topo_follow_clamp(uint64_t want, uint64_t cpuset)
+{
+    if (!want) return 0;
+    if (want & cpuset) return want;
+    return want | cpuset;
 }
 
 /* ---- item 3: lock-holder preemption (HP_SPIN32=1 / HP_UCLAMP=1) ----

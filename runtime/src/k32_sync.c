@@ -2926,6 +2926,7 @@ typedef struct { uint64_t fn, ctx; pthread_mutex_t m; pthread_cond_t cv; uint64_
 static void *tptimer_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_thread_affinity_follow_bg("tp-timer"); /* HP_CPUSET_FOLLOW only */
     w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     tptimer_t *t = arg;
     pthread_mutex_lock(&t->m);
@@ -3670,6 +3671,7 @@ static void *wtimer_dispatch_main(void *arg)
 {
     (void)arg;
     w64_thread_affinity_reset();
+    w64_thread_affinity_follow_bg("wtimer"); /* HP_CPUSET_FOLLOW only */
     setpriority(PRIO_PROCESS, 0, -12);
     pthread_mutex_lock(&g_wtim_mu);
     for (;;) {
@@ -3784,6 +3786,7 @@ typedef struct { uint64_t h, cb, ctx; uint32_t ms, flags; volatile int stop; } r
 static void *rwait_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_thread_affinity_follow_bg("rwait"); /* HP_CPUSET_FOLLOW only */
     w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     rwait_t *w = arg;
     CPU *c = w64_cpu();
@@ -3818,6 +3821,7 @@ typedef struct { uint64_t cb, prm; uint32_t due, period; volatile int stop; } tq
 static void *tqt_main(void *arg)
 {
     w64_thread_affinity_reset();
+    w64_thread_affinity_follow_bg("tqt"); /* HP_CPUSET_FOLLOW only */
     w64_topo_adapt_clamp_self(); /* inherited main/present -12 -> cap */
     tqt_t *t = arg;
     CPU *c = w64_cpu();
