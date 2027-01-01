@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "hp_superlog.h"
 #include "hp_guest_sample.h" /* hp_gs_map_t for the fake snapshot */
@@ -162,6 +163,7 @@ int hp_gs_map_snapshot(hp_gs_map_t *out)
     out->cat_pct[HP_GS2_RUNTIME] = 20.0;
     out->ntop = 1;
     out->top[0].addr = 0x1421b6a38ull;
+    out->top[0].rva = 0x21b6a38ull;
     out->top[0].size = 151;
     out->top[0].n = 1000;
     out->top[0].pct = 10.0;
@@ -278,17 +280,60 @@ void *sl_batch_thread(void *arg)
     return NULL;
 }
 
-int main(void)
+/* 10117: batch proof in a fresh process (argv[1] == "batch").
+ * hp_sl_batch_on() caches HP_SL_BATCH on first use for the whole
+ * process, so an in-process setenv after the exact phase never
+ * switched the path: the 10106 proof ran the per-call atomics and
+ * passed by accident. The child execs this same binary with
+ * HP_SL_BATCH unset (default = opt-in OFF, per-call atomics), so
+ * the batch only runs when HP_SL_BATCH=1 is set before exec. */
+static int run_batch_child(const char *self)
 {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("HP_SL_BATCH");
+        setenv("HP_SL_BATCH", "1", 1);
+        char *argv2[3] = { (char *)self, (char *)"batch", NULL };
+        execv(self, argv2);
+        _exit(127);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    return 0;
+}
+
+static int sl_batch_child_main(void)
+{
+    /* Fresh process, HP_SL_BATCH=1 set by the parent before exec. */
+    setenv("HP_SUPERLOG", "1", 1);
+    assert(hp_sl_batch_on() == 1);
+    pthread_t th;
+    extern void *sl_batch_thread(void *);
+    assert(pthread_create(&th, NULL, sl_batch_thread, NULL) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    /* 2048 notes = two 1024 flushes; must land exactly in the
+     * global boundary + slot counters through the batch body. */
+    assert(atomic_load_explicit(&g_hp_sl_boundary[HP_SL_B_HLE_FAST],
+                                memory_order_relaxed) == 2048);
+    assert(atomic_load_explicit(&g_hp_sl_hle_slot[7],
+                                memory_order_relaxed) == 2048);
+    printf("test_superlog batch child PASS\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "batch") == 0)
+        return sl_batch_child_main();
     test_pure();
 
     setenv("HP_SUPERLOG", "1", 1);
-    /* 10106: producer batching is opt-in (HP_SL_BATCH=1);
-     * unset = per-call atomics, the 10104 default, which is
-     * what the exact-count assertions below prove. The batch
-     * flush itself is proven at the end on a fresh thread
-     * (new TLS reads the env again). */
-    unsetenv("HP_SL_BATCH");
+    /* 10117: exact-count phase pinned to the per-call atomics
+     * (HP_SL_BATCH=0) so it cannot depend on the env default; the
+     * batch path is proven in run_batch_child() below. */
+    setenv("HP_SL_BATCH", "0", 1);
     setenv("HP_APP_VERSION", "1.0.31-aot.1/10103", 1);
     setenv("SE64_JIT_TSO", "4", 1);
     atomic_store_explicit(&g_jit_compiles, 1000, memory_order_relaxed);
@@ -364,32 +409,15 @@ int main(void)
     assert(log_contains("mapa guest_ultima_janela frames=150"));
     assert(log_contains("guest=41.0"));
     assert(log_contains("mapa guest_top1 0x1421b6a38 size=151"));
+    assert(log_contains("est_ms_por_frame=6.667 rva=0x21b6a38"));
     assert(log_contains("est_thread_ms=1000"));
     assert(log_contains("mapa host_top1 sched_yield"));
     assert(log_contains("mapa memoria_crescimento_sessao_"
                         "desde_1a_janela"));
     assert(log_contains("[MAPA_DO_PESO_FIM]"));
-    /* 10105/10106 batch flush proof (opt-in): fresh thread,
-     * HP_SL_BATCH=1, 2048
-     * notes must land exactly (two 1024 flushes) in the global
-     * boundary + slot counters. */
-    {
-        extern _Atomic uint64_t g_hp_sl_boundary[];
-        extern _Atomic uint64_t g_hp_sl_hle_slot[];
-        uint64_t b0 = atomic_load_explicit(&g_hp_sl_boundary[HP_SL_B_HLE_FAST],
-                                           memory_order_relaxed);
-        uint64_t s0 = atomic_load_explicit(&g_hp_sl_hle_slot[7],
-                                           memory_order_relaxed);
-        setenv("HP_SL_BATCH", "1", 1);
-        pthread_t th;
-        extern void *sl_batch_thread(void *);
-        assert(pthread_create(&th, NULL, sl_batch_thread, NULL) == 0);
-        assert(pthread_join(th, NULL) == 0);
-        assert(atomic_load_explicit(&g_hp_sl_boundary[HP_SL_B_HLE_FAST],
-                                    memory_order_relaxed) - b0 == 2048);
-        assert(atomic_load_explicit(&g_hp_sl_hle_slot[7],
-                                    memory_order_relaxed) - s0 == 2048);
-    }
+    /* 10117: batch flush proof in a fresh exec'd process
+     * (HP_SL_BATCH=1 before exec; 2048 notes must land exactly). */
+    run_batch_child(argv[0]);
     printf("test_superlog PASS\n");
     return 0; /* atexit prints [superlog] session-final */
 }

@@ -1751,13 +1751,25 @@ static int is_idle_import(const char *nm)
 int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
 {
     int sent = 0, skipped = 0;
+    /* 29e: the guest main thread parks in GetMessageW most of the
+     * session and the idle-import filter then never signals it
+     * (main_samples=0 in 49/50 windows). Probe it once every 64
+     * calls (1/64 of the periods, ~125 signals per window) so its
+     * samples exist: if it is really parked they land in libc
+     * wait, if it is running they show up as guest work. All
+     * other idle threads stay skipped as before. */
+    static _Atomic uint64_t probe_seq;
+    int probe_main = ((atomic_fetch_add_explicit(&probe_seq, 1,
+                                                 memory_order_relaxed) + 1) &
+                      63u) == 0;
     pthread_mutex_lock(&g_slot_mu);
     for (int i = 0; i < g_nthreads && i < 256; i++) {
         treg_t *t = &g_threads[i];
         if (!t->c || !t->host_tid) continue;
         int64_t sl = t->slot;
         if (sl >= 0 && sl < (int64_t)W64_SENT_SLOTS &&
-            is_idle_import(g_slots[sl].name)) {
+            is_idle_import(g_slots[sl].name) &&
+            !(probe_main && t->is_main)) {
             skipped++;
             t->gs_skipped_idle++;
             t->gs_idle_import = g_slots[sl].name;
@@ -1931,6 +1943,40 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
         }
         long f0max = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
         long f7max = read_sysfs_long("/sys/devices/system/cpu/cpu7/cpufreq/scaling_max_freq");
+        /* 29d: on Android 17 the cpufreq nodes are not readable from
+         * this process (governor=? and maxmhz=-1/-1 in every [sys] of
+         * the 10116 log), so fall back to cpuinfo_max_freq (the
+         * hardware ceiling) and report the kernel's own view of the
+         * allowed CPUs via /proc/self/status Cpus_allowed_list, which
+         * is always readable. It is the mask of the reading thread
+         * (so on the Redmi it repeats curmask, "6-7"): a confirmation
+         * that the process is big-only, NOT the top-app cpuset itself
+         * (lulu/Zezé review; cpuset_top reads /dev/cpuset or
+         * /sys/fs/cgroup separately). */
+        if (f0max <= 0)
+            f0max = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
+        if (f7max <= 0)
+            f7max = read_sysfs_long("/sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_max_freq");
+        char cpus_allowed[64] = "";
+        {
+            FILE *sf = fopen("/proc/self/status", "r");
+            if (sf) {
+                char line[256];
+                while (fgets(line, sizeof line, sf)) {
+                    if (!strncmp(line, "Cpus_allowed_list:", 18)) {
+                        const char *v = line + 18;
+                        while (*v == ' ' || *v == '\t') v++;
+                        size_t n = strlen(v);
+                        while (n && (v[n - 1] == '\n' || v[n - 1] == ' ')) n--;
+                        if (n >= sizeof cpus_allowed) n = sizeof cpus_allowed - 1;
+                        memcpy(cpus_allowed, v, n);
+                        cpus_allowed[n] = 0;
+                        break;
+                    }
+                }
+                fclose(sf);
+            }
+        }
         /* cgroup cpuset of top-app as the kernel sees it ("0-7", "6-7"):
          * a widened or narrowed cpuset shows up here even though the
          * thread mask (captured at boot) stays the same. */
@@ -1946,11 +1992,12 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
             fclose(cf);
         }
         pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
-                                " | curmask=0x%llx maxmhz=%ld/%ld cpuset_top=%s",
+                                " | curmask=0x%llx maxmhz=%ld/%ld cpuset_top=%s cpus_allowed=%s",
                                 (unsigned long long)cm,
                                 f0max > 0 ? f0max / 1000 : -1,
                                 f7max > 0 ? f7max / 1000 : -1,
-                                cs[0] ? cs : "?");
+                                cs[0] ? cs : "?",
+                                cpus_allowed[0] ? cpus_allowed : "?");
     }
     (void)pos;
     /* weak: host harnesses that include core.c without

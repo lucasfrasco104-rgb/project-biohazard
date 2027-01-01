@@ -103,6 +103,7 @@
     <string name="setting_yield_futex">yield 改用 futex 等待（实验性）: %1$s</string>
     <string name="setting_present_probe">Present 计时探针（仅测量）: %1$s</string>
     <string name="setting_kraid_off">关闭 Kraid（FRR_KRAID=0）: %1$s</string>
+    <string name="setting_sl_batch">superlog 批量统计（A/B 对比，仅遥测开启时有效）: %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -456,7 +457,8 @@
     <string name="caption_jit_tso_rmw">把每条 TSO 内存操作的两个对齐检查合并成一个。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
     <string name="caption_yield_futex">短等待中的工作线程在 futex 上最多休眠 0.2 ms，而不是调用 sched_yield。默认开启，可关闭；下次启动游戏时生效。</string>
     <string name="caption_present_probe">仅测量：每 150 帧在日志里记录 present 每一步花了多久。不改变游戏。默认开启，可关闭；下次启动游戏时生效。</string>
-    <string name="caption_kraid_off">在游戏进程中关闭 FristOneRR v4.0.1 的 Kraid 处理（FRR_KRAID=0，并加 FRR_LOG=1，让日志在启动时显示驱动的 Kraid 掩码）。默认关闭；测试开关；下次启动游戏时生效。</string>
+    <string name="caption_kraid_off">警告：使用 DXVK 2.7.1 时，打开此开关后游戏在启动约 43 秒后崩溃（SIGSEGV，2027-01-01 11:41 测试）；2.7.1 没有 R11G11B10 重映射，Kraid 是防止 kfail470 panic 的唯一保护。请保持关闭。在游戏进程中关闭 FristOneRR v4.0.1 的 Kraid 处理（FRR_KRAID=0，并加 FRR_LOG=1）。默认关闭；下次启动游戏时生效。</string>
+    <string name="caption_sl_batch">仅在遥测开启时有效。每次边界先记到每线程的暂存里，每 1024 条再一次性写回，而不是每次调用都对线程间共享的计数器做原子加一。总计最多滞后每线程 1024 条。默认关闭；开启导出 HP_SL_BATCH=1，关闭导出 0；下次启动游戏时生效。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
     <string name="caption_gpu_prof">在日志中记录 GPU 耗时用于诊断；开销很小。</string>

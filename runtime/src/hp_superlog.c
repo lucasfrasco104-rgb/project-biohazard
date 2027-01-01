@@ -681,14 +681,15 @@ static void dump_map_block(const sl_map_block_t *b, int final)
                 w64_log("mapa guest_top%d %#llx size=%u n=%llu "
                         "pct=%.2f pct_guest=%.2f main_n=%llu "
                         "est_thread_ms=%.0f "
-                        "est_ms_por_frame=%.3f",
+                        "est_ms_por_frame=%.3f rva=0x%llx",
                         k + 1, (unsigned long long)t->addr, t->size,
                         (unsigned long long)t->n, t->pct,
                         t->pct_guest, (unsigned long long)t->main_n,
                         t->est_thread_ms,
                         gs.frames ? t->est_thread_ms /
                                         (double)gs.frames
-                                  : 0.0);
+                                  : 0.0,
+                        (unsigned long long)t->rva);
             }
             for (int k = 0; k < gs.nhosttop && k < HP_GS_MAP_HOSTTOP;
                  k++) {

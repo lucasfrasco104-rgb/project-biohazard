@@ -635,12 +635,19 @@ void w64_spin_stats(uint64_t out[6])
  * top locks ranked by wait time. Guest semantics unchanged:
  * counters/clock reads only, no spin/futex behaviour change.
  * OFF cost: one __thread load + predictable branch per enter
- * (cs_stats_on_fast), no atomic RMW, no clock read. ON cost
- * is measurement distortion by design (entries is an atomic
- * RMW on the lock's second cache line; contended enters pay
- * 2-3 monotonic clock reads): ratios and wait-ms are the
- * product, FPS in a stats session is NOT comparable to a
- * stats-off session. */
+ * (cs_stats_on_fast), no atomic RMW, no clock read. ON cost:
+ * 29f samples the CS `entries` 1 in every 8 enters per thread
+ * (per-thread counter indexed by the guest tid in a static array,
+ * no TLS: on Android a __thread access is a TLSDESC call, more
+ * expensive than the RMW it replaces; the 8th enter adds 8 to the
+ * CS being entered, so each lock gets its share in expectation and
+ * entries is an estimate, a multiple of 8 per thread, remainder up
+ * to 7 never flushed). SRW entries_x/entries_s stay exact (1 per
+ * call, as before 29f). contended, futex, wait_ns, recursive and
+ * try_fail stay exact. That drops the per-enter atomic RMW on the
+ * CS stats line for 7 of 8 enters; contended enters still pay 2-3
+ * monotonic clock reads. Ratios and wait-ms are the product, FPS
+ * in a stats session is NOT comparable to a stats-off session. */
 static int cs_stats_on(void)
 {
     static _Atomic int on = -1;
@@ -653,7 +660,7 @@ static int cs_stats_on(void)
                 memory_order_relaxed))
             v = expected;
         else if (v)
-            w64_log("[cs-stats] on (HP_CS_STATS=1 opt-in; entries/contended/wait-time per lock, dump with [sys]; measurement session FPS is not comparable to stats-off)");
+            w64_log("[cs-stats] on (HP_CS_STATS=1 opt-in; CS entries sampled 1/8 per thread x8 = estimate, SRW entries_x/entries_s exact, contended/wait-time exact; dump with [sys]; measurement session FPS is not comparable to stats-off)");
     }
     return v;
 }
@@ -675,6 +682,25 @@ static inline int cs_stats_on_fast(void)
             v = want;
     }
     return v;
+}
+/* 29f: per-thread sampling counter for the CS `entries` estimate,
+ * stats path only. Indexed by the guest tid (me) that cs_enter
+ * already receives: runtime tids step by 4 from 0x1000, so
+ * (me >> 2) & 255 gives 256 threads their own 64-byte slot (no
+ * false sharing between cores); a 52-thread session has no
+ * collision, and if two ever share a slot the worst case is a
+ * skewed estimate, never corruption. Atomic because me == 0 (no
+ * TEB) maps every such thread to slot 0. No TLS: on Android
+ * (-fPIC, dlopened libmain.so) a __thread access compiles to a
+ * TLSDESC resolver call, costlier than the RMW it replaces. The
+ * 8th enter of a thread adds 8 to the CS it is entering right
+ * now, so entries is an estimate (multiple of 8 per thread,
+ * remainder of up to 7 enters per thread never flushed). */
+static _Atomic uint32_t g_cs_n[256][16]; /* 16 KB, 64 B per slot */
+static inline int cs_stats_sample(uint64_t me)
+{
+    return (atomic_fetch_add_explicit(&g_cs_n[(me >> 2) & 255u][0], 1,
+                                      memory_order_relaxed) & 7u) == 0;
 }
 /* Monotonic ns for contended-wait timing (stats path only). */
 static inline uint64_t lock_now_ns(void)
@@ -767,8 +793,9 @@ static inline void wm_end(int cat, uint64_t t0)
  * CRITICAL_SECTIONs allocated back-to-back must not false-share
  * it (state is CASed/spun on by contenders on other cores).
  * 10110 stats fields (entries/wait_ns/futex_ns/try_fail) live
- * in a second line so the per-enter entries RMW (stats on
- * only) never bounces the state line; sizeof rounds to 128.
+ * in a second line so the sampled entries RMW (stats on only,
+ * 29f: 1 in 8 enters per thread adds 8 to entries) never bounces
+ * the state line; sizeof rounds to 128.
  * Allocation is host-only (guest sees only the pointer in the
  * DebugInfo slot), so the size change is guest-invisible. */
 typedef struct {
@@ -783,7 +810,7 @@ typedef struct {
     _Atomic uint64_t futex_waits; /* enters that fell to futex */
     _Atomic uint64_t spin_acq;    /* enters acquired inside spin */
     /* second line: 10110 dispute measurement (stats on only) */
-    _Atomic uint64_t entries;     /* all Enter calls (recursive incl.) */
+    _Atomic uint64_t entries;     /* Enter calls, 29f sampled 1/8 (x8) */
     _Atomic uint64_t wait_ns;     /* contended spin+futex wait total */
     _Atomic uint64_t futex_ns;    /* slept subset of wait_ns */
     _Atomic uint64_t try_fail;    /* TryEnter calls that failed */
@@ -877,8 +904,8 @@ static __attribute__((noinline, cold)) void cs_enter_slow(cs_lock_t *m, uint64_t
 static inline void cs_enter(cs_lock_t *m, uint64_t me)
 {
     int stats = cs_stats_on_fast();
-    if (stats)
-        atomic_fetch_add_explicit(&m->entries, 1, memory_order_relaxed);
+    if (stats && cs_stats_sample(me))
+        atomic_fetch_add_explicit(&m->entries, 8, memory_order_relaxed);
     /* 10107 (audit B6): me == 0 (no TEB / guest-zeroed tid) must
      * not match a free lock's owner == 0 and "enter" recursively
      * without acquiring anything. */

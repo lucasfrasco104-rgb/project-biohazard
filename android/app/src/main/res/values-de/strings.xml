@@ -103,6 +103,7 @@
     <string name="setting_yield_futex">Futex-Warten beim Yield (experimentell): %1$s</string>
     <string name="setting_present_probe">Present-Zeitmessung (nur Messung): %1$s</string>
     <string name="setting_kraid_off">Kraid aus (FRR_KRAID=0): %1$s</string>
+    <string name="setting_sl_batch">Superlog-Stapelverarbeitung (A/B, nur bei Telemetrie an): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stabil)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -456,7 +457,8 @@
     <string name="caption_jit_tso_rmw">Führt die zwei Ausrichtungsprüfungen jeder TSO-Speicheroperation zu einer zusammen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
     <string name="caption_yield_futex">Ein Worker-Thread in kurzer Wartezeit schläft bis zu 0,2 ms an einem Futex statt sched_yield aufzurufen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
     <string name="caption_present_probe">Misst nur: Alle 150 Frames schreibt es ins Log, wie lange jeder Present-Schritt gedauert hat. Es ändert das Spiel nicht. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
-    <string name="caption_kraid_off">Schaltet den Kraid-Durchlauf von FristOneRR v4.0.1 im Spielprozess ab (FRR_KRAID=0, dazu FRR_LOG=1, damit das Log die Kraid-Maske des Treibers beim Start zeigt). Standardmäßig aus; Testschalter; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_kraid_off">WARNUNG: Mit DXVK 2.7.1 ist das Spiel mit diesem Schalter an ca. 43 s nach dem Start abgestürzt (SIGSEGV, Test vom 01.01.2027 11:41): 2.7.1 hat kein R11G11B10-Remap, Kraid ist der einzige Schutz gegen den kfail470-Panic. Bitte aus lassen. Schaltet den Kraid-Durchlauf von FristOneRR v4.0.1 im Spielprozess ab (FRR_KRAID=0, dazu FRR_LOG=1). Standardmäßig aus; gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_sl_batch">Wirkt nur bei eingeschalteter Telemetrie. Zählt jede Grenze in einem Puffer pro Thread und schreibt alle 1024 Notizen, statt bei jedem Aufruf einen atomaren Zähler zu erhöhen, den sich die Threads teilen. Summen hinken um weniger als 1024 Notizen pro Thread nach. Standardmäßig aus; an exportiert HP_SL_BATCH=1, aus exportiert 0; gilt ab dem nächsten Spielstart.</string>
     <string name="caption_turbo">Nur für Adreno. Keine Wirkung auf Mali.</string>
     <string name="caption_perf_log">Zeichnet detaillierte Leistungs-Telemetrie im Log zur Diagnose auf.</string>
     <string name="caption_gpu_prof">Zeichnet GPU-Zeiten im Log zur Diagnose auf; geringer Overhead.</string>

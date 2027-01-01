@@ -297,6 +297,7 @@ public class Re7Activity extends SDLActivity {
         boolean jitTsoRmw = (in != null && in.hasExtra("jit_tso_rmw")) ? in.getBooleanExtra("jit_tso_rmw", true) : prefs.getBoolean(Launcher.PREF_JIT_TSO_RMW, true);
         boolean yieldFutex = (in != null && in.hasExtra("yield_futex")) ? in.getBooleanExtra("yield_futex", true) : prefs.getBoolean(Launcher.PREF_YIELD_FUTEX, true);
         boolean presentProbe = (in != null && in.hasExtra("present_probe")) ? in.getBooleanExtra("present_probe", true) : prefs.getBoolean(Launcher.PREF_PRESENT_PROBE, true);
+        boolean slBatch = (in != null && in.hasExtra("sl_batch")) ? in.getBooleanExtra("sl_batch", false) : prefs.getBoolean(Launcher.PREF_SL_BATCH, false);
         // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. The
         // launcher button in Mais opções is the only way to set it
         // (owner does not edit env files). The driver reads
@@ -458,6 +459,9 @@ public class Re7Activity extends SDLActivity {
         // HP_DXVK_PRESENT_PROBE=1: measurement only (DXVK 3.2.1 logs
         // present phase avg/max ms every 150 presents). 0 = off.
         nativeSetenv("HP_DXVK_PRESENT_PROBE", presentProbe ? "1" : "0");
+        // HP_SL_BATCH=1: superlog producer batching (only matters
+        // with telemetry ON). 0 = per-call atomics. Default 0.
+        nativeSetenv("HP_SL_BATCH", slBatch ? "1" : "0");
         if (kraidOff) {
             nativeSetenv("FRR_KRAID", "0");
             nativeSetenv("FRR_LOG", "1");

@@ -103,6 +103,7 @@
     <string name="setting_yield_futex">Espera con futex en el yield (experimental): %1$s</string>
     <string name="setting_present_probe">Sonda de tiempo del present (solo medición): %1$s</string>
     <string name="setting_kraid_off">Kraid desactivado (FRR_KRAID=0): %1$s</string>
+    <string name="setting_sl_batch">Lote en el superlog (A/B, solo con telemetría activada): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (estable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -456,7 +457,8 @@
     <string name="caption_jit_tso_rmw">Junta las dos comprobaciones de alineación de cada operación de memoria del TSO en una sola. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego. En la primera sesión activado el JIT recompila la caché, así que no midas FPS en ella; mide desde la segunda en adelante.</string>
     <string name="caption_yield_futex">Un hilo worker en espera corta duerme hasta 0,2 ms en un futex en vez de llamar a sched_yield. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego.</string>
     <string name="caption_present_probe">Solo mide: cada 150 fotogramas escribe en el log cuánto tardó cada paso del present. No cambia el juego. Activado por defecto; se puede desactivar; se aplica al próximo inicio del juego.</string>
-    <string name="caption_kraid_off">Desactiva la pasada Kraid de FristOneRR v4.0.1 en el proceso del juego (FRR_KRAID=0 y FRR_LOG=1 para que el log muestre la máscara Kraid del driver al arrancar). Desactivado por defecto; botón de prueba; se aplica al próximo inicio del juego.</string>
+    <string name="caption_kraid_off">Aviso: con DXVK 2.7.1 el juego CRASHEÓ (SIGSEGV) unos 43 s después de abrir con este botón activado (prueba del 01/01/2027 11:41); el 2.7.1 no tiene el remap R11G11B10, así que Kraid es la única protección contra el panic kfail470. Déjalo desactivado. Desactiva la pasada Kraid de FristOneRR v4.0.1 en el proceso del juego (FRR_KRAID=0 y FRR_LOG=1). Desactivado por defecto; se aplica al próximo inicio del juego.</string>
+    <string name="caption_sl_batch">Solo cuenta con la telemetría activada. Acumula cada frontera en un búfer por hilo y lo vuelca cada 1024 notas, en vez de un incremento atómico por llamada en contadores compartidos entre los hilos. Los totales se atrasan menos de 1024 notas por hilo. Desactivado por defecto; activado exporta HP_SL_BATCH=1, desactivado exporta 0; se aplica al próximo inicio del juego.</string>
     <string name="caption_turbo">Impulso solo para Adreno. Sin efecto en Mali.</string>
     <string name="caption_perf_log">Graba telemetría detallada de rendimiento en el log para diagnóstico.</string>
     <string name="caption_gpu_prof">Graba tiempos de GPU en el log para diagnóstico; costo pequeño.</string>

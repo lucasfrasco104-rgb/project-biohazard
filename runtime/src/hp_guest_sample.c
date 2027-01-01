@@ -13,6 +13,7 @@
 #include <dlfcn.h> /* dladdr: sampler thread at dump time only */
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h> /* &sched_yield: caller-LR range for yieldtop */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #define GS_HOST_PC_SLOTS 4096u  /* raw runtime/other PCs, top-symbols */
 #define GS_SYSCALL_SLOTS 256u   /* generic syscall() stub, by nr */
 #define GS_WAIT_LR_SLOTS 1024u  /* raw LR of futex waiters */
+#define GS_YIELD_LR_SLOTS 1024u /* 29b-1: raw LR of sched_yield callers */
 #define GS_TID_SLOTS 512u       /* per-tid handler_hits/mask_blocked */
 #define GS_WINDOW_MAX_NS 30000000000ull
 
@@ -57,6 +59,10 @@ typedef struct {
      * k32_sync) via dladdr outside the handler. */
     hp_gs_slot_t syscall_nr[GS_SYSCALL_SLOTS];
     hp_gs_slot_t wait_lr[GS_WAIT_LR_SLOTS];
+    /* 29b-1: raw return address of samples parked inside libc
+     * sched_yield (leaf svc: x30 is the caller). Counted in the
+     * same bounded way as wait_lr; resolved at dump time. */
+    hp_gs_slot_t yield_lr[GS_YIELD_LR_SLOTS];
     _Atomic uint64_t host_dropped;
     _Atomic uint64_t bucket[HP_GS_NKIND];
     _Atomic uint64_t bucket_main[HP_GS_NKIND];
@@ -120,6 +126,9 @@ static _Atomic int g_selftest;           /* handler counts, no bucket */
  * waiter sits at the svc, which is the case that matters. */
 static _Atomic uint64_t g_syscall_lo;
 static _Atomic uint64_t g_syscall_hi;
+/* 29b-1: libc sched_yield code range (resolved once at start). */
+static _Atomic uint64_t g_yield_lo;
+static _Atomic uint64_t g_yield_hi;
 
 /* Per-tid handler accounting for the main_samples=0 hunt:
  * handler_hits (this window; exchanged to 0 at dump) and
@@ -288,6 +297,18 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
             if (!hp_gs_count(t->libc_pc, GS_LIBC_PC_SLOTS - 1, pc, is_main))
                 atomic_fetch_add_explicit(&t->host_dropped, 1,
                                           memory_order_relaxed);
+            /* 29b-1: parked in libc sched_yield -> count who called it. */
+            if (have_regs) {
+                uint64_t ylo = atomic_load_explicit(&g_yield_lo,
+                                                    memory_order_relaxed);
+                uint64_t yhi = atomic_load_explicit(&g_yield_hi,
+                                                    memory_order_relaxed);
+                if (ylo && pc >= ylo && pc < yhi && reg_lr &&
+                    !hp_gs_count(t->yield_lr, GS_YIELD_LR_SLOTS - 1,
+                                 reg_lr, is_main))
+                    atomic_fetch_add_explicit(&t->host_dropped, 1,
+                                              memory_order_relaxed);
+            }
         } else if (kind == HP_GS_MAIN || kind == HP_GS_OTHER) {
             if (!hp_gs_count(t->host_pc, GS_HOST_PC_SLOTS - 1, pc, is_main))
                 atomic_fetch_add_explicit(&t->host_dropped, 1,
@@ -462,18 +483,40 @@ static hp_gs_cpu_snapshot_t gs_cpu_snapshot(void)
 }
 
 typedef struct {
-    const char *sym;
-    const char *mod;
+    char sym[48];
+    char mod[48];
     int cat;
     uint64_t n, n_main;
 } gs_host_ent_t;
-
+/* 29a: dladdr names only exported symbols; the hot static helpers in
+ * libmain.so (and libc.so) come back as "?". Name those by module +
+ * offset from dli_fbase ("libmain+0x1a2b4") so the dump says where
+ * the samples are instead of lumping them into one "?" line. Runs
+ * only in the sampler thread at dump time. */
+static void gs_mod_offset_name(char *out, size_t cap, const char *mod,
+                               uint64_t off)
+{
+    char base[40];
+    size_t n = 0;
+    for (const char *p = mod; *p && n + 1 < sizeof base; p++)
+        base[n++] = *p;
+    base[n] = 0;
+    char *dot = strstr(base, ".so");
+    if (dot)
+        *dot = 0;
+    if (strncmp(base, "lib", 3) == 0)
+        snprintf(out, cap, "lib%s+0x%llx", base + 3,
+                 (unsigned long long)off);
+    else
+        snprintf(out, cap, "%s+0x%llx", base, (unsigned long long)off);
+}
 static int gs_host_ent_cmp(const void *a, const void *b)
 {
     const gs_host_ent_t *ea = a, *eb = b;
     int c = strcmp(ea->sym, eb->sym);
     return c ? c : strcmp(ea->mod, eb->mod);
 }
+
 
 /* ---- per-thread CPU table (sampler thread, once per window) ----
  * Scans /proc/self/task/ so threads the sampler never signals
@@ -660,6 +703,79 @@ static void gs_dump_sigstat(void)
     }
 }
 
+/* 29a/29b-1: resolve a raw-address LR table (futex wait_lr or
+ * sched_yield yield_lr) into symbol+module names, merge by name,
+ * log the top as "[guest-sample] <tag>NN ...". Sampler thread
+ * only, at dump time; the handler never calls dladdr. */
+static void gs_dump_lrtop(hp_gs_slot_t *arr, uint32_t cap,
+                          const char *tag, int top, double inv)
+{
+    gs_host_ent_t *wents = malloc(cap * sizeof *wents);
+    uint32_t nw = 0;
+    if (!wents)
+        return;
+    for (uint32_t h = 0; h < cap; h++) {
+        uint64_t lr = atomic_load_explicit(&arr[h].key,
+                                           memory_order_relaxed);
+        if (!lr)
+            continue;
+        Dl_info dli;
+        memset(&dli, 0, sizeof dli);
+        int have = dladdr((const void *)(uintptr_t)lr, &dli);
+        const char *mod = have && dli.dli_fname ? dli.dli_fname : "?";
+        const char *slash = strrchr(mod, '/');
+        if (slash)
+            mod = slash + 1;
+        if (have && dli.dli_sname &&
+            strlen(dli.dli_sname) < sizeof wents[nw].sym) {
+            snprintf(wents[nw].sym, sizeof wents[nw].sym, "%s",
+                     dli.dli_sname);
+        } else if (have && dli.dli_fbase) {
+            /* lulu/Zezé: offset from the call site (pc), not dli_saddr
+             * (start of the nearest symbol): two pcs inside one big
+             * function must not merge into one bucket. */
+            gs_mod_offset_name(wents[nw].sym, sizeof wents[nw].sym, mod,
+                               (uint64_t)(uintptr_t)lr -
+                                   (uint64_t)(uintptr_t)dli.dli_fbase);
+        } else {
+            snprintf(wents[nw].sym, sizeof wents[nw].sym, "%s", "?");
+        }
+        snprintf(wents[nw].mod, sizeof wents[nw].mod, "%s", mod);
+        wents[nw].cat = HP_GS2_WAIT;
+        wents[nw].n = atomic_load_explicit(&arr[h].n, memory_order_relaxed);
+        wents[nw].n_main = atomic_load_explicit(&arr[h].n_main,
+                                                memory_order_relaxed);
+        nw++;
+    }
+    qsort(wents, nw, sizeof *wents, gs_host_ent_cmp);
+    uint32_t merged = 0;
+    for (uint32_t i = 0; i < nw; i++) {
+        if (merged &&
+            !strcmp(wents[merged - 1].sym, wents[i].sym) &&
+            !strcmp(wents[merged - 1].mod, wents[i].mod)) {
+            wents[merged - 1].n += wents[i].n;
+            wents[merged - 1].n_main += wents[i].n_main;
+        } else {
+            wents[merged++] = wents[i];
+        }
+    }
+    for (int k = 0; k < top; k++) {
+        int best = -1;
+        for (uint32_t i = 0; i < merged; i++)
+            if (wents[i].n && (best < 0 || wents[i].n > wents[best].n))
+                best = (int)i;
+        if (best < 0)
+            break;
+        w64_log("[guest-sample] %s%02d n=%llu pct=%.2f main_n=%llu "
+                "sym=%s mod=%s",
+                tag, k + 1, (unsigned long long)wents[best].n,
+                wents[best].n * inv,
+                (unsigned long long)wents[best].n_main,
+                wents[best].sym, wents[best].mod);
+        wents[best].n = 0; /* consumed */
+    }
+    free(wents);
+}
 static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     uint64_t sent, uint64_t skipped_idle, uint32_t snap_n,
                     uint64_t snap_ms,
@@ -753,8 +869,6 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     Dl_info dli;
                     memset(&dli, 0, sizeof dli);
                     int have = dladdr((const void *)(uintptr_t)pc, &dli);
-                    const char *sym = have && dli.dli_sname
-                                          ? dli.dli_sname : "?";
                     const char *mod = have && dli.dli_fname
                                           ? dli.dli_fname : "?";
                     const char *slash = strrchr(mod, '/');
@@ -772,8 +886,28 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                         cat = hp_gs_v2_from_kind(hp_gs_classify_path(
                             have ? dli.dli_fname : NULL));
                     }
-                    ents[nents].sym = sym;
-                    ents[nents].mod = mod;
+                    if (have && dli.dli_sname &&
+                        strlen(dli.dli_sname) < sizeof ents[nents].sym) {
+                        snprintf(ents[nents].sym, sizeof ents[nents].sym,
+                                 "%s", dli.dli_sname);
+                    } else if (have && dli.dli_fbase) {
+                        /* 29a: unresolved static symbol -> module+offset
+                         * (libmain+0x1a2b4) instead of a single "?" lump. */
+                        /* 29a (Zezé/lulu review): a mangled name that
+                         * would truncate falls back to module+offset of
+                         * the sampled pc (not dli_saddr, the start of the
+                         * nearest symbol) so distinct pcs inside one big
+                         * function never merge into one cut-off bucket. */
+                        gs_mod_offset_name(ents[nents].sym,
+                                           sizeof ents[nents].sym, mod,
+                                           (uint64_t)(uintptr_t)pc -
+                                               (uint64_t)(uintptr_t)dli.dli_fbase);
+                    } else {
+                        snprintf(ents[nents].sym, sizeof ents[nents].sym,
+                                 "%s", "?");
+                    }
+                    snprintf(ents[nents].mod, sizeof ents[nents].mod, "%s",
+                             mod);
                     ents[nents].cat = cat;
                     ents[nents].n = n;
                     ents[nents].n_main = nm;
@@ -966,67 +1100,9 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
          * by resolved symbol+module, top 8. This names the
          * caller (bionic cond/futex wrapper vs runtime
          * k32_sync) that the stub PC alone could not. */
-        {
-            gs_host_ent_t *wents = malloc(GS_WAIT_LR_SLOTS *
-                                          sizeof *wents);
-            uint32_t nw = 0;
-            if (wents) {
-                for (uint32_t h = 0; h < GS_WAIT_LR_SLOTS; h++) {
-                    uint64_t lr = atomic_load_explicit(
-                        &t->wait_lr[h].key, memory_order_relaxed);
-                    if (!lr)
-                        continue;
-                    Dl_info dli;
-                    memset(&dli, 0, sizeof dli);
-                    int have = dladdr((const void *)(uintptr_t)lr,
-                                      &dli);
-                    const char *mod = have && dli.dli_fname
-                                          ? dli.dli_fname : "?";
-                    const char *slash = strrchr(mod, '/');
-                    if (slash)
-                        mod = slash + 1;
-                    wents[nw].sym = have && dli.dli_sname
-                                        ? dli.dli_sname : "?";
-                    wents[nw].mod = mod;
-                    wents[nw].cat = HP_GS2_WAIT;
-                    wents[nw].n = atomic_load_explicit(
-                        &t->wait_lr[h].n, memory_order_relaxed);
-                    wents[nw].n_main = atomic_load_explicit(
-                        &t->wait_lr[h].n_main, memory_order_relaxed);
-                    nw++;
-                }
-                qsort(wents, nw, sizeof *wents, gs_host_ent_cmp);
-                uint32_t merged = 0;
-                for (uint32_t i = 0; i < nw; i++) {
-                    if (merged &&
-                        !strcmp(wents[merged - 1].sym, wents[i].sym) &&
-                        !strcmp(wents[merged - 1].mod, wents[i].mod)) {
-                        wents[merged - 1].n += wents[i].n;
-                        wents[merged - 1].n_main += wents[i].n_main;
-                    } else {
-                        wents[merged++] = wents[i];
-                    }
-                }
-                for (int k = 0; k < 8; k++) {
-                    int best = -1;
-                    for (uint32_t i = 0; i < merged; i++)
-                        if (wents[i].n &&
-                            (best < 0 || wents[i].n > wents[best].n))
-                            best = (int)i;
-                    if (best < 0)
-                        break;
-                    w64_log("[guest-sample] waittop%02d n=%llu "
-                            "pct=%.2f main_n=%llu sym=%s mod=%s",
-                            k + 1,
-                            (unsigned long long)wents[best].n,
-                            wents[best].n * inv,
-                            (unsigned long long)wents[best].n_main,
-                            wents[best].sym, wents[best].mod);
-                    wents[best].n = 0; /* consumed */
-                }
-                free(wents);
-            }
-        }
+        gs_dump_lrtop(t->wait_lr, GS_WAIT_LR_SLOTS, "waittop", 8, inv);
+        /* 29b-1: who calls sched_yield (top 8 callers by LR). */
+        gs_dump_lrtop(t->yield_lr, GS_YIELD_LR_SLOTS, "yieldtop", 8, inv);
         free(ents);
     }
 
@@ -1075,20 +1151,22 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                 size = end - begin;
         }
         double est_ms = (double)top_n[k] * (double)g_period_ms;
+        uint64_t rva = (base && top_key[k] >= base) ? top_key[k] - base : 0;
         w64_log("[guest-sample] top%02d %#llx size=%u n=%llu "
                 "pct=%.2f pct_guest=%.2f main_n=%llu "
                 "est_thread_ms=%.0f est_ms_per_frame=%.3f "
                 "main_est_thread_ms=%.0f "
-                "(est: 1 sample ~ %dms of 1 thread)",
+                "(est: 1 sample ~ %dms of 1 thread) rva=0x%llx",
                 k + 1, (unsigned long long)top_key[k], size,
                 (unsigned long long)top_n[k], top_n[k] * inv,
                 top_n[k] * inv_guest, (unsigned long long)top_main[k],
                 est_ms, frames ? est_ms / (double)frames : 0.0,
                 (double)top_main[k] * (double)g_period_ms,
-                g_period_ms);
+                g_period_ms, (unsigned long long)rva);
         if (k < HP_GS_MAP_TOP) {
             hp_gs_map_top_t *tp = &map.top[map.ntop++];
             tp->addr = top_key[k];
+            tp->rva = rva;
             tp->size = size;
             tp->n = top_n[k];
             tp->main_n = top_main[k];
@@ -1144,6 +1222,13 @@ static void gs_clear_table(gs_table_t *t)
                               memory_order_relaxed);
         atomic_store_explicit(&t->wait_lr[h].n, 0, memory_order_relaxed);
         atomic_store_explicit(&t->wait_lr[h].n_main, 0,
+                              memory_order_relaxed);
+    }
+    for (uint32_t h = 0; h < GS_YIELD_LR_SLOTS; h++) {
+        atomic_store_explicit(&t->yield_lr[h].key, 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&t->yield_lr[h].n, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->yield_lr[h].n_main, 0,
                               memory_order_relaxed);
     }
     atomic_store_explicit(&t->host_dropped, 0, memory_order_relaxed);
@@ -1355,6 +1440,23 @@ void hp_guest_sample_start(void)
         } else {
             w64_log("[guest-sample] syscall stub unresolved; "
                     "stub samples keep symbol-name classification");
+        }
+    }
+    {
+        Dl_info dli;
+        memset(&dli, 0, sizeof dli);
+        if (dladdr((const void *)(uintptr_t)&sched_yield, &dli) &&
+            dli.dli_saddr) {
+            uint64_t lo = (uint64_t)(uintptr_t)dli.dli_saddr;
+            atomic_store_explicit(&g_yield_lo, lo, memory_order_relaxed);
+            atomic_store_explicit(&g_yield_hi, lo + 64, memory_order_relaxed);
+            w64_log("[guest-sample] sched_yield range %#llx..%#llx "
+                    "sym=%s (caller LR counted in yieldtop)",
+                    (unsigned long long)lo, (unsigned long long)(lo + 64),
+                    dli.dli_sname ? dli.dli_sname : "?");
+        } else {
+            w64_log("[guest-sample] sched_yield unresolved; "
+                    "yieldtop stays empty");
         }
     }
     struct sigaction sa;

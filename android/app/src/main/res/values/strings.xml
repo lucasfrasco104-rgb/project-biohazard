@@ -103,6 +103,7 @@
     <string name="setting_yield_futex">Futex wait on yield (experimental): %1$s</string>
     <string name="setting_present_probe">Present timing probe (measurement only): %1$s</string>
     <string name="setting_kraid_off">Kraid off (FRR_KRAID=0): %1$s</string>
+    <string name="setting_sl_batch">Superlog batch (A/B, telemetry ON only): %1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (Stable)</string>
     <string name="dxvk_269">2.6.9 (GPLALL)</string>
@@ -456,7 +457,8 @@
     <string name="caption_jit_tso_rmw">Merges the two alignment checks of each TSO memory operation into one. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
     <string name="caption_yield_futex">A worker thread in a short wait sleeps up to 0.2 ms on a futex instead of calling sched_yield. On by default; can be turned off; applies on next game start.</string>
     <string name="caption_present_probe">Measures only: every 150 frames it writes to the log how long each present step took. It does not change the game. On by default; can be turned off; applies on next game start.</string>
-    <string name="caption_kraid_off">Turns off the Kraid pass of FristOneRR v4.0.1 in the game process (FRR_KRAID=0, plus FRR_LOG=1 so the log shows the driver\'s kraid mask at boot). Off by default; test switch; applies on next game start.</string>
+    <string name="caption_kraid_off">Turns off the Kraid pass of FristOneRR v4.0.1 in the game process (FRR_KRAID=0, plus FRR_LOG=1). WARNING: with DXVK 2.7.1 the game crashed with SIGSEGV about 43 s after boot with this switch on (test of 2027-01-01 11:41): 2.7.1 has no R11G11B10 remap, so Kraid is the only guard against the kfail470 panic. Leave it OFF. Off by default; applies on next game start.</string>
+    <string name="caption_sl_batch">Only matters with telemetry ON. Counts each boundary in a per-thread pending buffer and flushes every 1024 notes instead of one atomic increment per call on counters shared by the threads. Totals lag by less than 1024 notes per thread. Off by default; on turns on HP_SL_BATCH=1, off exports 0; applies on next game start.</string>
     <string name="caption_turbo">Adreno-only boost. No effect on Mali.</string>
     <string name="caption_perf_log">Records detailed performance telemetry in the log for diagnosis.</string>
     <string name="caption_gpu_prof">Records GPU timing in the log for diagnosis; small overhead.</string>

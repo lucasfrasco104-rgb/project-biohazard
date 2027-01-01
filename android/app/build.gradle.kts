@@ -121,8 +121,16 @@ android {
         // AutoBackup/backup em thread, insets imersivos, Kraid OFF
         // default, export com appendHead 16 KB, 7 botoes + TSO
         // rapido default ON. Owner order: "pode subir com tudo!!".
-        versionCode = 10116
-        versionName = "1.0.41-aot.4"
+        // 10117 = 10116 + secao 29 (29a nome por modulo+offset no
+        // hosttop/waittop, 29b-1 yieldtop com LR de quem chamou
+        // sched_yield, 29d [sys] cpus_allowed + fallback max_freq,
+        // 29e sampler volta a medir a thread main, 29f cs-stats
+        // amostrado 1 em 8 enters, rva= no guest_top) e secao 31
+        // (botao opt-in "Lote no superlog", default OFF, HP_SL_BATCH
+        // =1/0; prova do batch no test_superlog). Owner order:
+        // "pois podem subir".
+        versionCode = 10117
+        versionName = "1.0.41-aot.5"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

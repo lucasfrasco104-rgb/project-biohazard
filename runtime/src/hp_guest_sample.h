@@ -829,6 +829,7 @@ int w64_guest_sample_thread_stats(hp_gs_thread_stat_t *out, int cap);
 #define HP_GS_MAP_HOSTTOP 5
 typedef struct {
     uint64_t addr;
+    uint64_t rva;     /* 29a: addr - exe base (0 when base unknown) */
     uint32_t size;
     uint64_t n;
     uint64_t main_n;

@@ -203,6 +203,7 @@ public class Launcher extends Activity {
     static final String PREF_YIELD_FUTEX = "yield_futex"; // HP_YIELD_FUTEX=1 (tight worker yield waits on a futex up to 200 us) | off exports 0
     static final String PREF_PRESENT_PROBE = "present_probe"; // HP_DXVK_PRESENT_PROBE=1 (DXVK 3.2.1 present timing every 150 presents; measurement only) | off exports 0
     static final String PREF_KRAID_OFF = "kraid_off"; // FRR_KRAID=0 (+ FRR_LOG=1) for FristOneRR v4.0.1: default OFF; on disables the Kraid pass in the :game process, applies next game start
+    static final String PREF_SL_BATCH = "sl_batch"; // HP_SL_BATCH=1 (superlog producer batching; only matters with telemetry ON) | off exports 0; default OFF (A/B only)
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -230,7 +231,7 @@ public class Launcher extends Activity {
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button jitL1SecpuBtn, jitL1OnceBtn, jitPauseBtn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn;
+    private Button jitL1SecpuBtn, jitL1OnceBtn, jitPauseBtn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn, slBatchBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -1016,6 +1017,8 @@ public class Launcher extends Activity {
         if (presentProbeBtn != null) presentProbeBtn.setText(getString(R.string.setting_present_probe, getString(presentProbe ? R.string.opt_on : R.string.opt_off)));
         boolean kraidOff = p.getBoolean(PREF_KRAID_OFF, false);
         if (kraidOffBtn != null) kraidOffBtn.setText(getString(R.string.setting_kraid_off, getString(kraidOff ? R.string.opt_on : R.string.opt_off)));
+        boolean slBatch = p.getBoolean(PREF_SL_BATCH, false);
+        if (slBatchBtn != null) slBatchBtn.setText(getString(R.string.setting_sl_batch, getString(slBatch ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -3629,6 +3632,7 @@ public class Launcher extends Activity {
           .append(" yieldFutex=").append(p.getBoolean(PREF_YIELD_FUTEX, true))
           .append(" presentProbe=").append(p.getBoolean(PREF_PRESENT_PROBE, true))
           .append(" kraidOff=").append(p.getBoolean(PREF_KRAID_OFF, false))
+          .append(" slBatch=").append(p.getBoolean(PREF_SL_BATCH, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -5886,6 +5890,9 @@ public class Launcher extends Activity {
         // stays opt-in until a log proves it), so it uses the default
         // false variant.
         kraidOffBtn = makeOptInButton(PREF_KRAID_OFF, false);
+        // Superlog batching (HP_SL_BATCH): opt-in, default OFF; the
+        // A/B against per-call atomics decides the default later.
+        slBatchBtn = makeOptInButton(PREF_SL_BATCH, false);
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
@@ -6805,6 +6812,7 @@ public class Launcher extends Activity {
         addSettingRow(moreBox, yieldFutexBtn, R.string.caption_yield_futex);
         addSettingRow(moreBox, presentProbeBtn, R.string.caption_present_probe);
         addSettingRow(moreBox, kraidOffBtn, R.string.caption_kraid_off);
+        addSettingRow(moreBox, slBatchBtn, R.string.caption_sl_batch);
         // Live active-config summary, compact until tapped.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -8366,6 +8374,7 @@ public class Launcher extends Activity {
             i.putExtra("yield_futex", p.getBoolean(PREF_YIELD_FUTEX, true));
             i.putExtra("present_probe", p.getBoolean(PREF_PRESENT_PROBE, true));
             i.putExtra("kraid_off", p.getBoolean(PREF_KRAID_OFF, false));
+            i.putExtra("sl_batch", p.getBoolean(PREF_SL_BATCH, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.
