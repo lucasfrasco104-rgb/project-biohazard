@@ -329,6 +329,24 @@ int main(void)
     assert(hp_swapchain_count(4, 2, 0) == 4); /* default legacy */
     assert(hp_swapchain_count(2, 2, 1) == 2);
 
+    /* 10120 HP_CPUSET_FOLLOW_LITTLE escape threshold: 20% of one core
+     * over the interval (>=, integer ms), never for windows shorter
+     * than 1 s. */
+    assert(HP_LITTLE_ESCAPE_PCT == 20);
+    assert(hp_topo_little_escape_due(400, 2000) == 1);   /* exact 20% */
+    assert(hp_topo_little_escape_due(401, 2000) == 1);
+    assert(hp_topo_little_escape_due(399, 2000) == 0);   /* 19,95% */
+    assert(hp_topo_little_escape_due(200, 1000) == 1);   /* exact 1 s */
+    assert(hp_topo_little_escape_due(199, 1000) == 0);
+    assert(hp_topo_little_escape_due(500, 999) == 0);    /* window < 1 s */
+    assert(hp_topo_little_escape_due(0, 0) == 0);
+    assert(hp_topo_little_escape_due(0, 2000) == 0);
+    assert(hp_topo_little_escape_due(2000, 2000) == 1);  /* 100%: spin */
+    assert(hp_topo_little_escape_due(399, 0) == 0);
+    /* uint64 math does not overflow at long uptimes (1 h window) */
+    assert(hp_topo_little_escape_due(720000, 3600000) == 1);
+    assert(hp_topo_little_escape_due(719999, 3600000) == 0);
+
     printf("OK sched logic (adpf-multi + topo + topo-adapt 2+6/nice-cap + spin32/uclamp + worker-boost + swapchain-max3 + dxvk-comm)\n");
     return 0;
 }

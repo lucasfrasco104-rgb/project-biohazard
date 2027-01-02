@@ -1100,6 +1100,168 @@ void w64_follow_place_dxvk_once(void)
     aff_follow_place_dxvk();
 }
 
+/* HP_CPUSET_FOLLOW_LITTLE escape (10120, opt-in: only inside the
+ * little-only button, default OFF). Log 10119: with little-only on,
+ * the three heaviest guest workers (guest spin 0x21b6a20 ~70% of one
+ * A55, g_43c3ea40 ~47%, a pacer-like pool thread ~39%) were pinned to
+ * the A55 class (0x3c) for the whole session while the two A76 ran
+ * half idle. Called from android_main.c right after w64_dynprio_note on
+ * the existing 2 s tick (cache_save_thread, no new thread/timer). Reads
+ * utime+stime of each guest-worker tid in the
+ * dynprio registry (the same /proc/self/task/<tid>/stat parser the
+ * sampler uses) and, for a worker that used >= HP_LITTLE_ESCAPE_PCT of
+ * one core over the interval, writes the workers|big class 0xfc as its
+ * OWN mask (same mask adapt mode gives workers without little-only;
+ * effective = own AND cpuset, so a closed cpuset 0xc0 still gives
+ * 0xc0). Hysteresis: once escaped the worker keeps 0xfc for the rest
+ * of the session and is never narrowed back. Never touches dxvk-*
+ * threads, game-main, present-submit or the calling thread's mask; no
+ * new flag, no change to defaults. Mask of a thread only, inside the
+ * topology of the SoC: no black-screen risk. */
+#define AFF_ESC_MAX 64
+typedef struct {
+    pid_t tid;
+    uint64_t ticks;   /* utime+stime at the last tick */
+    uint64_t ns;      /* CLOCK_MONOTONIC at the last tick */
+    int escaped;      /* already written 0xfc (or failed once): no retry */
+} aff_esc_ent_t;
+static aff_esc_ent_t g_esc[AFF_ESC_MAX];
+static int g_esc_n;
+static _Atomic int g_esc_logged;
+void w64_follow_little_escape_tick(void)
+{
+    if (!aff_follow_on() || !aff_follow_little_on()) return;
+    const char *e = getenv("HP_AFFINITY");
+    if (e && *e && atoi(e) == 0) return;
+    if (!hp_sched_env_on(getenv("HP_TOPO"))) return;
+    if (!w64_topo_adapt_session_on()) return;
+    extern int w64_dynprio_worker_tids(pid_t *out, int cap) __attribute__((weak));
+    if (!w64_dynprio_worker_tids) return;
+    long cap[64], mn, mx;
+    aff_read_caps(cap, &mn, &mx);
+    uint64_t soc_bits = hp_topo_soc_mask(cap, 64);
+    if (!hp_topo_is_2plus6(cap, 64, soc_bits)
+            && !hp_topo_is_big_only(cap, 64, soc_bits))
+        return;
+    uint64_t cls_bits = hp_topo_follow_mask(cap, 64, HP_TOPO_WORKER_ADAPT);
+    if (!cls_bits) return;
+    /* Big cores inside the escape class (0xc0 = A76 6-7). A worker
+     * whose effective mask already contains them (closed cpuset 0xc0,
+     * or already escaped in an earlier tick) has nothing to gain:
+     * hysteresis, leave it alone and do not log. */
+    uint64_t little_bits = hp_topo_follow_mask(cap, 64, HP_TOPO_WORKER);
+    uint64_t big_bits = cls_bits & ~little_bits;
+    if (!big_bits) return;
+    pid_t wt[AFF_ESC_MAX];
+    int wn = w64_dynprio_worker_tids(wt, AFF_ESC_MAX);
+    if (wn <= 0) return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    long tck = sysconf(_SC_CLK_TCK);
+    if (tck <= 0) return;
+    int nnew = 0;
+    static aff_esc_ent_t nxt[AFF_ESC_MAX];
+    for (int i = 0; i < wn && nnew < AFF_ESC_MAX; i++) {
+        pid_t tid = wt[i];
+        char path[64], buf[512];
+        snprintf(path, sizeof path, "/proc/self/task/%ld/stat", (long)tid);
+        hp_gs_stat_thread_t st;
+        int ok = 0;
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            ok = n > 0 && hp_gs_parse_stat_thread(buf, &st);
+        }
+        if (!ok) continue; /* exited mid-tick: drop from the table */
+        uint64_t ticks = st.utime_ticks + st.stime_ticks;
+        int escaped = 0;
+        uint64_t pticks = 0, pns = 0;
+        int had = 0;
+        for (int j = 0; j < g_esc_n; j++)
+            if (g_esc[j].tid == tid) {
+                had = 1; pticks = g_esc[j].ticks; pns = g_esc[j].ns;
+                escaped = g_esc[j].escaped;
+                break;
+            }
+        /* ktid reuse (lulu): a worker exited and a new one inherited the
+         * tid; utime+stime went backwards. Fresh baseline, fresh state,
+         * so the new thread can still escape. */
+        if (had && ticks < pticks) escaped = 0;
+        if (had && !escaped && pns && now_ns > pns && ticks >= pticks) {
+            uint64_t cpu_ms = (ticks - pticks) * 1000ull / (uint64_t)tck;
+            uint64_t wall_ms = (now_ns - pns) / 1000000ull;
+            if (hp_topo_little_escape_due(cpu_ms, wall_ms)) {
+                cpu_set_t was;
+                uint64_t was_bits = 0;
+                CPU_ZERO(&was);
+                if (sched_getaffinity(tid, sizeof was, &was) != 0) {
+                    /* exited or unreadable: keep baseline, retry next tick */
+                    nxt[nnew].tid = tid;
+                    nxt[nnew].ticks = ticks;
+                    nxt[nnew].ns = now_ns;
+                    nxt[nnew].escaped = 0;
+                    nnew++;
+                    continue;
+                }
+                was_bits = aff_mask_bits(&was);
+                if ((was_bits & big_bits) == big_bits) {
+                    /* already on the big cores (closed cpuset or escaped
+                     * earlier): nothing to widen, keep it as is, no log.
+                     * Not latched: if the cpuset opens later and the
+                     * worker is still hot, the next tick decides again. */
+                    nxt[nnew].tid = tid;
+                    nxt[nnew].ticks = ticks;
+                    nxt[nnew].ns = now_ns;
+                    nxt[nnew].escaped = escaped;
+                    nnew++;
+                    continue;
+                }
+                escaped = 1; /* one attempt only, success or not */
+                /* Same idea as hp_topo_follow_clamp: never write a mask
+                 * with no cpu in the thread's cpuset (EINVAL). The
+                 * effective mask read above is a subset of the cpuset,
+                 * so cls_bits | was_bits always intersects it. */
+                uint64_t own_bits = (cls_bits & was_bits) ? cls_bits
+                                                          : (cls_bits | was_bits);
+                cpu_set_t want;
+                CPU_ZERO(&want);
+                for (int cpu = 0; cpu < 64; cpu++)
+                    if (own_bits & (1ull << cpu)) CPU_SET(cpu, &want);
+                if (sched_setaffinity(tid, sizeof want, &want) == 0) {
+                    if (!atomic_load_explicit(&g_esc_logged, memory_order_relaxed)) {
+                        atomic_store_explicit(&g_esc_logged, 1, memory_order_relaxed);
+                        w64_log("[affinity] little_escape on: worker guest acima de %d%% de um nucleo na janela ganha %#llx (A55+A76) por sessao (HP_CPUSET_FOLLOW_LITTLE)",
+                                HP_LITTLE_ESCAPE_PCT, (unsigned long long)cls_bits);
+                    }
+                    w64_log("[affinity] role=guest-worker tid=%ld follow=on little=on escape cpu_ms=%llu/%llums mask=%#llx (was %#llx) result=ok",
+                            (long)tid, (unsigned long long)cpu_ms,
+                            (unsigned long long)wall_ms,
+                            (unsigned long long)own_bits,
+                            (unsigned long long)was_bits);
+                } else {
+                    int err = errno;
+                    if (err != ESRCH)
+                        w64_log("[affinity] role=guest-worker tid=%ld follow=on little=on escape cpu_ms=%llu/%llums mask=%#llx (was %#llx) result=failed(errno=%d)",
+                                (long)tid, (unsigned long long)cpu_ms,
+                                (unsigned long long)wall_ms,
+                                (unsigned long long)own_bits,
+                                (unsigned long long)was_bits, err);
+                }
+            }
+        }
+        nxt[nnew].tid = tid;
+        nxt[nnew].ticks = ticks;
+        nxt[nnew].ns = now_ns;
+        nxt[nnew].escaped = escaped;
+        nnew++;
+    }
+    for (int i = 0; i < nnew; i++) g_esc[i] = nxt[i];
+    g_esc_n = nnew;
+}
+
 /* ------------------------------------------------------------------ registry */
 #define REG_MAX 4096
 static const w64_export_t *g_reg[REG_MAX];

@@ -292,6 +292,14 @@ void w64_thread_affinity_follow_bg(const char *role);
  * once per process; no-op unless both HP_CPUSET_FOLLOW=1 and
  * HP_CPUSET_FOLLOW_DXVK=1. */
 void w64_follow_place_dxvk_once(void);
+/* HP_CPUSET_FOLLOW_LITTLE escape (10120, opt-in: only inside the
+ * little-only button, default OFF, core.c): called from the existing
+ * 2 s tick. A guest worker that used >= HP_LITTLE_ESCAPE_PCT of one
+ * core over the interval gets the workers|big class 0xfc as its own
+ * mask (effective = own AND cpuset); hysteresis, never narrowed back,
+ * no-op when the worker's effective mask already has the A76. No new
+ * thread/timer/flag. */
+void w64_follow_little_escape_tick(void);
 /* HP_TOPO_ADAPT (core.c/hp_sched.h, launcher pref topo_adapt,
  * default ON since 1.0.0): adaptive worker spill on proven 2+6 topologies.
  * boost_self runs the game-main/present-submit nice ladder (-12,

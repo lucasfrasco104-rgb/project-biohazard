@@ -1091,6 +1091,11 @@ typedef struct {
     pthread_cond_t cv;
     uint64_t seq;
     _Atomic uint32_t waiters;
+    /* 10120: guest handle (the address InitializeConditionVariable
+     * was called on), so the d_cvaddr probe can print the game's
+     * address instead of the host heap pointer. Set once in
+     * cond_of before the pointer is published. */
+    uint64_t guest;
 } cond_t;
 /* 10119 [cs-stats] condvar wake probe (only with HP_CS_STATS=1):
  * counts wakes and how many found a waiter registered, and on 1 in
@@ -1112,14 +1117,126 @@ static inline void cvwake_max(_Atomic uint64_t *p, uint64_t v)
                                                   memory_order_relaxed)) {
     }
 }
+/* 10120 [cs-stats] d_cv2 (only with HP_CS_STATS=1): splits single vs
+ * broadcast wakes (all_waiters sums cv->waiters read at each
+ * broadcast) and ranks wakes by caller ktid and by cond_t pointer.
+ * The ktid and cv tables keep their tags for the whole session and
+ * only the counters are zeroed by each dump. The wait path is not
+ * touched. OFF: none of this is called. */
+#define CVW_TID_SLOTS 256
+#define CVW_TID_PROBE 16
+#define CVW_CV_SLOTS  1024
+#define CVW_CV_PROBE  32
+static _Atomic uint64_t g_cvw_all_calls, g_cvw_all_waiters;
+static _Atomic uint64_t g_cvw_tid_drop, g_cvw_cv_drop;
+static _Atomic uint64_t g_cond_alloc;   /* cond_t created by cond_of */
+typedef struct {
+    _Atomic uint32_t ktid;      /* 0 = free */
+    _Atomic uint64_t n, all_n;  /* single wakes, broadcast wakes */
+} cvw_tid_t;
+static cvw_tid_t g_cvw_tid[CVW_TID_SLOTS];
+typedef struct {
+    _Atomic(uintptr_t) cv;      /* 0 = free; cond_of never frees */
+    _Atomic uint64_t n, all_n;
+} cvw_cv_t;
+static cvw_cv_t g_cvw_cv[CVW_CV_SLOTS];
+static inline uint32_t cvw_cur_ktid(void)
+{
+    static __thread uint32_t t;
+    if (!t) t = (uint32_t)syscall(SYS_gettid);
+    return t;
+}
+static __attribute__((noinline)) void cvw_note_caller(cond_t *cv, int all)
+{
+    /* Same open-addressing scheme as the cv table: tags stay for
+     * the session, a slot whose tag differs is skipped (tid_drop /
+     * cv_drop count the wakes that found no slot). */
+    uint32_t kt = cvw_cur_ktid();
+    size_t th = (size_t)(((uint64_t)kt * 0x9E3779B97F4A7C15ull) >> 56)
+                & (CVW_TID_SLOTS - 1);
+    int placed = 0;
+    for (int p = 0; p < CVW_TID_PROBE; p++) {
+        cvw_tid_t *ts = &g_cvw_tid[(th + (size_t)p) & (CVW_TID_SLOTS - 1)];
+        uint32_t cur = atomic_load_explicit(&ts->ktid, memory_order_relaxed);
+        if (cur == 0) {
+            uint32_t z = 0;
+            if (atomic_compare_exchange_strong_explicit(&ts->ktid, &z, kt,
+                                                        memory_order_relaxed,
+                                                        memory_order_relaxed))
+                cur = kt;
+            else
+                cur = z;
+        }
+        if (cur == kt) {
+            if (all)
+                atomic_fetch_add_explicit(&ts->all_n, 1, memory_order_relaxed);
+            else
+                atomic_fetch_add_explicit(&ts->n, 1, memory_order_relaxed);
+            placed = 1;
+            break;
+        }
+    }
+    if (!placed)
+        atomic_fetch_add_explicit(&g_cvw_tid_drop, 1, memory_order_relaxed);
+    /* Tag on the guest handle when known (cond_of always sets it
+     * before publishing), so d_cvaddr prints an address the game
+     * uses; the host pointer is only a fallback. */
+    uintptr_t key = cv->guest ? (uintptr_t)cv->guest : (uintptr_t)cv;
+    size_t h = (size_t)(((uint64_t)key >> 4) * 0x9E3779B97F4A7C15ull >> 54)
+               & (CVW_CV_SLOTS - 1);
+    for (int p = 0; p < CVW_CV_PROBE; p++) {
+        cvw_cv_t *e = &g_cvw_cv[(h + (size_t)p) & (CVW_CV_SLOTS - 1)];
+        uintptr_t ec = atomic_load_explicit(&e->cv, memory_order_relaxed);
+        if (ec == 0) {
+            uintptr_t z = 0;
+            if (atomic_compare_exchange_strong_explicit(&e->cv, &z, key,
+                                                        memory_order_relaxed,
+                                                        memory_order_relaxed))
+                ec = key;
+            else
+                ec = z;
+        }
+        if (ec == key) {
+            if (all)
+                atomic_fetch_add_explicit(&e->all_n, 1, memory_order_relaxed);
+            else
+                atomic_fetch_add_explicit(&e->n, 1, memory_order_relaxed);
+            return;
+        }
+    }
+    atomic_fetch_add_explicit(&g_cvw_cv_drop, 1, memory_order_relaxed);
+}
+static void cvw_top3_push(uint64_t v, uint64_t a, uint64_t tag,
+                          uint64_t top[3], uint64_t topa[3],
+                          uint64_t topid[3])
+{
+    for (int k = 0; k < 3; k++)
+        if (v > top[k]) {
+            for (int j = 2; j > k; j--) {
+                top[j] = top[j - 1];
+                topa[j] = topa[j - 1];
+                topid[j] = topid[j - 1];
+            }
+            top[k] = v;
+            topa[k] = a;
+            topid[k] = tag;
+            return;
+        }
+}
 static __attribute__((noinline)) void cvwake_stats_wake(cond_t *cv, int all)
 {
-    int hw = atomic_load_explicit(&cv->waiters, memory_order_relaxed) != 0;
+    uint32_t w = atomic_load_explicit(&cv->waiters, memory_order_relaxed);
+    int hw = w != 0;
     uint64_t n = atomic_fetch_add_explicit(&g_cvw_calls, 1,
                                            memory_order_relaxed);
     if (hw)
         atomic_fetch_add_explicit(&g_cvw_has_waiter, 1,
                                   memory_order_relaxed);
+    if (all) {
+        atomic_fetch_add_explicit(&g_cvw_all_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cvw_all_waiters, w, memory_order_relaxed);
+    }
+    cvw_note_caller(cv, all);
     if ((n & 63u) == 0) {
         uint64_t t0 = lock_now_ns();
         pthread_mutex_lock(&cv->m);
@@ -1188,6 +1305,8 @@ static cond_t *cond_of(uint64_t p)
         if (!s) { pthread_mutex_unlock(&g_lazy_mu); oom_abort("condition variable"); }
         pthread_mutex_init(&s->m, NULL);
         pthread_cond_init(&s->cv, NULL);
+        s->guest = p;
+        atomic_fetch_add_explicit(&g_cond_alloc, 1, memory_order_relaxed);
         __atomic_store_n((uint64_t *)(uintptr_t)p, (uint64_t)(uintptr_t)s, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_lazy_mu);
@@ -1650,6 +1769,65 @@ void w64_cs_srw_stats_log(void)
                 (unsigned long long)(sn ? nu / sn : 0),
                 (unsigned long long)ml, (unsigned long long)ms,
                 (unsigned long long)mu, (unsigned long long)mt);
+        /* 10120 d_cv2: single vs broadcast and the top 3 callers
+         * (ktid) / cond vars by wakes. single = calls - all_calls,
+         * where calls was exchanged first; a broadcast in between
+         * can only make calls the larger of the two, and the clamp
+         * is a guard. */
+        uint64_t allc = atomic_exchange_explicit(&g_cvw_all_calls, 0,
+                                                 memory_order_relaxed);
+        uint64_t allw = atomic_exchange_explicit(&g_cvw_all_waiters, 0,
+                                                 memory_order_relaxed);
+        uint64_t ncond = atomic_load_explicit(&g_cond_alloc,
+                                              memory_order_relaxed);
+        uint64_t tdrop = atomic_exchange_explicit(&g_cvw_tid_drop, 0,
+                                                  memory_order_relaxed);
+        uint64_t cdrop = atomic_exchange_explicit(&g_cvw_cv_drop, 0,
+                                                  memory_order_relaxed);
+        uint64_t ttop[3] = { 0 }, tall[3] = { 0 }, tid[3] = { 0 };
+        for (int i = 0; i < CVW_TID_SLOTS; i++) {
+            cvw_tid_t *ts = &g_cvw_tid[i];
+            uint64_t n = atomic_exchange_explicit(&ts->n, 0,
+                                                  memory_order_relaxed);
+            uint64_t a = atomic_exchange_explicit(&ts->all_n, 0,
+                                                  memory_order_relaxed);
+            if (n + a)
+                cvw_top3_push(n + a, a, atomic_load_explicit(&ts->ktid,
+                                                             memory_order_relaxed),
+                              ttop, tall, tid);
+        }
+        uint64_t ctop[3] = { 0 }, call[3] = { 0 }, cid[3] = { 0 };
+        for (int i = 0; i < CVW_CV_SLOTS; i++) {
+            cvw_cv_t *e = &g_cvw_cv[i];
+            uint64_t n = atomic_exchange_explicit(&e->n, 0,
+                                                  memory_order_relaxed);
+            uint64_t a = atomic_exchange_explicit(&e->all_n, 0,
+                                                  memory_order_relaxed);
+            if (n + a)
+                cvw_top3_push(n + a, a,
+                              (uint64_t)atomic_load_explicit(&e->cv,
+                                                             memory_order_relaxed),
+                              ctop, call, cid);
+        }
+        w64_log("[cs-stats] d_cv2 all_calls=%llu all_waiters=%llu single=%llu tid_drop=%llu cv_drop=%llu conds=%llu",
+                (unsigned long long)allc, (unsigned long long)allw,
+                (unsigned long long)(calls >= allc ? calls - allc : 0),
+                (unsigned long long)tdrop, (unsigned long long)cdrop,
+                (unsigned long long)ncond);
+        w64_log("[cs-stats] d_cvtop ktid=%u n=%llu all=%llu, ktid=%u n=%llu all=%llu, ktid=%u n=%llu all=%llu",
+                (unsigned)tid[0], (unsigned long long)ttop[0],
+                (unsigned long long)tall[0],
+                (unsigned)tid[1], (unsigned long long)ttop[1],
+                (unsigned long long)tall[1],
+                (unsigned)tid[2], (unsigned long long)ttop[2],
+                (unsigned long long)tall[2]);
+        w64_log("[cs-stats] d_cvaddr cv=%#llx n=%llu all=%llu, cv=%#llx n=%llu all=%llu, cv=%#llx n=%llu all=%llu",
+                (unsigned long long)cid[0], (unsigned long long)ctop[0],
+                (unsigned long long)call[0],
+                (unsigned long long)cid[1], (unsigned long long)ctop[1],
+                (unsigned long long)call[1],
+                (unsigned long long)cid[2], (unsigned long long)ctop[2],
+                (unsigned long long)call[2]);
     }
 }
 

@@ -704,7 +704,6 @@ static void test_cs_srw_contention(void)
         assert(m && srw);
         if (stats_on) {
             assert(m->recursive == 196);
-            assert(atomic_load(&m->contended) > 0);
             /* 10110 dispute measurement: entries is the exact
              * denominator (4 threads x 50000 enters + 196
              * recursive re-enters), SRW entries split x/s, and
@@ -727,14 +726,17 @@ static void test_cs_srw_contention(void)
                  * not bounded by futex_waits, only > 0 here. */
                 assert(atomic_load(&m->wakes) > 0);
             }
-            assert(atomic_load(&m->wait_ns) > 0);
+            /* contended / wait_ns / futex_ns are no longer asserted
+             * from the 4-thread stress: on a 2-core host the threads
+             * can finish one after the other and leave contended==0
+             * (seen 1 in 30 runs with HP_CS_STATS=1, lulu, 02/01).
+             * test_cs_srw_contended_det below forces a real wait on a
+             * lock the main thread holds, which is deterministic. */
             assert(atomic_load(&m->futex_ns) <=
                    atomic_load(&m->wait_ns));
             assert(atomic_load(&m->try_fail) == 0);
             assert(atomic_load(&srw->entries_x) == 200000);
             assert(atomic_load(&srw->entries_s) == 200000);
-            assert(atomic_load(&srw->contended) > 0);
-            assert(atomic_load(&srw->wait_ns) > 0);
             assert(atomic_load(&srw->futex_ns) <=
                    atomic_load(&srw->wait_ns));
             assert(atomic_load(&srw->try_fail) == 0);
@@ -846,24 +848,138 @@ static void test_waitmap(void)
     printf("waitmap ok (HP_SUPERLOG %s)\n", on ? "on" : "off");
 }
 
-/* ---- 10119 condvar wake probe (HP_CS_STATS only) ----
+/* ---- deterministic contended CS / SRW (HP_CS_STATS=1 only) ----
+ * The main thread holds a fresh lock; a worker thread enters it, so
+ * it must land on the slow path (contended++, spin, futex). Main
+ * waits until the worker is parked in FUTEX_WAIT (state==2 for the
+ * CS, futex_waits>=1 for the SRW) and only then releases, so
+ * contended, wait_ns and futex_waits are > 0 on any scheduler. */
+static uint8_t g_cs4[64] __attribute__((aligned(8)));
+static uint64_t g_srw4;
+static void *cs4_waiter_main(void *arg)
+{
+    (void)arg;
+    CPU *c = calloc(1, sizeof *c);
+    w64_thread_attach(c);
+    w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs4, w64_thread_id());
+    w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs4);
+    return NULL;
+}
+static void *srw4_waiter_main(void *arg)
+{
+    (void)arg;
+    w64_srw_lock_x_fast((uint64_t)(uintptr_t)&g_srw4);
+    w64_srw_unlock_x_fast((uint64_t)(uintptr_t)&g_srw4);
+    return NULL;
+}
+static void test_cs_srw_contended_det(void)
+{
+    const char *e = getenv("HP_CS_STATS");
+    if (!(e && e[0] == '1' && e[1] == '\0'))
+        return;
+    /* CS */
+    memset(g_cs4, 0, sizeof g_cs4);
+    call_hle(InitializeCriticalSection_,
+             (uint64_t)(uintptr_t)g_cs4, 0, 0, 0);
+    cs_lock_t *m = (cs_lock_t *)(uintptr_t)rd64((uint64_t)(uintptr_t)g_cs4);
+    assert(m);
+    uint64_t me = w64_thread_id();
+    if (!me) {
+        /* main has no TEB yet in this harness; attach it like the
+         * worker threads do so the tid is a real guest tid. */
+        CPU *mc = calloc(1, sizeof *mc);
+        w64_thread_attach(mc);
+        me = w64_thread_id();
+    }
+    assert(me != 0);
+    w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs4, me);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, cs4_waiter_main, NULL) == 0);
+    int parked = 0;
+    for (int i = 0; i < 20000; i++) {
+        if (atomic_load_explicit(&m->state, memory_order_relaxed) == 2) {
+            parked = 1;
+            break;
+        }
+        usleep(100);
+    }
+    assert(parked);
+    assert(atomic_load(&m->contended) >= 1);
+    assert(atomic_load(&m->futex_waits) >= 1);
+    /* wait_ns is noted only when the waiter finally acquires, so it
+     * is checked after the join. */
+    w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs4);
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load(&m->wakes) >= 1);
+    assert(atomic_load(&m->wait_ns) > 0);
+    assert(atomic_load(&m->futex_ns) <= atomic_load(&m->wait_ns));
+    /* SRW exclusive */
+    g_srw4 = 0;
+    w64_srw_lock_x_fast((uint64_t)(uintptr_t)&g_srw4);
+    srw_t *s = (srw_t *)(uintptr_t)g_srw4;
+    assert(s);
+    assert(pthread_create(&th, NULL, srw4_waiter_main, NULL) == 0);
+    parked = 0;
+    for (int i = 0; i < 20000; i++) {
+        if (atomic_load_explicit(&s->futex_waits, memory_order_relaxed) >= 1) {
+            parked = 1;
+            break;
+        }
+        usleep(100);
+    }
+    assert(parked);
+    assert(atomic_load(&s->contended) >= 1);
+    w64_srw_unlock_x_fast((uint64_t)(uintptr_t)&g_srw4);
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load(&s->wait_ns) > 0);
+    assert(atomic_load(&s->futex_ns) <= atomic_load(&s->wait_ns));
+    printf("cs/srw contended deterministic ok (contended cs=%llu srw=%llu)\n",
+           (unsigned long long)atomic_load(&m->contended),
+           (unsigned long long)atomic_load(&s->contended));
+}
+
+/* ---- 10119/10120 condvar wake probe (HP_CS_STATS only) ----
  * A thread waits on a condition variable; the main thread wakes it
  * and the wake must see waiters!=0. A wake with nobody waiting
  * must count as has_waiter=0. The probe must not change the wake
- * semantics (seq++ and signal still release the sleeper). */
+ * semantics (seq++ and signal still release the sleeper).
+ * 10120 d_cv2: single vs broadcast (all_waiters = waiters seen at
+ * the broadcast), the caller/cv top tables (cv keyed on the guest
+ * handle stored in cond_t.guest), the cond_t allocation count, and
+ * the dump zeroing the per-window counters while keeping the table
+ * tags. */
 static uint8_t g_cv3[64] __attribute__((aligned(8)));
 static uint8_t g_cs3[64] __attribute__((aligned(8)));
+static uint32_t g_cv3_ms;
 static void *cv_waiter_main(void *arg)
 {
     (void)arg;
     CPU *c = calloc(1, sizeof *c);
     w64_thread_attach(c);
     w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs3, w64_thread_id());
-    /* Infinite wait until the main thread wakes it. */
     call_hle(SleepConditionVariableCS_,
              (uint64_t)(uintptr_t)g_cv3,
-             (uint64_t)(uintptr_t)g_cs3, 0xFFFFFFFFu, 0);
+             (uint64_t)(uintptr_t)g_cs3, g_cv3_ms, 0);
     w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs3);
+    return NULL;
+}
+static void cv3_start_waiter(pthread_t *th, uint32_t ms, cond_t *cv)
+{
+    g_cv3_ms = ms;
+    assert(pthread_create(th, NULL, cv_waiter_main, NULL) == 0);
+    for (int i = 0; i < 2000 &&
+         atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 0;
+         i++)
+        usleep(1000);
+    assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 1);
+    /* Give the waiter time to actually block inside pthread_cond_wait. */
+    usleep(5000);
+}
+static cvw_tid_t *cv3_tid_slot(uint32_t kt)
+{
+    for (int i = 0; i < CVW_TID_SLOTS; i++)
+        if (atomic_load(&g_cvw_tid[i].ktid) == kt)
+            return &g_cvw_tid[i];
     return NULL;
 }
 static void test_condvar_wake(void)
@@ -879,34 +995,89 @@ static void test_condvar_wake(void)
     if (!stats_on) {
         /* Stats off: the probe counters must stay untouched. */
         uint64_t before = atomic_load(&g_cvw_calls);
+        uint64_t before_all = atomic_load(&g_cvw_all_calls);
         w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+        w64_wake_all_cv_fast((uint64_t)(uintptr_t)g_cv3);
         assert(atomic_load(&g_cvw_calls) == before);
+        assert(atomic_load(&g_cvw_all_calls) == before_all);
         return;
     }
     cond_t *cv = cond_of((uint64_t)(uintptr_t)g_cv3);
     assert(cv);
     uint64_t before = atomic_load(&g_cvw_calls);
     uint64_t before_hw = atomic_load(&g_cvw_has_waiter);
+    uint64_t before_all = atomic_load(&g_cvw_all_calls);
+    uint64_t before_allw = atomic_load(&g_cvw_all_waiters);
     /* Wake with no waiter. */
     w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
     assert(atomic_load(&g_cvw_calls) == before + 1);
     assert(atomic_load(&g_cvw_has_waiter) == before_hw);
-    /* Start a waiter, wait until it is registered on cv. */
-    pthread_t th;
-    assert(pthread_create(&th, NULL, cv_waiter_main, NULL) == 0);
-    for (int i = 0; i < 2000 &&
-         atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 0;
-         i++)
-        usleep(1000);
-    assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 1);
-    w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cvw_all_calls) == before_all);
+    /* Broadcast with no waiter: counts in all_calls, 0 waiters. */
+    w64_wake_all_cv_fast((uint64_t)(uintptr_t)g_cv3);
     assert(atomic_load(&g_cvw_calls) == before + 2);
+    assert(atomic_load(&g_cvw_all_calls) == before_all + 1);
+    assert(atomic_load(&g_cvw_all_waiters) == before_allw);
+    assert(atomic_load(&g_cvw_has_waiter) == before_hw);
+    /* Caller table: this thread's ktid got 2 wakes (1 single, 1 all). */
+    {
+        uint32_t kt = cvw_cur_ktid();
+        cvw_tid_t *ts = cv3_tid_slot(kt);
+        assert(ts && atomic_load(&ts->ktid) == kt);
+        assert(atomic_load(&ts->n) == 1);
+        assert(atomic_load(&ts->all_n) == 1);
+    }
+    /* cv table: keyed on the guest handle (what the game passes to
+     * InitializeConditionVariable), and cond_of recorded it. */
+    assert(cv->guest == (uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cond_alloc) >= 1);
+    {
+        int found = 0;
+        for (int i = 0; i < CVW_CV_SLOTS; i++)
+            if (atomic_load(&g_cvw_cv[i].cv) == (uintptr_t)g_cv3) {
+                assert(atomic_load(&g_cvw_cv[i].n) == 1);
+                assert(atomic_load(&g_cvw_cv[i].all_n) == 1);
+                found = 1;
+                break;
+            }
+        assert(found);
+    }
+    /* Single wake with one waiter: ok. */
+    pthread_t th;
+    cv3_start_waiter(&th, 0xFFFFFFFFu, cv);
+    w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cvw_calls) == before + 3);
     assert(atomic_load(&g_cvw_has_waiter) == before_hw + 1);
     pthread_join(th, NULL);
     assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 0);
-    /* Wake all also counts. */
+    /* Broadcast with two waiters: all_waiters += 2. */
+    pthread_t th2;
+    cv3_start_waiter(&th, 0xFFFFFFFFu, cv);
+    cv3_start_waiter(&th2, 0x30, cv);
+    assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 2);
     w64_wake_all_cv_fast((uint64_t)(uintptr_t)g_cv3);
-    assert(atomic_load(&g_cvw_calls) == before + 3);
+    assert(atomic_load(&g_cvw_all_calls) == before_all + 2);
+    assert(atomic_load(&g_cvw_all_waiters) == before_allw + 2);
+    pthread_join(th, NULL);
+    pthread_join(th2, NULL);
+    /* Dump: per-window counters go to 0, table tags stay, and the
+     * next wake from this thread lands on the same slot again. */
+    w64_cs_srw_stats_log();
+    assert(atomic_load(&g_cvw_calls) == 0);
+    assert(atomic_load(&g_cvw_all_calls) == 0);
+    assert(atomic_load(&g_cvw_all_waiters) == 0);
+    assert(atomic_load(&g_cvw_has_waiter) == 0);
+    assert(atomic_load(&g_cond_alloc) >= 1); /* cumulative, not zeroed */
+    {
+        uint32_t kt = cvw_cur_ktid();
+        cvw_tid_t *ts = cv3_tid_slot(kt);
+        assert(ts && atomic_load(&ts->ktid) == kt);
+        assert(atomic_load(&ts->n) == 0 && atomic_load(&ts->all_n) == 0);
+        w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+        assert(atomic_load(&ts->n) == 1);
+    }
+    w64_cs_srw_stats_log();
+    assert(atomic_load(&g_cvw_calls) == 0);
 }
 
 int main(void)
@@ -919,6 +1090,7 @@ int main(void)
     test_com_arr_dedup();
     test_com_dedup_integration();
     test_cs_srw_contention();
+    test_cs_srw_contended_det();
     test_waitmap();
     test_condvar_wake();
     printf("test_boundary PASS\n");

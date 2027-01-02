@@ -38,6 +38,7 @@ void hp_dxvk_save_pipeline_cache(void) __attribute__((weak));
 void w64_jit_cache_sync(void) __attribute__((weak));
 void w64_jit_precompile_note(unsigned long long presents, int paused) __attribute__((weak));
 void w64_dynprio_note(unsigned long long presents, int paused) __attribute__((weak));
+void w64_follow_little_escape_tick(void) __attribute__((weak));
 void w64_idle_poll_user32_stats(uint64_t out[3]) __attribute__((weak));
 void w64_hotpath_user32_stats(uint64_t out[3]) __attribute__((weak));
 void w64_idle_poll_sync_stats(uint64_t out[2]) __attribute__((weak));
@@ -376,6 +377,10 @@ static void *cache_save_thread(void *arg)
          * piggybacking here means no new polling thread/timer. */
         if (w64_dynprio_note)
             w64_dynprio_note((unsigned long long)hp_present_count(), g_w64_paused);
+        /* 10120: little-only escape, same 2 s tick (no new timer); no-op
+         * unless follow + little-only + adapt session are all on. */
+        if (w64_follow_little_escape_tick)
+            w64_follow_little_escape_tick();
         /* Wave3 item 6/7 sample (same 2 s tick, no extra wakeups). */
         uint64_t now_ms = wave3_now_ms();
         if (contain_on) {

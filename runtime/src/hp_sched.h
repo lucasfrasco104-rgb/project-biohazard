@@ -314,6 +314,25 @@ static inline int hp_topo_follow_worker_cls(int adapt, int little_only)
     if (little_only) return HP_TOPO_WORKER;
     return adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
 }
+/* HP_CPUSET_FOLLOW_LITTLE escape (10120, inside the little-only button,
+ * default OFF): with little-only on every guest worker is pinned to the
+ * A55 class (0x3c) for the whole session. Log 10119: the three heaviest
+ * guest threads (the guest spin 0x21b6a20 ~70% of a core, the
+ * g_43c3ea40 worker ~47% and a pacer-like pool thread ~39%) sat on the
+ * A55 while the A76 ran half idle. A worker that uses at least
+ * HP_LITTLE_ESCAPE_PCT percent of one core over the sampling interval
+ * (the existing 2 s tick; intervals shorter than
+ * HP_LITTLE_ESCAPE_MIN_WALL_MS never trigger) is allowed back onto the
+ * workers|big class 0xfc (A55 2-5 + A76) for the rest of the session
+ * (hysteresis: never narrowed back). Pure, host-tested in
+ * tools/test_sched.c. */
+#define HP_LITTLE_ESCAPE_PCT 20
+#define HP_LITTLE_ESCAPE_MIN_WALL_MS 1000ull
+static inline int hp_topo_little_escape_due(uint64_t cpu_ms, uint64_t wall_ms)
+{
+    if (wall_ms < HP_LITTLE_ESCAPE_MIN_WALL_MS) return 0;
+    return cpu_ms * 100ull >= wall_ms * (uint64_t)HP_LITTLE_ESCAPE_PCT;
+}
 
 /* HP_CPUSET_FOLLOW_DXVK=1 (opt-in, default OFF, A/B; only inside the
  * follow mode): the DXVK plugin creates its own threads (dxvk-submit,

@@ -110,7 +110,7 @@
     <string name="setting_xa_no_yield">混音器切片间不做 yield（A/B，音频；解锁保留）：%1$s</string>
     <string name="setting_xa_mixer_low">混音器 nice 降为 -6，低于游戏（A/B，音频）：%1$s</string>
     <string name="setting_cpuset_follow">跟随系统 cpuset（worker 可用 A55，A/B）：%1$s</string>
-    <string name="setting_cpuset_follow_little">跟随 cpuset，worker 只用 A55（A/B）：%1$s</string>
+    <string name="setting_cpuset_follow_little">跟随 cpuset，worker 只用 A55（A/B，重负载 worker 可用 A76）：%1$s</string>
     <string name="setting_cpuset_follow_dxvk">将 dxvk-* 线程放到 worker 核上（A/B）：%1$s</string>
     <string name="setting_dxvk">DXVK: %1$s</string>
     <string name="dxvk_192">1.9.2 (稳定)</string>
@@ -473,7 +473,7 @@
     <string name="caption_xa_no_yield">只去掉 XAudio2 混音器切片之间的 sched_yield；互斥锁的解锁/加锁保留。10117 遥测：切片间 sched_yield 占采样的 3,77%，全部在混音器，九成以上没有线程在等。默认关闭；开启导出 HP_XA_SLICE_YIELD=0，关闭导出 1（当前行为）；在混音器启动时读取一次。对比方法：关着玩一局、开着玩一局，看 hosttop 里的 sched_yield 一行和 fps。没有黑屏风险。下次启动游戏时生效。</string>
     <string name="caption_xa_mixer_low">把 XAudio2 混音器的 nice 从 -16（高于 game-main 的 -12 和 worker 的 -8，在同样两个核心上）改为 -6（低于两者）。nice 阶梯仍会检查；env 文件里的 HP_AUDIO_PRIO=0 仍然优先。默认关闭；开启导出 HP_XA_MIXER_NICE=-6，关闭导出 0。在日志里看 "[xaudio2] mixer thread started"（nice -6 和 nice_achieved=）以及 yieldtop/main 时间。没有黑屏风险。下次启动游戏时生效。</string>
     <string name="caption_cpuset_follow">系统会在游戏过程中打开和关闭 top-app cpuset（6-7 和 0-7），但运行时冻结了启动时的掩码（0xc0），所有游戏线程都留在 2 个大核上。开启后，guest worker 和后台线程跟随当前 cpuset（系统打开 0-7 时它们可以跑在 6 个 A55 上），game-main 和 present-submit 仍固定在 SoC 的大核。关闭导出 HP_CPUSET_FOLLOW=0（冻结掩码，10118 之前的行为）；开启导出 1。自 10118 起默认开启；按钮可关闭。没有黑屏风险。下次启动游戏生效。日志里看 [affinity] ... follow=on 行、线程转储的 cpus= 字段和 fps：A55 上的 worker 更慢，可能拖住屏障，所以仅用于 A/B。</string>
-    <string name="caption_cpuset_follow_little">开启后，当系统打开 cpuset（0-7）时，游戏 worker（guest-worker）只留在 A55（2-5）上，不再与 game-main 和 present-submit 争抢 2 个 A76。cpuset 关闭（6-7）时没有任何变化。关闭则保持当前行为（0xfc）。导出 HP_CPUSET_FOLLOW_LITTLE=1；下次启动游戏生效。没有黑屏风险。A55 上的 worker 更慢，可能拖住屏障，所以仅用于 A/B。仅在“跟随系统 cpuset”按钮开启时生效。</string>
+    <string name="caption_cpuset_follow_little">开启后，当系统打开 cpuset（0-7）时，游戏 worker（guest-worker）只留在 A55（2-5）上，不再与 game-main 和 present-submit 争抢 2 个 A76。cpuset 关闭（6-7）时没有任何变化。关闭则保持当前行为（0xfc）。导出 HP_CPUSET_FOLLOW_LITTLE=1；下次启动游戏生效。没有黑屏风险。A55 上的 worker 更慢，可能拖住屏障，所以仅用于 A/B。仅在“跟随系统 cpuset”按钮开启时生效。 在 2 秒窗口内占用单个核心 20% 或以上的 worker 会在本次会话剩余时间内获得 0xfc 掩码（A55 + A76）（只放宽，不收回）。</string>
     <string name="caption_cpuset_follow_dxvk">开启此按钮（且“跟随系统 cpuset”开启）后，DXVK 插件线程（dxvk-submit、dxvk-queue、dxvk-cs）通过 sched_setaffinity(tid) 获得 worker 类掩码：adapt 会话开启时为 0xfc（A55 2-5 + A76），开启 little-only 按钮时为 0x3c（仅 A55 2-5）。只改线程掩码，始终在 cpuset 内：不会黑屏。导出 HP_CPUSET_FOLLOW_DXVK=1；下次启动游戏生效。不承诺 FPS：这是 A/B，由日志决定。</string>
     <string name="caption_turbo">仅对 Adreno 有效。对 Mali 无作用。</string>
     <string name="caption_perf_log">在日志中记录详细性能遥测，用于诊断。</string>
