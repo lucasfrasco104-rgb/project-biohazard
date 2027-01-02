@@ -129,8 +129,8 @@ android {
         // (botao opt-in "Lote no superlog", default OFF, HP_SL_BATCH
         // =1/0; prova do batch no test_superlog). Owner order:
         // "pois podem subir".
-        versionCode = 10118
-        versionName = "1.0.41-aot.6"
+        versionCode = 10119
+        versionName = "1.0.41-aot.7"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
