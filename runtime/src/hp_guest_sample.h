@@ -265,6 +265,91 @@ static inline int hp_gs_count(hp_gs_slot_t *slots, uint32_t mask,
     return 0;
 }
 
+/* Per-tid guest top (lulu, 18:14): the guesttop only splits
+ * main vs worker (main_n), so a spin like 0x21b6a38 cannot be
+ * pinned to one worker or to all of them. Each guest thread
+ * counts its own guest function keys in a tiny fixed table
+ * (GS_TIDG_N slots, reset every window like t->slots). Bounded
+ * linear probe, relaxed atomics only: runs in the handler. Only
+ * the thread itself writes its own tid entry, so no CAS race on
+ * the claim except against the sampler's window reset. */
+#define HP_GS_TIDG_N 12
+typedef struct {
+    _Atomic uint64_t key;
+    _Atomic uint64_t n;
+} hp_gs_tidg_slot_t;
+static inline int hp_gs_tidg_count(hp_gs_tidg_slot_t *arr, uint64_t key)
+{
+    if (!key)
+        return 0;
+    int empty = -1;
+    for (int i = 0; i < HP_GS_TIDG_N; i++) {
+        uint64_t cur = atomic_load_explicit(&arr[i].key,
+                                            memory_order_relaxed);
+        if (cur == key) {
+            atomic_fetch_add_explicit(&arr[i].n, 1, memory_order_relaxed);
+            return 1;
+        }
+        if (!cur && empty < 0)
+            empty = i;
+    }
+    if (empty < 0)
+        return 0;
+    uint64_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &arr[empty].key, &expected, key, memory_order_relaxed,
+            memory_order_relaxed)) {
+        /* store, not fetch_add: an n left behind by a window reset
+         * that cleared key first must not leak into the new key. */
+        atomic_store_explicit(&arr[empty].n, 1, memory_order_relaxed);
+        return 1;
+    }
+    if (expected == key) { /* window reset/claim race: same key */
+        atomic_fetch_add_explicit(&arr[empty].n, 1, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
+/* Exact-PC histogram for one known hot spin (lulu, 18:59): the
+ * guesttop only counts per function (0x21b6a38, 151 bytes), so the
+ * log cannot tell whether the samples sit on the PAUSE call or on
+ * the flag loads. This counts guest samples by exact byte offset
+ * inside [HP_GS_SPIN_RVA, HP_GS_SPIN_RVA + HP_GS_SPIN_LEN). One
+ * relaxed increment in the handler, nothing else. */
+#define HP_GS_SPIN_RVA 0x21b6a38ull
+#define HP_GS_SPIN_LEN 0x98u
+#define HP_GS_PAUSE_RVA 0x22567f0ull /* pause; ret, called at end of loop */
+/* Pacer tracking (log 16:41): the guest thread(s) that reach the
+ * present hook (native_call.c NK_PRESENT) pace the frames. The
+ * first present on a thread notes its tid once (up to
+ * HP_GS_PACER_N distinct tids; 16:41 had three: 22842, 22843,
+ * 22845). Each window dump prints one "pacer" line per noted tid
+ * with CPU, schedstat runqueue wait (runnable but not on a core,
+ * not sleeping) and wall per frame; offcpu = wall - cpu - runq is
+ * the time the pacer was blocked/sleeping on other threads. Log
+ * only, never changes scheduling. Returns 1 when the tid was newly
+ * recorded, 0 when already present / full / invalid. */
+#define HP_GS_PACER_N 4
+static inline int hp_gs_pacer_note(_Atomic long *arr, int cap, long tid)
+{
+    if (!arr || cap <= 0 || tid <= 0)
+        return 0;
+    for (int i = 0; i < cap; i++) {
+        long cur = atomic_load_explicit(&arr[i], memory_order_relaxed);
+        if (cur == tid)
+            return 0;
+        if (!cur) {
+            long expected = 0;
+            if (atomic_compare_exchange_strong_explicit(
+                    &arr[i], &expected, tid, memory_order_relaxed,
+                    memory_order_relaxed))
+                return 1;
+            if (expected == tid)
+                return 0;
+        }
+    }
+    return 0;
+}
 /* Unblock SIGUSR1 on the CALLING thread only. Returns 1 when the
  * signal was blocked before (the 1.0.25 failure mode), 0 when it
  * was already unblocked, -1 on pthread_sigmask failure. Pure
@@ -649,6 +734,42 @@ static inline int hp_gs_classify_syscall(uint64_t nr, uint64_t nr_futex,
     return hp_gs_syscall_is_futex_wait(nr, nr_futex, op)
                ? HP_GS2_WAIT : HP_GS2_LIBC_OTHER;
 }
+/* Futex ops that are NOT waits (wake, requeue, pi) are quick syscalls
+ * but still show up as cat_libc_other; the 16:41 log had 11-13% of all
+ * samples there from nr=98 non-wait alone (Zezé). Classify the op for a
+ * small per-window counter so the dump says which op dominates instead
+ * of one "futex wake/other" lump. cmd = op without PRIVATE (128) and
+ * CLOCK_REALTIME (256). Pure, host-tested. */
+/* Codes from linux/futex.h (lulu review: the first draft had 4/5/6/10
+ * wrong; verified against /usr/include/linux/futex.h):
+ * 1 WAKE, 3 REQUEUE, 4 CMP_REQUEUE, 5 WAKE_OP, 6 LOCK_PI,
+ * 7 UNLOCK_PI, 8 TRYLOCK_PI, 10 WAKE_BITSET, 11 WAIT_REQUEUE_PI,
+ * 12 CMP_REQUEUE_PI, 13 LOCK_PI2. 0 WAIT and 9 WAIT_BITSET are the
+ * wait ops (never reach this classifier). 2 FD is gone/other. */
+enum {
+    HP_GS_FUTEX_OP_WAKE = 0,
+    HP_GS_FUTEX_OP_REQUEUE = 1,
+    HP_GS_FUTEX_OP_CMP_REQUEUE = 2,
+    HP_GS_FUTEX_OP_WAKE_OP = 3,
+    HP_GS_FUTEX_OP_WAKE_BITSET = 4,
+    HP_GS_FUTEX_OP_PI = 5,
+    HP_GS_FUTEX_OP_OTHER = 6,
+    HP_GS_FUTEX_OP_N = 7
+};
+static inline int hp_gs_futex_op_class(uint64_t op)
+{
+    uint64_t cmd = op & ~(128ull | 256ull);
+    switch (cmd) {
+    case 1: return HP_GS_FUTEX_OP_WAKE;
+    case 3: return HP_GS_FUTEX_OP_REQUEUE;
+    case 4: return HP_GS_FUTEX_OP_CMP_REQUEUE;
+    case 5: return HP_GS_FUTEX_OP_WAKE_OP;
+    case 10: return HP_GS_FUTEX_OP_WAKE_BITSET;
+    case 6: case 7: case 8: case 11: case 12: case 13:
+        return HP_GS_FUTEX_OP_PI;
+    default: return HP_GS_FUTEX_OP_OTHER;
+    }
+}
 
 /* ---- sampler v2: per-thread CPU table parsing ----
  * Once per window (never per frame, never in the handler) the
@@ -877,6 +998,9 @@ void hp_guest_sample_start(void);
  * blocked (telemetry in the [guest-sample] dump). */
 void hp_guest_sample_unblock_self(void);
 
+/* Note the calling thread as a present-submit thread (native_call.c
+ * NK_PRESENT, once per thread). No-op when the sampler is off. */
+void hp_gs_note_present_tid(long tid);
 #ifdef __cplusplus
 }
 #endif

@@ -19,6 +19,7 @@
 #include "hp_wave10.h" /* wave10 item 6: frame-pressure signal for worker batch sizing */
 #include "hp_sched.h" /* HP_ADPF_MULTI opt-in multi-thread hint session */
 #include "hp_boundary.h" /* 10104 COM redundant-setter dedup cache */
+#include "hp_guest_sample.h" /* pacer tid note (log only, armed sampler) */
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -1180,6 +1181,12 @@ void w64_native_call(CPU *c, uint64_t fn)
             w64_topo_adapt_boost_self("present-submit");
             w64_thread_affinity_pref(1, "present-submit");
             w64_dynprio_protect_self("present-submit");
+            /* Pacer tracking: the presenting tid(s) get a per-window
+             * cpu/runq/offcpu line in the guest-sample dump (log
+             * only; no-op unless the sampler is armed). */
+#ifdef __ANDROID__
+            hp_gs_note_present_tid((long)syscall(SYS_gettid));
+#endif
         }
         c->rax = (uint64_t)(uint32_t)hp_native_present(base, AP(0), fn, AU(1), AU(2), AP(3));
         break;

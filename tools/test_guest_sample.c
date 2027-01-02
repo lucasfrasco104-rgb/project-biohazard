@@ -17,6 +17,16 @@
 #include <string.h>
 
 #include "hp_guest_sample.h"
+#if defined(__has_include)
+#if __has_include(<linux/futex.h>)
+#include <linux/futex.h>
+/* Compile-time guard: the op classes must follow the kernel header,
+ * not a hand-copied table (lulu review, first draft had them wrong). */
+_Static_assert(FUTEX_WAKE == 1 && FUTEX_REQUEUE == 3 &&
+               FUTEX_CMP_REQUEUE == 4 && FUTEX_WAKE_OP == 5 &&
+               FUTEX_WAKE_BITSET == 10, "futex op codes moved");
+#endif
+#endif
 
 /* Stubs for the core.c hooks declared in the header. */
 int w64_guest_sample_signal_all(int sig, int *skipped_idle_out)
@@ -303,6 +313,27 @@ static void test_syscall_stub(void)
     assert(hp_gs_classify_syscall(172, futex, 0) == HP_GS2_LIBC_OTHER);
     assert(hp_gs_classify_syscall(73, futex, 0) == HP_GS2_LIBC_OTHER);
     assert(!hp_gs_syscall_is_futex_wait(0, futex, 0));
+    /* Non-wait futex op split (log 16:41: 11-13% of samples in nr=98
+     * non-wait). Codes verified against /usr/include/linux/futex.h
+     * (lulu review: first draft had 4/5/6/10 wrong). PRIVATE=128 and
+     * CLOCK_REALTIME=256 stripped; wait ops (0/9) never reach this. */
+    assert(hp_gs_futex_op_class(1) == HP_GS_FUTEX_OP_WAKE);
+    assert(hp_gs_futex_op_class(1 | 128) == HP_GS_FUTEX_OP_WAKE);
+    assert(hp_gs_futex_op_class(1 | 256) == HP_GS_FUTEX_OP_WAKE);
+    assert(hp_gs_futex_op_class(3) == HP_GS_FUTEX_OP_REQUEUE);
+    assert(hp_gs_futex_op_class(3 | 128) == HP_GS_FUTEX_OP_REQUEUE);
+    assert(hp_gs_futex_op_class(4 | 128) == HP_GS_FUTEX_OP_CMP_REQUEUE);
+    assert(hp_gs_futex_op_class(5 | 128) == HP_GS_FUTEX_OP_WAKE_OP);
+    assert(hp_gs_futex_op_class(6) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(7) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(8) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(10) == HP_GS_FUTEX_OP_WAKE_BITSET);
+    assert(hp_gs_futex_op_class(10 | 128) == HP_GS_FUTEX_OP_WAKE_BITSET);
+    assert(hp_gs_futex_op_class(11) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(12 | 128) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(13 | 128) == HP_GS_FUTEX_OP_PI);
+    assert(hp_gs_futex_op_class(2) == HP_GS_FUTEX_OP_OTHER); /* FD */
+    assert(hp_gs_futex_op_class(0xdead) == HP_GS_FUTEX_OP_OTHER);
     printf("syscall_stub ok\n");
 }
 
@@ -488,8 +519,46 @@ static void test_cpu_cores(void)
     printf("cpu_cores ok\n");
 }
 
+static void test_tidg(void)
+{
+    static hp_gs_tidg_slot_t g[HP_GS_TIDG_N];
+    memset(g, 0, sizeof g);
+    assert(!hp_gs_tidg_count(g, 0)); /* key 0 invalid */
+    assert(hp_gs_tidg_count(g, 0x14021b6a38ull));
+    assert(hp_gs_tidg_count(g, 0x14021b6a38ull));
+    assert(hp_gs_tidg_count(g, 0x1402325be0ull));
+    assert(atomic_load(&g[0].n) == 2 && atomic_load(&g[0].key) == 0x14021b6a38ull);
+    assert(atomic_load(&g[1].n) == 1 && atomic_load(&g[1].key) == 0x1402325be0ull);
+    for (int i = 2; i < HP_GS_TIDG_N; i++)
+        assert(hp_gs_tidg_count(g, 0x140000000ull + (uint64_t)i * 0x1000ull));
+    assert(!hp_gs_tidg_count(g, 0x1409999990ull)); /* full: drop, no overwrite */
+    assert(hp_gs_tidg_count(g, 0x14021b6a38ull));  /* existing key still counts */
+    assert(atomic_load(&g[0].n) == 3);
+    /* window reset cleared key but left a stale n: new key starts at 1 */
+    atomic_store(&g[2].key, 0);
+    atomic_store(&g[2].n, 77);
+    assert(hp_gs_tidg_count(g, 0x140abcdef0ull));
+    assert(atomic_load(&g[2].key) == 0x140abcdef0ull);
+    assert(atomic_load(&g[2].n) == 1);
+}
+
 int main(void)
 {
+    {
+        _Atomic long pa[HP_GS_PACER_N];
+        memset((void *)&pa, 0, sizeof pa);
+        assert(!hp_gs_pacer_note(pa, HP_GS_PACER_N, 0));   /* invalid */
+        assert(!hp_gs_pacer_note(pa, HP_GS_PACER_N, -5));  /* invalid */
+        assert(hp_gs_pacer_note(pa, HP_GS_PACER_N, 22842)); /* first */
+        assert(!hp_gs_pacer_note(pa, HP_GS_PACER_N, 22842)); /* dup */
+        assert(hp_gs_pacer_note(pa, HP_GS_PACER_N, 22843));
+        assert(hp_gs_pacer_note(pa, HP_GS_PACER_N, 22845));
+        assert(atomic_load(&pa[0]) == 22842 && atomic_load(&pa[1]) == 22843);
+        assert(hp_gs_pacer_note(pa, HP_GS_PACER_N, 22999));
+        assert(!hp_gs_pacer_note(pa, HP_GS_PACER_N, 23000)); /* full */
+        assert(!hp_gs_pacer_note(NULL, HP_GS_PACER_N, 1));
+        printf("pacer ok\n");
+    }
     test_pdata();
     test_snapshot();
     test_ranges();
@@ -501,6 +570,7 @@ int main(void)
     test_parse_thread();
     test_parse_stat();
     test_cpu_cores();
+    test_tidg();
     printf("test_guest_sample PASS\n");
     return 0;
 }

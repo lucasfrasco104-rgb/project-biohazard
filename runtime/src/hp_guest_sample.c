@@ -34,6 +34,7 @@
 #define GS_SYSCALL_SLOTS 256u   /* generic syscall() stub, by nr */
 #define GS_WAIT_LR_SLOTS 1024u  /* raw LR of futex waiters */
 #define GS_YIELD_LR_SLOTS 1024u /* 29b-1: raw LR of sched_yield callers */
+#define GS_FUTEX_LR_SLOTS 512u  /* raw LR of non-wait futex stub samples */
 #define GS_TID_SLOTS 512u       /* per-tid handler_hits/mask_blocked */
 #define GS_WINDOW_MAX_NS 30000000000ull
 
@@ -63,6 +64,16 @@ typedef struct {
      * sched_yield (leaf svc: x30 is the caller). Counted in the
      * same bounded way as wait_lr; resolved at dump time. */
     hp_gs_slot_t yield_lr[GS_YIELD_LR_SLOTS];
+    /* Non-wait futex (nr=98, op wake/requeue/pi) stub samples: the
+     * 16:41 log put 11-13% of all samples here (cat_libc_other).
+     * Counted per op class and by raw LR so the dump names the
+     * caller (cs_leave_wake, SRW, event, wait_on_address, bionic). */
+    _Atomic uint64_t futex_op_n[HP_GS_FUTEX_OP_N];
+    _Atomic uint64_t futex_op_main[HP_GS_FUTEX_OP_N];
+    hp_gs_slot_t futex_lr[GS_FUTEX_LR_SLOTS];
+    /* exact-PC histogram inside the 0x21b6a38 spin (see header) */
+    _Atomic uint64_t spin_pc[HP_GS_SPIN_LEN];
+    _Atomic uint64_t pause_n; /* samples at the pause;ret 0x22567f0 */
     _Atomic uint64_t host_dropped;
     _Atomic uint64_t bucket[HP_GS_NKIND];
     _Atomic uint64_t bucket_main[HP_GS_NKIND];
@@ -116,6 +127,19 @@ static _Atomic uint64_t g_unblocked;     /* guest threads unblocked */
 static _Atomic uint64_t g_was_blocked;   /* ...of which were blocked */
 static _Atomic uint64_t g_handler_hits;  /* every handler entry */
 static _Atomic int g_selftest;           /* handler counts, no bucket */
+/* Pacer tids: threads that reached NK_PRESENT (present-submit). Log
+ * only, recorded once per thread from native_call.c. */
+static _Atomic long g_pacer_tids[HP_GS_PACER_N];
+void hp_gs_note_present_tid(long tid)
+{
+    if (!atomic_load_explicit(&g_armed, memory_order_acquire))
+        return;
+    if (hp_gs_pacer_note(g_pacer_tids, HP_GS_PACER_N, tid)) {
+        /* sampler thread reads the array at dump; log here so the
+         * first appearance is visible even before a window ends. */
+        w64_log("[guest-sample] pacer note tid=%ld", tid);
+    }
+}
 
 /* libc generic syscall() stub range, resolved once at start via
  * dladdr of syscall itself (0 = unresolved: stub samples keep
@@ -140,6 +164,8 @@ typedef struct {
     _Atomic uint64_t tid;
     _Atomic uint64_t hits;
     _Atomic uint64_t mask_blocked;
+    hp_gs_tidg_slot_t g[HP_GS_TIDG_N]; /* per-tid guest top, per window */
+    _Atomic uint64_t gdrop;
 } gs_tid_stat_t;
 static gs_tid_stat_t g_tid_stats[GS_TID_SLOTS];
 
@@ -261,6 +287,19 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
         }
         if (!hp_gs_count(t->slots, GS_MASK, key, is_main))
             atomic_fetch_add_explicit(&t->dropped, 1, memory_order_relaxed);
+        if (ts && !hp_gs_tidg_count(ts->g, key))
+            atomic_fetch_add_explicit(&ts->gdrop, 1, memory_order_relaxed);
+        if (base && guest >= base) {
+            uint64_t grva = guest - base;
+            if (grva >= HP_GS_SPIN_RVA &&
+                grva - HP_GS_SPIN_RVA < HP_GS_SPIN_LEN)
+                atomic_fetch_add_explicit(
+                    &t->spin_pc[grva - HP_GS_SPIN_RVA], 1,
+                    memory_order_relaxed);
+            else if (grva == HP_GS_PAUSE_RVA)
+                atomic_fetch_add_explicit(&t->pause_n, 1,
+                                          memory_order_relaxed);
+        }
     } else if (!sn) {
         kind = HP_GS_NO_INDEX;
     } else {
@@ -293,6 +332,20 @@ static void gs_handler(int sig, siginfo_t *si, void *uc)
                              reg_lr, is_main))
                 atomic_fetch_add_explicit(&t->host_dropped, 1,
                                           memory_order_relaxed);
+            /* Non-wait futex: break down by op and name the caller. */
+            if (!wait && reg_nr == (uint64_t)SYS_futex) {
+                int oc = hp_gs_futex_op_class(reg_op);
+                atomic_fetch_add_explicit(&t->futex_op_n[oc], 1,
+                                          memory_order_relaxed);
+                if (is_main)
+                    atomic_fetch_add_explicit(&t->futex_op_main[oc], 1,
+                                              memory_order_relaxed);
+                if (reg_lr &&
+                    !hp_gs_count(t->futex_lr, GS_FUTEX_LR_SLOTS - 1,
+                                 reg_lr, is_main))
+                    atomic_fetch_add_explicit(&t->host_dropped, 1,
+                                              memory_order_relaxed);
+            }
         } else if (kind == HP_GS_LIBC) {
             if (!hp_gs_count(t->libc_pc, GS_LIBC_PC_SLOTS - 1, pc, is_main))
                 atomic_fetch_add_explicit(&t->host_dropped, 1,
@@ -669,6 +722,89 @@ static void gs_dump_threads(void)
     memcpy(prev, cur, (size_t)ncur * sizeof *cur);
     nprev = ncur;
 }
+/* Pacer lines (see hp_gs_pacer_note): once per window, one line per
+ * noted present tid. Sampler thread, after gs_dump_threads. cpu_ms
+ * from /proc stat ticks, runq_ms from schedstat field 2 (runnable,
+ * waiting for a core), offcpu = wall - cpu - runq (blocked/sleeping
+ * on other threads). Values are this window, divided by frames. */
+static void gs_dump_pacer(unsigned long frames, uint64_t dt_ns)
+{
+    typedef struct {
+        long tid;
+        int seen;
+        int valid;
+        uint64_t ticks, sched_cpu_ns, runq_ns;
+        char comm[64];
+    } gs_pacer_prev_t;
+    static gs_pacer_prev_t prev[HP_GS_PACER_N];
+    long tck = sysconf(_SC_CLK_TCK);
+    double wall_ms = (double)dt_ns / 1e6;
+    double f = frames ? (double)frames : 1.0;
+    for (int i = 0; i < HP_GS_PACER_N; i++) {
+        long tid = atomic_load_explicit(&g_pacer_tids[i],
+                                        memory_order_relaxed);
+        if (tid <= 0)
+            continue;
+        char path[96], buf[4096];
+        snprintf(path, sizeof path, "/proc/self/task/%ld/stat", tid);
+        hp_gs_stat_thread_t st;
+        if (!gs_read_file(path, buf, sizeof buf) ||
+            !hp_gs_parse_stat_thread(buf, &st)) {
+            if (prev[i].seen)
+                w64_log("[guest-sample] pacer tid=%ld gone", tid);
+            prev[i].seen = 0;
+            prev[i].valid = 0;
+            continue;
+        }
+        uint64_t ticks = st.utime_ticks + st.stime_ticks;
+        uint64_t sc = 0, rq = 0;
+        snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", tid);
+        int hs = gs_read_file(path, buf, sizeof buf) &&
+                 hp_gs_parse_schedstat(buf, &sc, &rq);
+        if (!prev[i].seen || prev[i].tid != tid) {
+            snprintf(prev[i].comm, sizeof prev[i].comm, "%s",
+                     st.comm[0] ? st.comm : "?");
+            prev[i].seen = 1;
+            prev[i].tid = tid;
+            prev[i].ticks = ticks;
+            prev[i].sched_cpu_ns = sc;
+            prev[i].runq_ns = rq;
+            prev[i].valid = hs;
+            w64_log("[guest-sample] pacer tid=%ld comm=%s first",
+                    tid, prev[i].comm);
+            continue;
+        }
+        if (tck <= 0 || ticks < prev[i].ticks) {
+            /* /proc stat unreadable or reset: resync baseline only */
+            prev[i].ticks = ticks;
+            prev[i].valid = 0;
+            continue;
+        }
+        double cpu_ms = (double)(ticks - prev[i].ticks) * 1000.0 /
+                        (double)tck;
+        int runq_ok = hs && prev[i].valid && sc >= prev[i].sched_cpu_ns &&
+                      rq >= prev[i].runq_ns;
+        double runq_ms = runq_ok
+            ? (double)(rq - prev[i].runq_ns) / 1e6 : -1.0;
+        double off_ms = -1.0;
+        if (runq_ok) {
+            off_ms = wall_ms - cpu_ms - runq_ms;
+            if (off_ms < 0)
+                off_ms = 0;
+        }
+        w64_log("[guest-sample] pacer tid=%ld comm=%s wall_ms=%.1f "
+                "frames=%lu cpu_ms=%.1f runq_ms=%.1f offcpu_ms=%.1f "
+                "wall_ms_f=%.2f cpu_ms_f=%.2f runq_ms_f=%.2f "
+                "offcpu_ms_f=%.2f last_cpu=%ld",
+                tid, prev[i].comm, wall_ms, frames, cpu_ms, runq_ms,
+                off_ms, wall_ms / f, cpu_ms / f, runq_ms / f,
+                off_ms / f, st.processor);
+        prev[i].ticks = ticks;
+        prev[i].sched_cpu_ns = sc;
+        prev[i].runq_ns = rq;
+        prev[i].valid = hs;
+    }
+}
 
 /* ---- per-thread signal accounting (main_samples=0 hunt) ----
  * Joins core.c signaled/skipped_idle (window, snapshot+reset)
@@ -775,6 +911,104 @@ static void gs_dump_lrtop(hp_gs_slot_t *arr, uint32_t cap,
         wents[best].n = 0; /* consumed */
     }
     free(wents);
+}
+/* Per-tid guest top: for each tid with guest samples this window,
+ * print its top 3 guest functions (RVA from .pdata base, same key
+ * as the guesttop lines) and reset the window. Reading guide: if
+ * the spin RVA shows up on one tid only it is a single worker
+ * spinning; if it shows up on all of them it is the whole pool. */
+/* Exact-PC histogram of the 0x21b6a38 spin: one line per window with
+ * the offsets that got samples (top 12) and the pause;ret count.
+ * Reading guide: samples on the call/pause = time spent spinning;
+ * samples on the flag loads (0x21b6a60..0x21b6a76) = waiting on the
+ * job structure's cache lines. */
+static void gs_dump_spinpc(gs_table_t *t, double inv)
+{
+    uint64_t pc[HP_GS_SPIN_LEN];
+    uint64_t sum = 0, top = 0;
+    for (uint32_t i = 0; i < HP_GS_SPIN_LEN; i++) {
+        pc[i] = atomic_exchange_explicit(&t->spin_pc[i], 0,
+                                         memory_order_relaxed);
+        sum += pc[i];
+        if (pc[i] > top)
+            top = pc[i];
+    }
+    uint64_t pz = atomic_exchange_explicit(&t->pause_n, 0,
+                                           memory_order_relaxed);
+    if (!sum && !pz)
+        return;
+    w64_log("[guest-sample] spinpc rva=0x%llx n=%llu pct=%.2f pause_n=%llu",
+            (unsigned long long)HP_GS_SPIN_RVA, (unsigned long long)sum,
+            sum * inv, (unsigned long long)pz);
+    for (int k = 0; k < 12 && top; k++) {
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < HP_GS_SPIN_LEN; i++)
+            if (pc[i] > pc[best])
+                best = i;
+        if (!pc[best])
+            break;
+        w64_log("[guest-sample] spinpc%02d off=0x%x n=%llu pct=%.2f",
+                k + 1, (unsigned)best, (unsigned long long)pc[best],
+                pc[best] * inv);
+        pc[best] = 0;
+    }
+}
+static void gs_dump_tidguest(double inv)
+{
+    for (uint32_t h = 0; h < GS_TID_SLOTS; h++) {
+        gs_tid_stat_t *ts = &g_tid_stats[h];
+        uint64_t tid = atomic_load_explicit(&ts->tid, memory_order_relaxed);
+        if (!tid)
+            continue;
+        uint64_t k[HP_GS_TIDG_N], n[HP_GS_TIDG_N];
+        uint32_t used = 0;
+        uint64_t sum = 0;
+        for (int i = 0; i < HP_GS_TIDG_N; i++) {
+            uint64_t v = atomic_exchange_explicit(&ts->g[i].n, 0,
+                                                  memory_order_relaxed);
+            uint64_t key = atomic_exchange_explicit(&ts->g[i].key, 0,
+                                                    memory_order_relaxed);
+            if (v && key) {
+                k[used] = key;
+                n[used] = v;
+                sum += v;
+                used++;
+            }
+        }
+        uint64_t drop = atomic_exchange_explicit(&ts->gdrop, 0,
+                                                 memory_order_relaxed);
+        if (!used && !drop)
+            continue;
+        char comm[64] = "?";
+        char path[64], buf[128];
+        snprintf(path, sizeof path, "/proc/self/task/%ld/comm",
+                 (long)tid);
+        if (gs_read_file(path, buf, sizeof buf)) {
+            char *nl = strchr(buf, '\n');
+            if (nl)
+                *nl = 0;
+            snprintf(comm, sizeof comm, "%s", buf);
+        }
+        uint64_t base = atomic_load_explicit(&g_pdata_base,
+                                             memory_order_relaxed);
+        for (int r = 0; r < 3 && used; r++) {
+            uint32_t best = 0;
+            for (uint32_t i = 1; i < used; i++)
+                if (n[i] > n[best])
+                    best = i;
+            uint64_t rva = (base && k[best] >= base) ? k[best] - base : 0;
+            w64_log("[guest-sample] tidguest tid=%ld comm=%s rank=%d "
+                    "n=%llu pct=%.2f tid_guest_n=%llu tid_drop=%llu "
+                    "rva=0x%llx",
+                    (long)tid, comm, r + 1, (unsigned long long)n[best],
+                    n[best] * inv, (unsigned long long)sum,
+                    (unsigned long long)drop, (unsigned long long)rva);
+            n[best] = 0;
+            k[best] = 0;
+            while (used && !n[used - 1])
+                used--;
+        }
+    }
 }
 static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     uint64_t sent, uint64_t skipped_idle, uint32_t snap_n,
@@ -1103,6 +1337,34 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
         gs_dump_lrtop(t->wait_lr, GS_WAIT_LR_SLOTS, "waittop", 8, inv);
         /* 29b-1: who calls sched_yield (top 8 callers by LR). */
         gs_dump_lrtop(t->yield_lr, GS_YIELD_LR_SLOTS, "yieldtop", 8, inv);
+        /* Non-wait futex (nr=98 wake/requeue/pi): op split + callers.
+         * These samples stay in cat_libc_other (classification is
+         * unchanged); this only names them. */
+        {
+            uint64_t fo[HP_GS_FUTEX_OP_N];
+            uint64_t fo_main = 0, fo_tot = 0;
+            for (int k = 0; k < HP_GS_FUTEX_OP_N; k++) {
+                fo[k] = atomic_load_explicit(&t->futex_op_n[k],
+                                             memory_order_relaxed);
+                fo_main += atomic_load_explicit(&t->futex_op_main[k],
+                                                memory_order_relaxed);
+                fo_tot += fo[k];
+            }
+            w64_log("[guest-sample] futexop wake=%llu requeue=%llu "
+                    "cmp_requeue=%llu wake_op=%llu wake_bitset=%llu "
+                    "pi=%llu other=%llu pct=%.2f main_n=%llu",
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_WAKE],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_REQUEUE],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_CMP_REQUEUE],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_WAKE_OP],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_WAKE_BITSET],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_PI],
+                    (unsigned long long)fo[HP_GS_FUTEX_OP_OTHER],
+                    (double)fo_tot * inv,
+                    (unsigned long long)fo_main);
+            gs_dump_lrtop(t->futex_lr, GS_FUTEX_LR_SLOTS, "futexothertop",
+                          8, inv);
+        }
         free(ents);
     }
 
@@ -1186,7 +1448,10 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
     g_map = map;
     pthread_mutex_unlock(&g_map_mu);
     gs_dump_threads();
+    gs_dump_pacer(frames, dt_ns);
     gs_dump_sigstat();
+    gs_dump_tidguest(inv);
+    gs_dump_spinpc(t, inv);
     return total;
 }
 
@@ -1231,6 +1496,21 @@ static void gs_clear_table(gs_table_t *t)
         atomic_store_explicit(&t->yield_lr[h].n_main, 0,
                               memory_order_relaxed);
     }
+    for (int k = 0; k < HP_GS_FUTEX_OP_N; k++) {
+        atomic_store_explicit(&t->futex_op_n[k], 0, memory_order_relaxed);
+        atomic_store_explicit(&t->futex_op_main[k], 0,
+                              memory_order_relaxed);
+    }
+    for (uint32_t h = 0; h < GS_FUTEX_LR_SLOTS; h++) {
+        atomic_store_explicit(&t->futex_lr[h].key, 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&t->futex_lr[h].n, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->futex_lr[h].n_main, 0,
+                              memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < HP_GS_SPIN_LEN; i++)
+        atomic_store_explicit(&t->spin_pc[i], 0, memory_order_relaxed);
+    atomic_store_explicit(&t->pause_n, 0, memory_order_relaxed);
     atomic_store_explicit(&t->host_dropped, 0, memory_order_relaxed);
     for (int k = 0; k < HP_GS_NKIND; k++) {
         atomic_store_explicit(&t->bucket[k], 0, memory_order_relaxed);
