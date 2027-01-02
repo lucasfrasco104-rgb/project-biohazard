@@ -2255,6 +2255,7 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
 #endif
     uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
     uint64_t l1fb_calls = 0, l1fb_ns = 0;
+    uint64_t l1p[6] = { 0 };
     uint64_t deep[9] = { 0 };
     uint64_t pause_sites = 0, pause_skipped = 0;
     uint64_t tso_align_br = 0, tso_rmw_merged = 0;
@@ -2266,6 +2267,12 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     extern void w64_jit_slow_fallback_stats(uint64_t *calls_out, uint64_t *ns_out) __attribute__((weak));
     if (w64_jit_slow_fallback_stats)
         w64_jit_slow_fallback_stats(&l1fb_calls, &l1fb_ns);
+    /* 10119 (HP_JIT_L1_PROBE=1, diagnostic only): classification of the
+     * L1 misses seen with the probe on [n, conf, empty, vic, vic16, gen].
+     * All zero unless the probe ran, and then nothing is appended. */
+    extern void w64_jit_l1_probe_stats(uint64_t out[6]) __attribute__((weak));
+    if (w64_jit_l1_probe_stats)
+        w64_jit_l1_probe_stats(l1p);
     /* jit-deep: [0]link_hits [1]link_miss [2]link_pub [3]tail_hops
      * [4]flag_writes [5]flag_dead [6]compiles [7]compile_us [8]direct_calls */
     extern void w64_jit_deep_stats(uint64_t out[9]);
@@ -2449,6 +2456,15 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
                                         (wok & 2) ? "" : "?",
                                         (unsigned long long)wm1, wtid1, wn);
         }
+    }
+    if (l1p[0] > 0) {
+        if (pos >= sizeof extra) pos = sizeof extra - 1;
+        if (pos < sizeof extra)
+            pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                                    " | l1p n=%llu conf=%llu empty=%llu vic=%llu vic16=%llu gen=%llu",
+                                    (unsigned long long)l1p[0], (unsigned long long)l1p[1],
+                                    (unsigned long long)l1p[2], (unsigned long long)l1p[3],
+                                    (unsigned long long)l1p[4], (unsigned long long)l1p[5]);
     }
     (void)pos;
     /* weak: host harnesses that include core.c without

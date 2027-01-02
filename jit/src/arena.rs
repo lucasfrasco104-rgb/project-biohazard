@@ -25,6 +25,12 @@ const L1_MASK: usize = L1_SLOTS - 1;
 /// Kill-switch: W64_JIT_DIRECT_LINK=0.
 const LINK_SLOTS: usize = 1024;
 const LINK_MASK: usize = LINK_SLOTS - 1;
+/// 10119 (HP_JIT_L1_PROBE=1, diagnostic opt-in): size of the per-thread
+/// ring of keys evicted from the direct-mapped L1. Only written while
+/// the probe flag is on; the ring is what lets the `[sys]` dump say how
+/// many L1 misses were a target this thread itself evicted recently (a
+/// conflict that a 2-way L1 would have kept).
+const PROBE_RING: usize = 64;
 
 fn direct_link_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -113,6 +119,19 @@ pub(crate) struct ThreadL1 {
     hot_engine: *const crate::JitEngine,
     hot_l1_once: bool,
     hot_known: bool,
+    /// 10119 (HP_JIT_L1_PROBE=1): evicted keys ring (see PROBE_RING) and
+    /// its next write slot. repr(Rust): adding these fields lets rustc
+    /// reorder ThreadL1 (the hot fields moved to new offsets in the
+    /// 10119 build). That is safe because nothing hardcodes ThreadL1
+    /// offsets: C only knows SeCpu.l1_cache (6704, asserted in cpu.rs
+    /// and w64_jit.c) and every other access is a Rust field access
+    /// compiled into the same lib. ~0.5 KB per thread, written only
+    /// while the probe flag is on.
+    probe_ring: [u64; PROBE_RING],
+    probe_pos: u32,
+    /// 10119: generation clears seen while the probe is on (cold path),
+    /// drained into CodeTable::probe_gen on the next probed miss.
+    probe_gen_pending: u64,
 }
 
 impl ThreadL1 {
@@ -133,8 +152,71 @@ impl ThreadL1 {
             hot_engine: core::ptr::null(),
             hot_l1_once: false,
             hot_known: false,
+            probe_ring: [0; PROBE_RING],
+            probe_pos: 0,
+            probe_gen_pending: 0,
         }
     }
+}
+
+/// 10119 (A/B opt-in): `HP_JIT_L1_PROBE=1`. Diagnostic only: on the L1
+/// miss path (never on a hit) classifies the miss (slot held another key
+/// = conflict, or was empty) and checks whether the target is in this
+/// thread's ring of recently evicted keys. Default off: the miss path
+/// does nothing and the ring is never written.
+fn l1_probe_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim() == "1")
+}
+pub(crate) fn l1_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = l1_probe_opt_in(std::env::var("HP_JIT_L1_PROBE").ok().as_deref());
+        if on {
+            eprintln!("[jit] L1 probe on (HP_JIT_L1_PROBE=1; diagnostic only, miss path)");
+        }
+        on
+    })
+}
+/// Cached probe flag (2 = not yet read). Only tested on the L1 miss path
+/// and at the L1 entry write, never on a hit.
+static L1_PROBE_ST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+#[inline(always)]
+fn l1_probe_fast() -> bool {
+    let v = L1_PROBE_ST.load(Ordering::Relaxed);
+    if v != 2 {
+        return v == 1;
+    }
+    l1_probe_init()
+}
+#[cold]
+#[inline(never)]
+fn l1_probe_init() -> bool {
+    let on = l1_probe_enabled();
+    L1_PROBE_ST.store(on as u8, Ordering::Relaxed);
+    on
+}
+/// 10119 (HP_JIT_L1_PROBE=1): note `old` as evicted from the direct-mapped
+/// L1 (the slot was taken by another key). Ring of the last PROBE_RING
+/// evicted keys of this thread.
+#[inline(always)]
+unsafe fn probe_note_evict(l1: *mut ThreadL1, old: u64) {
+    let l = &mut *l1;
+    let pos = (l.probe_pos as usize) & (PROBE_RING - 1);
+    l.probe_ring[pos] = old;
+    l.probe_pos = l.probe_pos.wrapping_add(1);
+}
+/// 10119: how recent the eviction of `target` is: 0 = not in the ring,
+/// 1 = in the ring but older than the last 16 evictions, 2 = among the
+/// last 16 evictions (a 2-way L1 would still hold it).
+fn probe_ring_depth(l1: *const ThreadL1, target: u64) -> u8 {
+    let l = unsafe { &*l1 };
+    let pos = (l.probe_pos as usize) & (PROBE_RING - 1);
+    for i in 0..PROBE_RING {
+        if l.probe_ring[(pos + PROBE_RING - 1 - i) & (PROBE_RING - 1)] == target {
+            return if i < 16 { 2 } else { 1 };
+        }
+    }
+    0
 }
 
 /// 10116 (secao 27): per-thread cache of the immutable JIT config.
@@ -369,6 +451,19 @@ pub struct CodeTable {
     link_hits: AtomicU64,
     link_miss: AtomicU64,
     link_published: AtomicU64,
+    /// 10119 (HP_JIT_L1_PROBE=1, diagnostic): L1 misses classified on the
+    /// miss path only. `probe_n` total misses seen with the probe on;
+    /// `probe_conf` slot idx held another key (a conflict would help a
+    /// 2-way L1), `probe_empty` slot was empty (cold target, no policy
+    /// helps); `probe_vic` target was in the 64-key evicted ring,
+    /// `probe_vic16` in the last 16 evictions; `probe_gen` lookup landed
+    /// on a generation clear (invalidation, not conflict).
+    probe_n: AtomicU64,
+    probe_conf: AtomicU64,
+    probe_empty: AtomicU64,
+    probe_vic: AtomicU64,
+    probe_vic16: AtomicU64,
+    probe_gen: AtomicU64,
 }
 
 impl CodeTable {
@@ -392,6 +487,12 @@ impl CodeTable {
             link_hits: AtomicU64::new(0),
             link_miss: AtomicU64::new(0),
             link_published: AtomicU64::new(0),
+            probe_n: AtomicU64::new(0),
+            probe_conf: AtomicU64::new(0),
+            probe_empty: AtomicU64::new(0),
+            probe_vic: AtomicU64::new(0),
+            probe_vic16: AtomicU64::new(0),
+            probe_gen: AtomicU64::new(0),
         }
     }
 
@@ -484,6 +585,11 @@ impl CodeTable {
                 l1.entries.fill((0, 0));
                 l1.link_entries.fill((0, 0, 0));
                 l1.gen = cur_gen;
+                if l1_probe_fast() {
+                    l1.probe_gen_pending += 1;
+                    l1.probe_ring = [0; PROBE_RING];
+                    l1.probe_pos = 0;
+                }
             }
             if !l1.global_mode {
                 if found.is_some() {
@@ -522,6 +628,12 @@ impl CodeTable {
             return Some(hit);
         }
 
+        // 10119 (HP_JIT_L1_PROBE=1): diagnostic classification of this L1
+        // miss, miss path only (a hit never reaches here). Default off:
+        // one relaxed byte test, nothing else changes.
+        if l1_probe_fast() {
+            self.probe_miss(target, idx, l1);
+        }
         let h = Self::hash(target);
         let slot0 = unsafe { self.slots.get_unchecked(h) };
         let k0 = slot0.target.load(Ordering::Relaxed);
@@ -533,11 +645,48 @@ impl CodeTable {
         } else {
             self.get_slow_raw_at(target, h, l1)?
         };
+        if l1_probe_fast() {
+            let old = (*l1).entries.get_unchecked(idx).0;
+            if old != 0 && old != target {
+                probe_note_evict(l1, old);
+            }
+        }
         {
             let l1 = &mut *l1;
             *l1.entries.get_unchecked_mut(idx) = (target, raw);
         }
         Some(Self::unpack(raw))
+    }
+
+    /// 10119 (HP_JIT_L1_PROBE=1): classify one L1 miss on the miss path.
+    /// Never called on a hit. Counts into the global probe_* atomics
+    /// (cold path: ~19k misses/frame, a few relaxed adds each).
+    #[cold]
+    #[inline(never)]
+    unsafe fn probe_miss(&self, target: u64, idx: usize, l1: *mut ThreadL1) {
+        let l = &mut *l1;
+        let gen_cleared = l.probe_gen_pending;
+        l.probe_gen_pending = 0;
+        let (k, _raw) = *l.entries.get_unchecked(idx);
+        self.probe_n.fetch_add(1, Ordering::Relaxed);
+        if gen_cleared > 0 {
+            self.probe_gen.fetch_add(gen_cleared, Ordering::Relaxed);
+        }
+        if k == 0 {
+            self.probe_empty.fetch_add(1, Ordering::Relaxed);
+        } else if k != target {
+            self.probe_conf.fetch_add(1, Ordering::Relaxed);
+        }
+        match probe_ring_depth(l1, target) {
+            2 => {
+                self.probe_vic16.fetch_add(1, Ordering::Relaxed);
+                self.probe_vic.fetch_add(1, Ordering::Relaxed);
+            }
+            1 => {
+                self.probe_vic.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     #[cold]
@@ -788,6 +937,19 @@ impl CodeTable {
             self.slow_mutex_calls.load(Ordering::Relaxed),
             self.slow_mutex_ns.load(Ordering::Relaxed),
         )
+    }
+    /// 10119 (HP_JIT_L1_PROBE=1): cumulative classification of the L1
+    /// misses seen with the probe on: [n, conf, empty, vic, vic16, gen].
+    /// All zero while the probe never ran.
+    pub fn l1_probe_stats(&self) -> [u64; 6] {
+        [
+            self.probe_n.load(Ordering::Relaxed),
+            self.probe_conf.load(Ordering::Relaxed),
+            self.probe_empty.load(Ordering::Relaxed),
+            self.probe_vic.load(Ordering::Relaxed),
+            self.probe_vic16.load(Ordering::Relaxed),
+            self.probe_gen.load(Ordering::Relaxed),
+        ]
     }
     /// Snapshot of the compiled-code map for the guest sampling
     /// profiler (HP_GUEST_SAMPLE): writes interleaved
@@ -1330,5 +1492,107 @@ mod tests {
         // Re-init clear invalidates site entries via gen.
         table.clear();
         assert!(table.get_direct_link(0x14000_1010, 0x14000_2000).is_none());
+    }
+    #[test]
+    fn l1_probe_flag_parser_and_ring_helpers() {
+        // 10119: HP_JIT_L1_PROBE=1 opt-in parser (default off).
+        assert!(!l1_probe_opt_in(None));
+        assert!(!l1_probe_opt_in(Some("0")));
+        assert!(!l1_probe_opt_in(Some("2")));
+        assert!(!l1_probe_opt_in(Some("on")));
+        assert!(l1_probe_opt_in(Some("1")));
+        assert!(l1_probe_opt_in(Some(" 1 ")));
+        // Ring: newest first, depth 2 for the last 16 evictions, 1 for
+        // older ones in the 64-key window, 0 once pushed out or absent.
+        let mut l1 = Box::new(ThreadL1::new());
+        let p = &mut *l1 as *mut ThreadL1;
+        unsafe {
+            for k in 1..=PROBE_RING as u64 {
+                probe_note_evict(p, 0x14000_0000 + k);
+            }
+        }
+        assert_eq!(probe_ring_depth(p, 0x14000_0000 + PROBE_RING as u64), 2, "newest is depth 2");
+        assert_eq!(probe_ring_depth(p, 0x14000_0000 + PROBE_RING as u64 - 15), 2, "16th newest still 2");
+        assert_eq!(probe_ring_depth(p, 0x14000_0000 + PROBE_RING as u64 - 16), 1, "17th newest is depth 1");
+        assert_eq!(probe_ring_depth(p, 0x14000_0001), 1, "oldest in ring is depth 1");
+        assert_eq!(probe_ring_depth(p, 0x14000_9999), 0, "absent key is 0");
+        // One more eviction pushes key 1 out of the ring.
+        unsafe { probe_note_evict(p, 0x14000_7777) };
+        assert_eq!(probe_ring_depth(p, 0x14000_0001), 0, "pushed-out key is 0");
+        assert_eq!(probe_ring_depth(p, 0x14000_7777), 2);
+    }
+    #[test]
+    fn l1_probe_classifies_conflict_empty_victim_and_gen() {
+        // 10119: with the probe on, an L1 miss is classified on the miss
+        // path only; hits never touch the probe counters.
+        // Force the cached flag (the env parser is covered by the test
+        // above; the process-wide OnceLock cannot be re-read here, and
+        // other tests may have initialized it to off first).
+        let prev_flag = L1_PROBE_ST.swap(1, Ordering::Relaxed);
+        assert!(l1_probe_fast(), "probe flag must be on");
+        let table = CodeTable::new();
+        let func: SeNtFn64 = unsafe { core::mem::transmute(0x3000usize) };
+        // Two guest targets that share the direct-mapped L1 index.
+        let a = 0x14002_0000u64;
+        let mut b = a + 0x10;
+        while CodeTable::l1_idx(b) != CodeTable::l1_idx(a) {
+            b += 0x10;
+        }
+        assert_ne!(a, b);
+        let c = 0x14003_0000u64;
+        let mut c2 = c;
+        while CodeTable::l1_idx(c2) == CodeTable::l1_idx(a) {
+            c2 += 0x10;
+        }
+        table.insert_tagged(a, func, false);
+        table.insert_tagged(b, func, false);
+        let mut l1 = Box::new(ThreadL1::new());
+        let p = &mut *l1 as *mut ThreadL1;
+        let s0 = table.l1_probe_stats();
+        unsafe {
+            // Empty slot, cold target: empty, no conflict, no victim.
+            assert!(table.get_tagged_at(a, p).is_some());
+            let s = table.l1_probe_stats();
+            assert_eq!(s[0], s0[0] + 1, "one miss");
+            assert_eq!(s[1], s0[1], "empty slot is not a conflict");
+            assert_eq!(s[2], s0[2] + 1, "empty slot counted");
+            assert_eq!(s[3], s0[3], "cold target is not a victim");
+            // Hit: no probe counter moves.
+            let before_hit = table.l1_probe_stats();
+            assert!(table.get_tagged_at(a, p).is_some());
+            let s = table.l1_probe_stats();
+            assert_eq!(s, before_hit, "hit must not count");
+            assert_eq!(s[0], s0[0] + 1);
+            // Same index, other key: conflict; a is evicted into the ring.
+            assert!(table.get_tagged_at(b, p).is_some());
+            let s = table.l1_probe_stats();
+            assert_eq!(s[0], s0[0] + 2);
+            assert_eq!(s[1], s0[1] + 1, "slot held another key = conflict");
+            assert_eq!(s[3], s0[3], "b was never evicted before");
+            // Back to a: it was just evicted by b -> conflict + recent victim.
+            assert!(table.get_tagged_at(a, p).is_some());
+            let s = table.l1_probe_stats();
+            assert_eq!(s[1], s0[1] + 2);
+            assert_eq!(s[3], s0[3] + 1, "a was in the evicted ring");
+            assert_eq!(s[4], s0[4] + 1, "a was among the last 16 evictions");
+            // Different index, never seen: empty slot again.
+            assert!(table.get_tagged_at(c2, p).is_none());
+            let s = table.l1_probe_stats();
+            assert_eq!(s[2], s0[2] + 2);
+            // Generation clear: the next probed miss counts it once.
+            table.clear();
+            table.insert_tagged(a, func, false);
+            let before = table.l1_probe_stats();
+            assert!(table.get_tagged_at(a, p).is_some());
+            let after = table.l1_probe_stats();
+            assert_eq!(after[5], before[5] + 1, "gen clear counted on next probed miss");
+            // The clear wiped the ring too (fresh ThreadL1 not needed).
+            let s = table.l1_probe_stats();
+            assert_eq!(s[0], before[0] + 1);
+            assert_eq!(probe_ring_depth(p, a), 0, "gen clear resets the evicted ring");
+        }
+        // L1_PROBE_ST is process-wide: put back what was there before so a
+        // later test in the same binary does not see the probe switched on.
+        L1_PROBE_ST.store(prev_flag, Ordering::Relaxed);
     }
 }

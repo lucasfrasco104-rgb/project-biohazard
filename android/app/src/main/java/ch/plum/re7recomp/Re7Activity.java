@@ -293,6 +293,7 @@ public class Re7Activity extends SDLActivity {
         boolean jitL1Secpu = (in != null && in.hasExtra("jit_l1_secpu")) ? in.getBooleanExtra("jit_l1_secpu", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_SECPU, true);
         boolean jitL1Once = (in != null && in.hasExtra("jit_l1_once")) ? in.getBooleanExtra("jit_l1_once", true) : prefs.getBoolean(Launcher.PREF_JIT_L1_ONCE, true);
         boolean jitL1Early = (in != null && in.hasExtra("jit_l1_early")) ? in.getBooleanExtra("jit_l1_early", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_EARLY, false);
+        boolean jitL1Probe = (in != null && in.hasExtra("jit_l1_probe")) ? in.getBooleanExtra("jit_l1_probe", false) : prefs.getBoolean(Launcher.PREF_JIT_L1_PROBE, false);
         boolean jitGpr32 = (in != null && in.hasExtra("jit_gpr32")) ? in.getBooleanExtra("jit_gpr32", false) : prefs.getBoolean(Launcher.PREF_JIT_GPR32, false);
         boolean jitPause = (in != null && in.hasExtra("jit_pause")) ? in.getBooleanExtra("jit_pause", true) : prefs.getBoolean(Launcher.PREF_JIT_PAUSE, true);
         boolean jitFlags = (in != null && in.hasExtra("jit_flags")) ? in.getBooleanExtra("jit_flags", true) : prefs.getBoolean(Launcher.PREF_JIT_FLAGS, true);
@@ -453,6 +454,10 @@ public class Re7Activity extends SDLActivity {
         // early in se_jit_call_nt_direct; 0 = off (default). Applies on
         // next game start.
         nativeSetenv("HP_JIT_L1_EARLY", jitL1Early ? "1" : "0");
+        // HP_JIT_L1_PROBE=1: diagnostic only, default OFF. Classifies the
+        // ThreadL1 misses (conflict/empty/recent victim/gen) on the miss
+        // path only and reports them in [sys] l1p=. Next game start only.
+        nativeSetenv("HP_JIT_L1_PROBE", jitL1Probe ? "1" : "0");
         // HP_JIT_GPR32: 1 = A/B experiment, 32-bit ALU lowered to native I32 (add w); 0 = off (default). Recompiles the JIT cache on first run. Applies on next game start.
         nativeSetenv("HP_JIT_GPR32", jitGpr32 ? "1" : "0");
         // HP_JIT_PAUSE=nop: PAUSE without DMB ISH; uses the AOT -p1-

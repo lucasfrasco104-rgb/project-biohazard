@@ -810,6 +810,24 @@ pub extern "C" fn w64_jit_slow_fallback_stats(calls_out: *mut u64, ns_out: *mut 
         }
     }
 }
+/// 10119 (HP_JIT_L1_PROBE=1, diagnostic): cumulative classification of
+/// the L1 misses seen with the probe on, out = [n, conf, empty, vic,
+/// vic16, gen]. All zero unless the probe ran; weak-called from core.c
+/// `[sys]` (l1p=), so the lookup ABI is unchanged.
+#[no_mangle]
+pub extern "C" fn w64_jit_l1_probe_stats(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    if let Some(eng) = ENGINE.get() {
+        let st = eng.nt_table.l1_probe_stats();
+        unsafe {
+            for (i, v) in st.iter().enumerate() {
+                *out.add(i) = *v;
+            }
+        }
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_set_eh_hook(eh_call_fn: *mut c_void) {
     memory::EH_CALL_HOOK.store(eh_call_fn, Ordering::Release);

@@ -710,7 +710,23 @@ static void test_cs_srw_contention(void)
              * recursive re-enters), SRW entries split x/s, and
              * contended enters recorded real wait time with
              * the futex subset never exceeding the total. */
-            assert(atomic_load(&m->entries) == 200196);
+            /* 29f: entries is sampled 1/8 per thread x8, so each
+             * thread rounds its 50049 enters up to a multiple of
+             * 8: exact 200196 .. 200196+28. */
+            {
+                uint64_t e = atomic_load(&m->entries);
+                assert(e >= 200196 && e <= 200196 + 28 && (e % 8) == 0);
+            }
+            /* 10119: leave sampling and exact leave wakes. */
+            {
+                uint64_t lv = atomic_load(&m->leaves);
+                assert(lv >= 200196 && lv <= 200196 + 28 && (lv % 8) == 0);
+                /* A woken waiter re-arms state=2 for the next
+                 * handoff (Drepper protocol), so one wake can be
+                 * followed by a wake with no new sleeper: wakes is
+                 * not bounded by futex_waits, only > 0 here. */
+                assert(atomic_load(&m->wakes) > 0);
+            }
             assert(atomic_load(&m->wait_ns) > 0);
             assert(atomic_load(&m->futex_ns) <=
                    atomic_load(&m->wait_ns));
@@ -735,6 +751,8 @@ static void test_cs_srw_contention(void)
             /* 10110 counters are equally gated: OFF means no
              * entries/wait/try accounting at all. */
             assert(atomic_load(&m->entries) == 0);
+            assert(atomic_load(&m->leaves) == 0);
+            assert(atomic_load(&m->wakes) == 0);
             assert(atomic_load(&m->wait_ns) == 0);
             assert(atomic_load(&m->futex_ns) == 0);
             assert(atomic_load(&m->try_fail) == 0);
@@ -828,6 +846,69 @@ static void test_waitmap(void)
     printf("waitmap ok (HP_SUPERLOG %s)\n", on ? "on" : "off");
 }
 
+/* ---- 10119 condvar wake probe (HP_CS_STATS only) ----
+ * A thread waits on a condition variable; the main thread wakes it
+ * and the wake must see waiters!=0. A wake with nobody waiting
+ * must count as has_waiter=0. The probe must not change the wake
+ * semantics (seq++ and signal still release the sleeper). */
+static uint8_t g_cv3[64] __attribute__((aligned(8)));
+static uint8_t g_cs3[64] __attribute__((aligned(8)));
+static void *cv_waiter_main(void *arg)
+{
+    (void)arg;
+    CPU *c = calloc(1, sizeof *c);
+    w64_thread_attach(c);
+    w64_cs_enter_fast((uint64_t)(uintptr_t)g_cs3, w64_thread_id());
+    /* Infinite wait until the main thread wakes it. */
+    call_hle(SleepConditionVariableCS_,
+             (uint64_t)(uintptr_t)g_cv3,
+             (uint64_t)(uintptr_t)g_cs3, 0xFFFFFFFFu, 0);
+    w64_cs_leave_fast((uint64_t)(uintptr_t)g_cs3);
+    return NULL;
+}
+static void test_condvar_wake(void)
+{
+    const char *e = getenv("HP_CS_STATS");
+    int stats_on = e && e[0] == '1' && e[1] == '\0';
+    memset(g_cv3, 0, sizeof g_cv3);
+    memset(g_cs3, 0, sizeof g_cs3);
+    call_hle(InitializeConditionVariable_,
+             (uint64_t)(uintptr_t)g_cv3, 0, 0, 0);
+    call_hle(InitializeCriticalSection_,
+             (uint64_t)(uintptr_t)g_cs3, 0, 0, 0);
+    if (!stats_on) {
+        /* Stats off: the probe counters must stay untouched. */
+        uint64_t before = atomic_load(&g_cvw_calls);
+        w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+        assert(atomic_load(&g_cvw_calls) == before);
+        return;
+    }
+    cond_t *cv = cond_of((uint64_t)(uintptr_t)g_cv3);
+    assert(cv);
+    uint64_t before = atomic_load(&g_cvw_calls);
+    uint64_t before_hw = atomic_load(&g_cvw_has_waiter);
+    /* Wake with no waiter. */
+    w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cvw_calls) == before + 1);
+    assert(atomic_load(&g_cvw_has_waiter) == before_hw);
+    /* Start a waiter, wait until it is registered on cv. */
+    pthread_t th;
+    assert(pthread_create(&th, NULL, cv_waiter_main, NULL) == 0);
+    for (int i = 0; i < 2000 &&
+         atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 0;
+         i++)
+        usleep(1000);
+    assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 1);
+    w64_wake_cv_fast((uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cvw_calls) == before + 2);
+    assert(atomic_load(&g_cvw_has_waiter) == before_hw + 1);
+    pthread_join(th, NULL);
+    assert(atomic_load_explicit(&cv->waiters, memory_order_relaxed) == 0);
+    /* Wake all also counts. */
+    w64_wake_all_cv_fast((uint64_t)(uintptr_t)g_cv3);
+    assert(atomic_load(&g_cvw_calls) == before + 3);
+}
+
 int main(void)
 {
     test_small_mem();
@@ -839,6 +920,7 @@ int main(void)
     test_com_dedup_integration();
     test_cs_srw_contention();
     test_waitmap();
+    test_condvar_wake();
     printf("test_boundary PASS\n");
     return 0;
 }

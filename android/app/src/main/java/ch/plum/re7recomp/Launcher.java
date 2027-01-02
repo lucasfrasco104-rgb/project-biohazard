@@ -198,6 +198,7 @@ public class Launcher extends Activity {
     static final String PREF_JIT_L1_SECPU = "jit_l1_secpu"; // HP_JIT_L1_SECPU=2 (SeCpu L1, 64B aligned) | off exports 0 (TLS L1)
     static final String PREF_JIT_L1_ONCE = "jit_l1_once"; // HP_JIT_L1_ONCE=1 (reuse ThreadL1 in the CALL lookup) | off exports 0
     static final String PREF_JIT_L1_EARLY = "jit_l1_early"; // HP_JIT_L1_EARLY=1 (A/B: load the ThreadL1 entry early in se_jit_call_nt_direct) | off exports 0
+    static final String PREF_JIT_L1_PROBE = "jit_l1_probe"; // HP_JIT_L1_PROBE=1 (diagnostic only: classify the ThreadL1 misses in [sys] l1p=; miss path only) | off exports 0; default OFF
     static final String PREF_JIT_GPR32 = "jit_gpr32"; // HP_JIT_GPR32=1 (A/B: 32-bit ALU in native I32; recompiles the cache once) | off exports 0
     static final String PREF_JIT_PAUSE = "jit_pause"; // HP_JIT_PAUSE=nop (PAUSE without DMB ISH; AOT -p1- bundle or lazy) | off exports 0
     static final String PREF_JIT_FLAGS = "jit_flags"; // HP_JIT_FLAGS=live (extended dead-flag gating; AOT -f1-/-p1f1- or lazy) | off exports 0
@@ -238,7 +239,7 @@ public class Launcher extends Activity {
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button jitL1SecpuBtn, jitL1OnceBtn, jitL1EarlyBtn, jitPauseBtn, jitGpr32Btn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn, slBatchBtn, xaNoYieldBtn, xaMixerLowBtn, cpusetFollowBtn, cpusetFollowLittleBtn, cpusetFollowDxvkBtn;
+    private Button jitL1SecpuBtn, jitL1OnceBtn, jitL1EarlyBtn, jitL1ProbeBtn, jitPauseBtn, jitGpr32Btn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn, slBatchBtn, xaNoYieldBtn, xaMixerLowBtn, cpusetFollowBtn, cpusetFollowLittleBtn, cpusetFollowDxvkBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -1014,6 +1015,8 @@ public class Launcher extends Activity {
         if (jitL1OnceBtn != null) jitL1OnceBtn.setText(getString(R.string.setting_jit_l1_once, getString(jitL1Once ? R.string.opt_on : R.string.opt_off)));
         boolean jitL1Early = p.getBoolean(PREF_JIT_L1_EARLY, false);
         if (jitL1EarlyBtn != null) jitL1EarlyBtn.setText(getString(R.string.setting_jit_l1_early, getString(jitL1Early ? R.string.opt_on : R.string.opt_off)));
+        boolean jitL1Probe = p.getBoolean(PREF_JIT_L1_PROBE, false);
+        if (jitL1ProbeBtn != null) jitL1ProbeBtn.setText(getString(R.string.setting_jit_l1_probe, getString(jitL1Probe ? R.string.opt_on : R.string.opt_off)));
         boolean jitGpr32 = p.getBoolean(PREF_JIT_GPR32, false);
         if (jitGpr32Btn != null) jitGpr32Btn.setText(getString(R.string.setting_jit_gpr32, getString(jitGpr32 ? R.string.opt_on : R.string.opt_off)));
         boolean jitPause = p.getBoolean(PREF_JIT_PAUSE, true);
@@ -3648,6 +3651,7 @@ public class Launcher extends Activity {
           .append(" jitL1Secpu=").append(p.getBoolean(PREF_JIT_L1_SECPU, true))
           .append(" jitL1Once=").append(p.getBoolean(PREF_JIT_L1_ONCE, true))
           .append(" jitL1Early=").append(p.getBoolean(PREF_JIT_L1_EARLY, false))
+          .append(" jitL1Probe=").append(p.getBoolean(PREF_JIT_L1_PROBE, false))
           .append(" jitGpr32=").append(p.getBoolean(PREF_JIT_GPR32, false))
           .append(" jitPause=").append(p.getBoolean(PREF_JIT_PAUSE, true))
           .append(" jitFlags=").append(p.getBoolean(PREF_JIT_FLAGS, true))
@@ -5909,6 +5913,10 @@ public class Launcher extends Activity {
         jitL1SecpuBtn = makeOptInButton(PREF_JIT_L1_SECPU);
         jitL1OnceBtn = makeOptInButton(PREF_JIT_L1_ONCE);
         jitL1EarlyBtn = makeOptInButton(PREF_JIT_L1_EARLY, false);
+        // 10119: L1 miss probe (HP_JIT_L1_PROBE=1), diagnostic only,
+        // default OFF: counts conflict/empty/recent-victim misses in
+        // [sys] l1p=, never on a hit.
+        jitL1ProbeBtn = makeOptInButton(PREF_JIT_L1_PROBE, false);
         jitGpr32Btn = makeOptInButton(PREF_JIT_GPR32, false);
         jitPauseBtn = makeOptInButton(PREF_JIT_PAUSE);
         jitFlagsBtn = makeOptInButton(PREF_JIT_FLAGS);
@@ -6854,6 +6862,7 @@ public class Launcher extends Activity {
         addSettingRow(moreBox, jitL1SecpuBtn, R.string.caption_jit_l1_secpu);
         addSettingRow(moreBox, jitL1OnceBtn, R.string.caption_jit_l1_once);
         addSettingRow(moreBox, jitL1EarlyBtn, R.string.caption_jit_l1_early);
+        addSettingRow(moreBox, jitL1ProbeBtn, R.string.caption_jit_l1_probe);
         addSettingRow(moreBox, jitGpr32Btn, R.string.caption_jit_gpr32);
         addSettingRow(moreBox, jitPauseBtn, R.string.caption_jit_pause);
         addSettingRow(moreBox, jitFlagsBtn, R.string.caption_jit_flags);
@@ -8423,6 +8432,7 @@ public class Launcher extends Activity {
             i.putExtra("jit_l1_secpu", p.getBoolean(PREF_JIT_L1_SECPU, true));
             i.putExtra("jit_l1_once", p.getBoolean(PREF_JIT_L1_ONCE, true));
             i.putExtra("jit_l1_early", p.getBoolean(PREF_JIT_L1_EARLY, false));
+            i.putExtra("jit_l1_probe", p.getBoolean(PREF_JIT_L1_PROBE, false));
             i.putExtra("jit_gpr32", p.getBoolean(PREF_JIT_GPR32, false));
             i.putExtra("jit_pause", p.getBoolean(PREF_JIT_PAUSE, true));
             i.putExtra("jit_flags", p.getBoolean(PREF_JIT_FLAGS, true));

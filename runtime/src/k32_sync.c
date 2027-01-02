@@ -702,6 +702,27 @@ static inline int cs_stats_sample(uint64_t me)
     return (atomic_fetch_add_explicit(&g_cs_n[(me >> 2) & 255u][0], 1,
                                       memory_order_relaxed) & 7u) == 0;
 }
+/* 10119 [cs-stats] leave sampling (stats on only): same per-thread
+ * 1/8 scheme as cs_stats_sample, own counter so the `entries`
+ * estimate is untouched. Slot: [0]=leave counter, [1]=guest tid
+ * low 32 bits, [2]=host ktid (read once when the slot changes
+ * owner). 256 slots x 64 B, same shape as g_cs_n. */
+static _Atomic uint32_t g_cs_lv[256][16];
+static inline int cs_leave_sample(uint64_t me)
+{
+    uint32_t s = (uint32_t)((me >> 2) & 255u);
+    uint32_t c = atomic_fetch_add_explicit(&g_cs_lv[s][0], 1,
+                                           memory_order_relaxed);
+    if (atomic_load_explicit(&g_cs_lv[s][1], memory_order_relaxed) != (uint32_t)me ||
+        !atomic_load_explicit(&g_cs_lv[s][2], memory_order_relaxed)) {
+        atomic_store_explicit(&g_cs_lv[s][2],
+                              (uint32_t)syscall(SYS_gettid),
+                              memory_order_relaxed);
+        atomic_store_explicit(&g_cs_lv[s][1], (uint32_t)me,
+                              memory_order_relaxed);
+    }
+    return (c & 7u) == 0;
+}
 /* Monotonic ns for contended-wait timing (stats path only). */
 static inline uint64_t lock_now_ns(void)
 {
@@ -814,6 +835,8 @@ typedef struct {
     _Atomic uint64_t wait_ns;     /* contended spin+futex wait total */
     _Atomic uint64_t futex_ns;    /* slept subset of wait_ns */
     _Atomic uint64_t try_fail;    /* TryEnter calls that failed */
+    _Atomic uint64_t wakes;       /* 10119 leave wakes (state was 2) */
+    _Atomic uint64_t leaves;      /* 10119 Leave calls, sampled 1/8 (x8) */
 } cs_lock_t;
 _Static_assert(sizeof(cs_lock_t) == 128, "cs_lock_t: hot line + stats line");
 static pthread_mutex_t g_cs_init_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -955,8 +978,11 @@ static inline void cs_leave(cs_lock_t *m)
     }
     m->rec = 0;
     atomic_store_explicit(&m->owner, 0, memory_order_relaxed);
-    if (__builtin_expect(atomic_exchange_explicit(&m->state, 0, memory_order_release) == 2, 0))
+    if (__builtin_expect(atomic_exchange_explicit(&m->state, 0, memory_order_release) == 2, 0)) {
+        if (cs_stats_on_fast())
+            atomic_fetch_add_explicit(&m->wakes, 1, memory_order_relaxed);
         cs_leave_wake(m);
+    }
 }
 static void InitializeCriticalSection_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RETV(); }
 static void InitializeCriticalSectionAndSpinCount_(CPU *c) { memset(AP(0), 0, 40); cs_lock_of(A(0)); RET(1); }
@@ -978,6 +1004,10 @@ void w64_cs_enter_fast(uint64_t cs, uint64_t me)
 void w64_cs_leave_fast(uint64_t cs)
 {
     cs_lock_t *m = cs_lock_of(cs);
+    if (cs_stats_on_fast()) {
+        if (cs_leave_sample(w64_thread_id()))
+            atomic_fetch_add_explicit(&m->leaves, 8, memory_order_relaxed);
+    }
     uint32_t r = m->rec;
     wr32(cs + 0xC, r > 0 ? r - 1 : 0);
     if (r <= 1) wr64(cs + 0x10, 0);
@@ -1052,7 +1082,71 @@ typedef struct {
 static srw_t *g_srw_reg[SRW_REG_N];
 static int g_srw_reg_n, g_srw_reg_overflow;
 _Static_assert(sizeof(srw_t) == 128, "srw_t: hot line + stats line");
-typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } cond_t;
+/* waiters: threads between taking cv->m and leaving the wait loop
+ * (SleepConditionVariableSRW_/CS_). Maintained always (relaxed RMW
+ * on the wait path only, never on the wake path when stats are
+ * off); read only by the 10119 wake probe below. */
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+    uint64_t seq;
+    _Atomic uint32_t waiters;
+} cond_t;
+/* 10119 [cs-stats] condvar wake probe (only with HP_CS_STATS=1):
+ * counts wakes and how many found a waiter registered, and on 1 in
+ * 64 wakes times lock(cv->m), signal/broadcast and unlock
+ * separately (plus the worst sample of each, to spot preemption).
+ * OFF: w64_wake_cv_fast/w64_wake_all_cv_fast take the same
+ * cs_stats_on_fast() gate as the rest of the stats and run the
+ * original three calls unchanged. */
+static _Atomic uint64_t g_cvw_calls, g_cvw_has_waiter, g_cvw_sampled;
+static _Atomic uint64_t g_cvw_ns_lock, g_cvw_ns_sig, g_cvw_ns_unlock;
+static _Atomic uint64_t g_cvw_max_lock, g_cvw_max_sig, g_cvw_max_unlock,
+                       g_cvw_max_tot;
+static inline void cvwake_max(_Atomic uint64_t *p, uint64_t v)
+{
+    uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
+    while (v > cur &&
+           !atomic_compare_exchange_weak_explicit(p, &cur, v,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+    }
+}
+static __attribute__((noinline)) void cvwake_stats_wake(cond_t *cv, int all)
+{
+    int hw = atomic_load_explicit(&cv->waiters, memory_order_relaxed) != 0;
+    uint64_t n = atomic_fetch_add_explicit(&g_cvw_calls, 1,
+                                           memory_order_relaxed);
+    if (hw)
+        atomic_fetch_add_explicit(&g_cvw_has_waiter, 1,
+                                  memory_order_relaxed);
+    if ((n & 63u) == 0) {
+        uint64_t t0 = lock_now_ns();
+        pthread_mutex_lock(&cv->m);
+        uint64_t t1 = lock_now_ns();
+        cv->seq++;
+        if (all) pthread_cond_broadcast(&cv->cv);
+        else pthread_cond_signal(&cv->cv);
+        uint64_t t2 = lock_now_ns();
+        pthread_mutex_unlock(&cv->m);
+        uint64_t t3 = lock_now_ns();
+        uint64_t dl = t1 - t0, ds = t2 - t1, du = t3 - t2;
+        atomic_fetch_add_explicit(&g_cvw_sampled, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cvw_ns_lock, dl, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cvw_ns_sig, ds, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cvw_ns_unlock, du, memory_order_relaxed);
+        cvwake_max(&g_cvw_max_lock, dl);
+        cvwake_max(&g_cvw_max_sig, ds);
+        cvwake_max(&g_cvw_max_unlock, du);
+        cvwake_max(&g_cvw_max_tot, t3 - t0);
+        return;
+    }
+    pthread_mutex_lock(&cv->m);
+    cv->seq++;
+    if (all) pthread_cond_broadcast(&cv->cv);
+    else pthread_cond_signal(&cv->cv);
+    pthread_mutex_unlock(&cv->m);
+}
 static pthread_mutex_t g_lazy_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* 10116 (secao 28b): same split as cs_lock_of (28a). The inline
@@ -1335,15 +1429,17 @@ static void TryAcquireSRWLockShared_(CPU *c)
 void w64_cs_srw_stats_log(void)
 {
     if (!cs_stats_on()) return;
-    static uint64_t prev_cs[8], prev_srw[7], prev_t;
+    static uint64_t prev_cs[10], prev_srw[7], prev_t;
     uint64_t now = lock_now_ns();
     uint64_t win_ms = prev_t ? (now - prev_t) / 1000000ull : 0;
     prev_t = now;
 
     uint64_t cs_ent = 0, cs_rec = 0, cs_cont = 0, cs_spin = 0;
     uint64_t cs_futex = 0, cs_try = 0, cs_wait = 0, cs_fwait = 0;
+    uint64_t cs_lv = 0, cs_wk = 0;
     uint64_t top_wait[3] = { 0 }, top_addr[3] = { 0 };
     uint64_t top_ent[3] = { 0 }, top_cont[3] = { 0 };
+    uint64_t top_lv[3] = { 0 }, top_wk[3] = { 0 };
     pthread_mutex_lock(&g_cs_init_mu);
     int ncs = g_cs_reg_n;
     for (int i = 0; i < ncs; i++) {
@@ -1351,6 +1447,8 @@ void w64_cs_srw_stats_log(void)
         uint64_t ent = atomic_load_explicit(&m->entries, memory_order_relaxed);
         uint64_t cont = atomic_load_explicit(&m->contended, memory_order_relaxed);
         uint64_t wait = atomic_load_explicit(&m->wait_ns, memory_order_relaxed);
+        uint64_t lv = atomic_load_explicit(&m->leaves, memory_order_relaxed);
+        uint64_t wk = atomic_load_explicit(&m->wakes, memory_order_relaxed);
         cs_ent += ent;
         cs_rec += m->recursive;
         cs_cont += cont;
@@ -1359,6 +1457,8 @@ void w64_cs_srw_stats_log(void)
         cs_try += atomic_load_explicit(&m->try_fail, memory_order_relaxed);
         cs_wait += wait;
         cs_fwait += atomic_load_explicit(&m->futex_ns, memory_order_relaxed);
+        cs_lv += lv;
+        cs_wk += wk;
         for (int k = 0; k < 3; k++)
             if (wait > top_wait[k]) {
                 for (int j = 2; j > k; j--) {
@@ -1366,11 +1466,15 @@ void w64_cs_srw_stats_log(void)
                     top_addr[j] = top_addr[j - 1];
                     top_ent[j] = top_ent[j - 1];
                     top_cont[j] = top_cont[j - 1];
+                    top_lv[j] = top_lv[j - 1];
+                    top_wk[j] = top_wk[j - 1];
                 }
                 top_wait[k] = wait;
                 top_addr[k] = m->guest_cs;
                 top_ent[k] = ent;
                 top_cont[k] = cont;
+                top_lv[k] = lv;
+                top_wk[k] = wk;
                 break;
             }
     }
@@ -1413,16 +1517,17 @@ void w64_cs_srw_stats_log(void)
     }
     pthread_mutex_unlock(&g_lazy_mu);
 
-    uint64_t cur_cs[8] = { cs_ent, cs_rec, cs_cont, cs_spin,
-                           cs_futex, cs_try, cs_wait, cs_fwait };
+    uint64_t cur_cs[10] = { cs_ent, cs_rec, cs_cont, cs_spin,
+                            cs_futex, cs_try, cs_wait, cs_fwait,
+                            cs_lv, cs_wk };
     uint64_t srw_ent = srw_ex + srw_es;
     uint64_t cur_srw[7] = { srw_ent, srw_cont, srw_spin, srw_futex,
                             srw_try, srw_wait, srw_fwait };
     /* Deleted CS locks take their counters with them, so a
      * total can shrink between dumps; clamp deltas at 0
      * instead of printing a wrapped huge number. */
-    uint64_t d_cs[8], d_srw[7];
-    for (int i = 0; i < 8; i++) {
+    uint64_t d_cs[10], d_srw[7];
+    for (int i = 0; i < 10; i++) {
         d_cs[i] = cur_cs[i] >= prev_cs[i] ? cur_cs[i] - prev_cs[i] : 0;
         prev_cs[i] = cur_cs[i];
     }
@@ -1445,6 +1550,46 @@ void w64_cs_srw_stats_log(void)
             (unsigned long long)d_cs[2], (unsigned long long)d_cs[3],
             (unsigned long long)d_cs[4], (unsigned long long)d_cs[5],
             (double)d_cs[6] / 1e6, (double)d_cs[7] / 1e6);
+    w64_log("[cs-stats] d_lv leaves=%llu wakes=%llu (leaves sampled 1/8 x8, wakes exact; top locks by wait, cumulative: 0x%llx lv=%llu wk=%llu, 0x%llx lv=%llu wk=%llu, 0x%llx lv=%llu wk=%llu)",
+            (unsigned long long)d_cs[8], (unsigned long long)d_cs[9],
+            (unsigned long long)top_addr[0], (unsigned long long)top_lv[0],
+            (unsigned long long)top_wk[0],
+            (unsigned long long)top_addr[1], (unsigned long long)top_lv[1],
+            (unsigned long long)top_wk[1],
+            (unsigned long long)top_addr[2], (unsigned long long)top_lv[2],
+            (unsigned long long)top_wk[2]);
+    {
+        /* 10119: top 4 tids by Leave calls in this window. The
+         * slot counter is exact (every Leave increments it; only
+         * the per-lock m->leaves estimate is 1/8 x8) and is
+         * exchanged to 0 on each dump. */
+        uint32_t lv_top[4] = { 0 }, lv_tid[4] = { 0 }, lv_kt[4] = { 0 };
+        for (int s = 0; s < 256; s++) {
+            uint32_t n = atomic_exchange_explicit(&g_cs_lv[s][0], 0,
+                                                  memory_order_relaxed);
+            if (!n)
+                continue;
+            uint32_t gt = atomic_load_explicit(&g_cs_lv[s][1], memory_order_relaxed);
+            uint32_t kt = atomic_load_explicit(&g_cs_lv[s][2], memory_order_relaxed);
+            for (int k = 0; k < 4; k++)
+                if (n > lv_top[k]) {
+                    for (int j = 3; j > k; j--) {
+                        lv_top[j] = lv_top[j - 1];
+                        lv_tid[j] = lv_tid[j - 1];
+                        lv_kt[j] = lv_kt[j - 1];
+                    }
+                    lv_top[k] = n;
+                    lv_tid[k] = gt;
+                    lv_kt[k] = kt;
+                    break;
+                }
+        }
+        w64_log("[cs-stats] lvtop gtid=0x%x ktid=%u leaves=%llu, gtid=0x%x ktid=%u leaves=%llu, gtid=0x%x ktid=%u leaves=%llu, gtid=0x%x ktid=%u leaves=%llu",
+                lv_tid[0], lv_kt[0], (unsigned long long)lv_top[0],
+                lv_tid[1], lv_kt[1], (unsigned long long)lv_top[1],
+                lv_tid[2], lv_kt[2], (unsigned long long)lv_top[2],
+                lv_tid[3], lv_kt[3], (unsigned long long)lv_top[3]);
+    }
     w64_log("[cs-stats] srw locks=%d(+%d) entries_x=%llu entries_s=%llu contended=%llu (%.2f%% of entries) spin_acq=%llu futex=%llu try_fail=%llu wait_ms=%.1f futex_ms=%.1f avg_wait_us=%llu",
             nsrw, g_srw_reg_overflow,
             (unsigned long long)srw_ex, (unsigned long long)srw_es,
@@ -1473,6 +1618,39 @@ void w64_cs_srw_stats_log(void)
             (unsigned long long)stop_cont[1], (double)stop_wait[1] / 1e6,
             (unsigned long long)stop_addr[2], (unsigned long long)stop_ent[2],
             (unsigned long long)stop_cont[2], (double)stop_wait[2] / 1e6);
+    {
+        /* 10119 condvar wake probe: per-window counters (exchanged
+         * to 0 each dump). calls/has_waiter exact; the ns split is
+         * 1 in 64 wakes, max is the worst single sample. */
+        uint64_t calls = atomic_exchange_explicit(&g_cvw_calls, 0,
+                                                  memory_order_relaxed);
+        uint64_t hw = atomic_exchange_explicit(&g_cvw_has_waiter, 0,
+                                               memory_order_relaxed);
+        uint64_t sn = atomic_exchange_explicit(&g_cvw_sampled, 0,
+                                               memory_order_relaxed);
+        uint64_t nl = atomic_exchange_explicit(&g_cvw_ns_lock, 0,
+                                               memory_order_relaxed);
+        uint64_t ns = atomic_exchange_explicit(&g_cvw_ns_sig, 0,
+                                               memory_order_relaxed);
+        uint64_t nu = atomic_exchange_explicit(&g_cvw_ns_unlock, 0,
+                                               memory_order_relaxed);
+        uint64_t ml = atomic_exchange_explicit(&g_cvw_max_lock, 0,
+                                               memory_order_relaxed);
+        uint64_t ms = atomic_exchange_explicit(&g_cvw_max_sig, 0,
+                                               memory_order_relaxed);
+        uint64_t mu = atomic_exchange_explicit(&g_cvw_max_unlock, 0,
+                                               memory_order_relaxed);
+        uint64_t mt = atomic_exchange_explicit(&g_cvw_max_tot, 0,
+                                               memory_order_relaxed);
+        w64_log("[cs-stats] d_cv wake=%llu has_waiter=%llu sampled=%llu avg_ns lock=%llu sig=%llu unlock=%llu max_ns lock=%llu sig=%llu unlock=%llu tot=%llu",
+                (unsigned long long)calls, (unsigned long long)hw,
+                (unsigned long long)sn,
+                (unsigned long long)(sn ? nl / sn : 0),
+                (unsigned long long)(sn ? ns / sn : 0),
+                (unsigned long long)(sn ? nu / sn : 0),
+                (unsigned long long)ml, (unsigned long long)ms,
+                (unsigned long long)mu, (unsigned long long)mt);
+    }
 }
 
 static int timed_wait(pthread_cond_t *cv, pthread_mutex_t *m, uint32_t ms)
@@ -1493,10 +1671,12 @@ static void SleepConditionVariableSRW_(CPU *c)
     srw_t *s = srw_of(A(1));
     uint32_t ms = AU(2), shared = AU(3) & 1;
     pthread_mutex_lock(&cv->m);
+    atomic_fetch_add_explicit(&cv->waiters, 1, memory_order_relaxed);
     uint64_t seq = cv->seq;
     if (shared) srw_unlock_s(s); else srw_unlock_x(s);
     int to = 0;
     while (cv->seq == seq && !to) to = timed_wait(&cv->cv, &cv->m, ms) == ETIMEDOUT;
+    atomic_fetch_sub_explicit(&cv->waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&cv->m);
     if (shared) srw_lock_s(s); else srw_lock_x(s);
     wm_end(HP_WM_CONDVAR, wm_t0);
@@ -1506,11 +1686,19 @@ static void SleepConditionVariableSRW_(CPU *c)
 void w64_wake_cv_fast(uint64_t p)
 {
     cond_t *cv = cond_of(p);
+    if (__builtin_expect(cs_stats_on_fast(), 0)) {
+        cvwake_stats_wake(cv, 0);
+        return;
+    }
     pthread_mutex_lock(&cv->m); cv->seq++; pthread_cond_signal(&cv->cv); pthread_mutex_unlock(&cv->m);
 }
 void w64_wake_all_cv_fast(uint64_t p)
 {
     cond_t *cv = cond_of(p);
+    if (__builtin_expect(cs_stats_on_fast(), 0)) {
+        cvwake_stats_wake(cv, 1);
+        return;
+    }
     pthread_mutex_lock(&cv->m); cv->seq++; pthread_cond_broadcast(&cv->cv); pthread_mutex_unlock(&cv->m);
 }
 static void WakeConditionVariable_(CPU *c)
@@ -1536,12 +1724,14 @@ static void SleepConditionVariableCS_(CPU *c)
     uint64_t me = w64_thread_id();
     uint32_t rec = m->rec ? m->rec : 1;
     pthread_mutex_lock(&cv->m);
+    atomic_fetch_add_explicit(&cv->waiters, 1, memory_order_relaxed);
     uint64_t seq = cv->seq;
     wr32(cs + 0xC, 0); wr64(cs + 0x10, 0);
     m->rec = 1;
     cs_leave(m);
     int to = 0;
     while (cv->seq == seq && !to) to = timed_wait(&cv->cv, &cv->m, ms) == ETIMEDOUT;
+    atomic_fetch_sub_explicit(&cv->waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&cv->m);
     cs_enter(m, me);
     m->rec = rec;

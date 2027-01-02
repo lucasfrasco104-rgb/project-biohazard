@@ -98,6 +98,7 @@
     <string name="setting_jit_l1_secpu">L1 do JIT no SeCpu (experimental): %1$s</string>
     <string name="setting_jit_l1_once">L1 do JIT uma vez por chamada (experimental): %1$s</string>
     <string name="setting_jit_l1_early">L1 do JIT: carregar a entrada cedo (A/B): %1$s</string>
+    <string name="setting_jit_l1_probe">Sonda de miss do L1 do JIT (só log): %1$s</string>
     <string name="setting_jit_gpr32">JIT com ALU de 32 bits nativo (recompila o cache na 1ª vez): %1$s</string>
     <string name="setting_jit_pause">PAUSE sem barreira (recompila o cache na 1ª vez): %1$s</string>
     <string name="setting_jit_flags">Flags vivas no JIT (recompila o cache na 1ª vez): %1$s</string>
@@ -460,6 +461,7 @@
     <string name="caption_jit_l1_secpu">Guarda o atalho de despacho do JIT no núcleo da CPU em vez da memória da thread. Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Se o jogo ficar mais lento, desligue.</string>
     <string name="caption_jit_l1_once">Procura o atalho do JIT uma vez por chamada em vez de toda hora. Ligado por padrão; dá pra desligar; vale no próximo início do jogo.</string>
     <string name="caption_jit_l1_early">Experimento A/B do despacho do JIT: carrega a entrada do atalho mais cedo para a carga se sobrepor ao resto. Desligado por padrão; ligue só para comparar. Vale no próximo início do jogo.</string>
+    <string name="caption_jit_l1_probe">Só diagnóstico, desligado por padrão. Ligado, o lookup de chamadas do JIT conta só no caminho de miss quantos misses do L1 foram conflito (slot ocupado por outra chave), slot vazio ou chave que esta thread despejou recentemente, e imprime isso no [sys] como l1p=. Acerto não é tocado; sem mudança de FPS esperada. Vale no próximo início do jogo.</string>
     <string name="caption_jit_gpr32">Rebaixa as instruções ALU de 32 bits para instruções ARM de 32 bits nativas (add w / sub w / and w) em vez de 64 bits mais máscara; a escrita de 32 bits continua zerando os 32 bits de cima. Experimento A/B, desligado por padrão. Muda o código do JIT, então o cache é recompilado na primeira sessão depois de ligar; meça a partir da segunda. Vale no próximo início do jogo.</string>
     <string name="caption_jit_pause">O PAUSE da CPU deixa de emitir uma barreira de memória. Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>
     <string name="caption_jit_flags">Deixa o JIT apagar mais instruções inúteis (flags mortas). Ligado por padrão; dá pra desligar; vale no próximo início do jogo. Na primeira sessão ligado o JIT recompila o cache, então não meça FPS nela; meça da segunda em diante.</string>

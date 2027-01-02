@@ -539,6 +539,7 @@ typedef struct {
     char sym[48];
     char mod[48];
     int cat;
+    int fam; /* HP_GS_FAM_* when cat == HP_GS2_LIBC_OTHER, -1 otherwise */
     uint64_t n, n_main;
 } gs_host_ent_t;
 /* 29a: dladdr names only exported symbols; the hot static helpers in
@@ -1143,6 +1144,16 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     snprintf(ents[nents].mod, sizeof ents[nents].mod, "%s",
                              mod);
                     ents[nents].cat = cat;
+                    /* Family tag for the libc_other lump (hosttop line
+                     * only). tbl==1 is runtime/other modules, never
+                     * libc_other. Unknown symbol (libc+0x...) is only
+                     * named "off"; the LR side table below says who
+                     * called it. */
+                    ents[nents].fam =
+                        (tbl == 0 && cat == HP_GS2_LIBC_OTHER)
+                            ? hp_gs_other_family(
+                                  have ? dli.dli_sname : NULL, mod)
+                            : -1;
                     ents[nents].n = n;
                     ents[nents].n_main = nm;
                     nents++;
@@ -1155,7 +1166,7 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
          * guessed into wait). Counted in classified so they do
          * not also appear as libc_unresolved. */
         typedef struct {
-            uint64_t nr, n_wait, n_other, n_main;
+            uint64_t nr, n_wait, n_other, n_main, n_other_main;
         } gs_syscall_ent_t;
         gs_syscall_ent_t sys_ents[GS_SYSCALL_SLOTS];
         uint32_t nsys = 0;
@@ -1184,12 +1195,15 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                 sys_ents[nsys].n_wait = 0;
                 sys_ents[nsys].n_other = 0;
                 sys_ents[nsys].n_main = 0;
+                sys_ents[nsys].n_other_main = 0;
                 nsys++;
             }
             if (wait)
                 sys_ents[i].n_wait += n;
-            else
+            else {
                 sys_ents[i].n_other += n;
+                sys_ents[i].n_other_main += nm;
+            }
             sys_ents[i].n_main += nm;
         }
         uint64_t unresolved = bucket[HP_GS_LIBC] > classified
@@ -1285,16 +1299,29 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
             for (int k = 0; k < 12 && shown[k] >= 0; k++) {
                 gs_host_ent_t *e = &ents[shown[k]];
                 double est_ms = (double)e->n * (double)g_period_ms;
-                w64_log("[guest-sample] hosttop%02d cat=%s n=%llu "
-                        "pct=%.2f main_n=%llu sym=%s mod=%s "
-                        "est_thread_ms=%.0f est_ms_per_frame=%.3f "
-                        "(est: 1 sample ~ %dms of 1 thread)",
-                        k + 1, cat_names[e->cat],
-                        (unsigned long long)e->n, e->n * inv,
-                        (unsigned long long)e->n_main, e->sym, e->mod,
-                        est_ms,
-                        frames ? est_ms / (double)frames : 0.0,
-                        g_period_ms);
+                if (e->fam >= 0)
+                    w64_log("[guest-sample] hosttop%02d cat=%s fam=%s "
+                            "n=%llu pct=%.2f main_n=%llu sym=%s mod=%s "
+                            "est_thread_ms=%.0f est_ms_per_frame=%.3f "
+                            "(est: 1 sample ~ %dms of 1 thread)",
+                            k + 1, cat_names[e->cat],
+                            hp_gs_fam_name(e->fam),
+                            (unsigned long long)e->n, e->n * inv,
+                            (unsigned long long)e->n_main, e->sym, e->mod,
+                            est_ms,
+                            frames ? est_ms / (double)frames : 0.0,
+                            g_period_ms);
+                else
+                    w64_log("[guest-sample] hosttop%02d cat=%s n=%llu "
+                            "pct=%.2f main_n=%llu sym=%s mod=%s "
+                            "est_thread_ms=%.0f est_ms_per_frame=%.3f "
+                            "(est: 1 sample ~ %dms of 1 thread)",
+                            k + 1, cat_names[e->cat],
+                            (unsigned long long)e->n, e->n * inv,
+                            (unsigned long long)e->n_main, e->sym, e->mod,
+                            est_ms,
+                            frames ? est_ms / (double)frames : 0.0,
+                            g_period_ms);
                 if (k < HP_GS_MAP_HOSTTOP) {
                     hp_gs_map_hosttop_t *h = &map.hosttop[map.nhosttop++];
                     snprintf(h->sym, sizeof h->sym, "%s", e->sym);
@@ -1305,6 +1332,48 @@ static uint64_t gs_dump(gs_table_t *t, unsigned long frames, uint64_t dt_ns,
                     h->pct = e->n * inv;
                     h->est_thread_ms = est_ms;
                 }
+            }
+            /* libcfam: whole cat_libc_other of the window by family
+             * (all merged entries, not only the top-12 above), plus
+             * the generic syscall() stub non-wait samples that live
+             * in the same category. The stub futex wake (nr=98) is
+             * shown apart so the families sum to cat_libc_other
+             * minus the stub part; nothing here changes a category. */
+            {
+                uint64_t fam_n[HP_GS_FAM_N] = { 0 };
+                uint64_t fam_main[HP_GS_FAM_N] = { 0 };
+                for (uint32_t i = 0; i < merged; i++) {
+                    if (ents[i].cat != HP_GS2_LIBC_OTHER || ents[i].fam < 0)
+                        continue;
+                    fam_n[ents[i].fam] += ents[i].n;
+                    fam_main[ents[i].fam] += ents[i].n_main;
+                }
+                uint64_t stub_other = 0, stub_other_main = 0;
+                for (uint32_t i = 0; i < nsys; i++) {
+                    stub_other += sys_ents[i].n_other;
+                    stub_other_main += sys_ents[i].n_other_main;
+                }
+                w64_log("[guest-sample] libcfam futex=%llu pthread=%llu "
+                        "mem=%llu sys=%llu loader=%llu off=%llu "
+                        "stub_other=%llu | pct futex=%.2f pthread=%.2f "
+                        "mem=%.2f sys=%.2f loader=%.2f off=%.2f "
+                        "stub=%.2f | main_n off=%llu stub=%llu",
+                        (unsigned long long)fam_n[HP_GS_FAM_FUTEX],
+                        (unsigned long long)fam_n[HP_GS_FAM_PTHREAD],
+                        (unsigned long long)fam_n[HP_GS_FAM_MEM],
+                        (unsigned long long)fam_n[HP_GS_FAM_SYS],
+                        (unsigned long long)fam_n[HP_GS_FAM_LOADER],
+                        (unsigned long long)fam_n[HP_GS_FAM_OFF],
+                        (unsigned long long)stub_other,
+                        fam_n[HP_GS_FAM_FUTEX] * inv,
+                        fam_n[HP_GS_FAM_PTHREAD] * inv,
+                        fam_n[HP_GS_FAM_MEM] * inv,
+                        fam_n[HP_GS_FAM_SYS] * inv,
+                        fam_n[HP_GS_FAM_LOADER] * inv,
+                        fam_n[HP_GS_FAM_OFF] * inv,
+                        stub_other * inv,
+                        (unsigned long long)fam_main[HP_GS_FAM_OFF],
+                        (unsigned long long)stub_other_main);
             }
         }
         /* Per-syscall-number lines (top 8 by stub samples). */

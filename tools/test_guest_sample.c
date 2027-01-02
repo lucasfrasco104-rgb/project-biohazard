@@ -334,6 +334,37 @@ static void test_syscall_stub(void)
     assert(hp_gs_futex_op_class(13 | 128) == HP_GS_FUTEX_OP_PI);
     assert(hp_gs_futex_op_class(2) == HP_GS_FUTEX_OP_OTHER); /* FD */
     assert(hp_gs_futex_op_class(0xdead) == HP_GS_FUTEX_OP_OTHER);
+    /* libc_other family tag (hosttop line only; categories untouched). */
+    assert(hp_gs_other_family("__futex_wake_ex", "libc.so") ==
+           HP_GS_FAM_FUTEX);
+    assert(hp_gs_other_family("pthread_mutex_unlock", "libc.so") ==
+           HP_GS_FAM_PTHREAD);
+    assert(hp_gs_other_family("pthread_cond_broadcast", "libc.so") ==
+           HP_GS_FAM_PTHREAD);
+    assert(hp_gs_other_family("pthread_mutex_trylock", "libc.so") ==
+           HP_GS_FAM_PTHREAD);
+    assert(hp_gs_other_family("sem_post", "libc.so") == HP_GS_FAM_PTHREAD);
+    assert(hp_gs_other_family("reallocarray", "libc.so") == HP_GS_FAM_MEM);
+    assert(hp_gs_other_family("strlcpy", "libc.so") == HP_GS_FAM_MEM);
+    assert(hp_gs_other_family("bzero", "libc.so") == HP_GS_FAM_MEM);
+    assert(hp_gs_other_family("_ZdlPv", "libc++_shared.so") ==
+           HP_GS_FAM_MEM);
+    assert(hp_gs_other_family("syscall", "libc.so") == HP_GS_FAM_SYS);
+    assert(hp_gs_other_family("__ioctl", "libc.so") == HP_GS_FAM_SYS);
+    assert(hp_gs_other_family("gettid", "libc.so") == HP_GS_FAM_SYS);
+    /* linker64 offsets are loader no matter what the name says. */
+    assert(hp_gs_other_family("dlopen", "linker64") == HP_GS_FAM_LOADER);
+    assert(hp_gs_other_family("futex_wake", "linker64") ==
+           HP_GS_FAM_LOADER);
+    /* Unknown symbol (libc+0xec14c) is never guessed into a family. */
+    assert(hp_gs_other_family(NULL, "libc.so") == HP_GS_FAM_OFF);
+    assert(hp_gs_other_family("", "libc.so") == HP_GS_FAM_OFF);
+    assert(hp_gs_other_family("clock_gettime", "libc.so") == HP_GS_FAM_OFF);
+    assert(hp_gs_other_family("sigsetjmp", "libc.so") == HP_GS_FAM_OFF);
+    assert(hp_gs_other_family("pread", "libc.so") == HP_GS_FAM_OFF);
+    assert(!strcmp(hp_gs_fam_name(HP_GS_FAM_FUTEX), "futex"));
+    assert(!strcmp(hp_gs_fam_name(HP_GS_FAM_OFF), "off"));
+    assert(!strcmp(hp_gs_fam_name(99), "off"));
     printf("syscall_stub ok\n");
 }
 

@@ -98,6 +98,7 @@
     <string name="setting_jit_l1_secpu">JIT L1 存于 SeCpu（实验性）: %1$s</string>
     <string name="setting_jit_l1_once">每次调用只查一次 JIT L1（实验性）: %1$s</string>
     <string name="setting_jit_l1_early">JIT L1：提前读取条目（A/B）: %1$s</string>
+    <string name="setting_jit_l1_probe">JIT L1 未命中探针（仅日志）：%1$s</string>
     <string name="setting_jit_gpr32">JIT 原生 32 位运算（首次会重新编译缓存）: %1$s</string>
     <string name="setting_jit_pause">PAUSE 不带屏障（首次会重编译缓存）: %1$s</string>
     <string name="setting_jit_flags">JIT 活跃标志优化（首次会重编译缓存）: %1$s</string>
@@ -460,6 +461,7 @@
     <string name="caption_jit_l1_secpu">把 JIT 分派快捷指针放在 CPU 核内而不是线程内存里。默认开启，可关闭；下次启动游戏时生效。如果游戏变慢，请关闭。</string>
     <string name="caption_jit_l1_once">每次调用只查找一次 JIT 快捷指针，而不是每次都查。默认开启，可关闭；下次启动游戏时生效。</string>
     <string name="caption_jit_l1_early">JIT 调用查找的 A/B 实验：提前读取快捷条目，让读取与其余步骤重叠。默认关闭；仅用于对比测试。下次启动游戏时生效。</string>
+    <string name="caption_jit_l1_probe">仅用于诊断，默认关闭。开启后，JIT 调用查找只在未命中路径上统计 L1 未命中中有多少是冲突（槽位被其他键占用）、空槽位或本线程最近淘汰的键，并在 [sys] 行中以 l1p= 输出。命中路径不受影响；预计不会改变 FPS。下次启动游戏时生效。</string>
     <string name="caption_jit_gpr32">把 32 位 ALU 指令降为原生 32 位 ARM 指令（add w / sub w / and w），而不是 64 位再加掩码；32 位写入仍会把高 32 位清零。A/B 实验，默认关闭。会改变 JIT 代码，因此开启后的第一次运行会重新编译缓存；请从第二次运行开始测。下次启动游戏时生效。</string>
     <string name="caption_jit_pause">CPU 的 PAUSE 不再发出内存屏障。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>
     <string name="caption_jit_flags">让 JIT 去掉更多无用指令（死标志）。默认开启，可关闭；下次启动游戏时生效。开启后的第一次会话 JIT 会重新编译缓存，所以不要在那次会话测 FPS；从第二次会话开始测。</string>

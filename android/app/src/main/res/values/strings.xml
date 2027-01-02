@@ -98,6 +98,7 @@
     <string name="setting_jit_l1_secpu">JIT L1 in SeCpu (experimental): %1$s</string>
     <string name="setting_jit_l1_once">JIT L1 once per call (experimental): %1$s</string>
     <string name="setting_jit_l1_early">JIT L1: early entry load (A/B): %1$s</string>
+    <string name="setting_jit_l1_probe">JIT L1 miss probe (log only): %1$s</string>
     <string name="setting_jit_gpr32">JIT 32-bit GPR lowering (recompiles the cache on first run): %1$s</string>
     <string name="setting_jit_pause">PAUSE without barrier (recompiles cache on first use): %1$s</string>
     <string name="setting_jit_flags">Live flags in the JIT (recompiles cache on first use): %1$s</string>
@@ -460,6 +461,7 @@
     <string name="caption_jit_l1_secpu">Keeps the JIT dispatch shortcut in the CPU core instead of the thread memory. On by default; can be turned off; applies on next game start. If the game gets slower, turn it off.</string>
     <string name="caption_jit_l1_once">Looks up the JIT shortcut once per call instead of every time. On by default; can be turned off; applies on next game start.</string>
     <string name="caption_jit_l1_early">A/B experiment for the JIT call lookup: loads the shortcut entry earlier so the load overlaps the bookkeeping. Off by default; turn on only to compare. Applies on next game start.</string>
+    <string name="caption_jit_l1_probe">Diagnostic only, off by default. With this on, the JIT call lookup counts on its miss path only how many L1 misses were a conflict (slot held another key), an empty slot, or a key this thread evicted recently, and prints them in the [sys] line as l1p=. A hit is not touched; no FPS change expected. Applies on next game start.</string>
     <string name="caption_jit_gpr32">Lowers 32-bit ALU instructions to native 32-bit ARM instructions (add w / sub w / and w) instead of 64-bit plus a mask; a 32-bit write still zero-extends to 64 bits. A/B experiment, off by default. Changes the JIT code, so the cache is recompiled on the first run after turning it on; measure from the second run on. Applies on next game start.</string>
     <string name="caption_jit_pause">The CPU PAUSE stops emitting a memory barrier. On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>
     <string name="caption_jit_flags">Lets the JIT drop more useless instructions (dead flags). On by default; can be turned off; applies on next game start. In the first session with it on the JIT recompiles its cache, so do not measure FPS in that session; measure from the second session on.</string>

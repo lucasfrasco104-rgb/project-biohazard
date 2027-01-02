@@ -545,6 +545,83 @@ static inline int hp_gs_classify_symbol(int module_kind, const char *sym)
     return HP_GS2_LIBC_OTHER;
 }
 
+/* 10119 (Zezé): split of the cat_libc_other lump by family, for the
+ * hosttop lines ONLY. The v2 category totals above are untouched
+ * (log contract): every LIBC_OTHER sample keeps its category and
+ * just gets a family tag on the hosttop line ("cat=libc_other fam=futex").
+ * Log 10118 showed the lump is ~10% of all samples and the hosttop
+ * only named ~0.5 ms/f of it (pread, sigsetjmp, linker offsets):
+ * the rest is libc+0xec14c, an unexported libc PC that only the
+ * sample's LR (who called it) can attribute. Families, in order:
+ *  - futex:  futex_wake/broadcast/requeue/pi (never the wait ops,
+ *            those are WAIT before reaching here);
+ *  - pthread: any other pthread_/sem_/cnd_ name (create, join,
+ *            cond_signal/broadcast, mutex_unlock, trylock, keys...);
+ *  - mem:    reallocarray, str and mem prefixed names, bzero, bcopy,
+ *            C++ new/delete (operator new/delete stay WORK above
+ *            when they match);
+ *  - sys:    syscall()/prctl/ioctl/fcntl/close/gettid/open/dup
+ *            and friends, the short kernel crossings;
+ *  - loader: linker64/libdl names;
+ *  - off:    everything else, including a symbol unknown by name
+ *            (libc+0x offsets, unresolved) -- not guessed. */
+enum {
+    HP_GS_FAM_FUTEX = 0,
+    HP_GS_FAM_PTHREAD = 1,
+    HP_GS_FAM_MEM = 2,
+    HP_GS_FAM_SYS = 3,
+    HP_GS_FAM_LOADER = 4,
+    HP_GS_FAM_OFF = 5,
+    HP_GS_FAM_N = 6
+};
+static inline const char *hp_gs_fam_name(int fam)
+{
+    switch (fam) {
+    case HP_GS_FAM_FUTEX: return "futex";
+    case HP_GS_FAM_PTHREAD: return "pthread";
+    case HP_GS_FAM_MEM: return "mem";
+    case HP_GS_FAM_SYS: return "sys";
+    case HP_GS_FAM_LOADER: return "loader";
+    default: return "off";
+    }
+}
+/* sym is the raw dladdr name (NULL/unknown -> off), mod the module
+ * basename ("libc.so", "libc++_shared.so", "linker64"...). Only called
+ * for samples already classified HP_GS2_LIBC_OTHER. */
+static inline int hp_gs_other_family(const char *sym, const char *mod)
+{
+    if (mod && (strstr(mod, "linker") || strstr(mod, "libdl")))
+        return HP_GS_FAM_LOADER;
+    if (!sym || !*sym)
+        return HP_GS_FAM_OFF;
+    const char *s = sym;
+    while (*s == '_')
+        s++;
+    if (strstr(s, "futex"))
+        return HP_GS_FAM_FUTEX;
+    if (hp_gs_sym_prefix(s, "pthread_") || hp_gs_sym_prefix(s, "sem_") ||
+        hp_gs_sym_prefix(s, "cnd_"))
+        return HP_GS_FAM_PTHREAD;
+    static const char *const mem_prefixes[] = {
+        "mem", "str", "bzero", "bcopy", "reallocarray", "aligned_alloc",
+        "posix_memalign", "memalign", "operator new", "operator delete",
+    };
+    for (size_t i = 0; i < sizeof mem_prefixes / sizeof mem_prefixes[0]; i++)
+        if (hp_gs_sym_prefix(s, mem_prefixes[i]))
+            return HP_GS_FAM_MEM;
+    if (hp_gs_sym_prefix(sym, "_Zn") || hp_gs_sym_prefix(sym, "_Zd"))
+        return HP_GS_FAM_MEM; /* libc++ operator new/delete, other forms */
+    static const char *const sys_prefixes[] = {
+        "syscall", "prctl", "ioctl", "fcntl", "close", "open", "dup",
+        "gettid", "setsockopt", "getsockopt", "eventfd",
+        "pipe", "socket", "mmap", "munmap", "mprotect",
+    };
+    for (size_t i = 0; i < sizeof sys_prefixes / sizeof sys_prefixes[0]; i++)
+        if (hp_gs_sym_prefix(s, sys_prefixes[i]))
+            return HP_GS_FAM_SYS;
+    return HP_GS_FAM_OFF;
+}
+
 /* Parse utime/stime (fields 14/15, clock ticks) from a
  * /proc/<pid>/stat or /proc/self/task/<tid>/stat line. comm may
  * contain spaces and parentheses, so parsing starts after the
