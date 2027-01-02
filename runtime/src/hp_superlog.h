@@ -175,6 +175,14 @@ extern _Atomic uint64_t g_hp_sl_com[HP_SL_COM_N];
 extern _Atomic uint64_t g_hp_sl_hle_slot[HP_SL_HLE_SLOTS];
 extern _Atomic uint64_t g_hp_sl_hle_slot_sampled_n[HP_SL_HLE_SLOTS];
 extern _Atomic uint64_t g_hp_sl_hle_slot_sampled_ns[HP_SL_HLE_SLOTS];
+/* 10120 (secao 42): slow-branch-only per-slot counters, fed only when
+ * cat == HP_SL_B_HLE_SLOW (sentinel import via dispatch()/sync). The
+ * totals above mix fast and slow, so the slow imports had no name in
+ * the log. Touched only on slow sentinel calls (~663/frame in the
+ * heavy scene); nothing on the fast path. */
+extern _Atomic uint64_t g_hp_sl_hleslow_slot[HP_SL_HLE_SLOTS];
+extern _Atomic uint64_t g_hp_sl_hleslow_slot_sampled_n[HP_SL_HLE_SLOTS];
+extern _Atomic uint64_t g_hp_sl_hleslow_slot_sampled_ns[HP_SL_HLE_SLOTS];
 /* Bytes moved by the HLE fast memcpy/memmove/memset path only
  * (slow-path copies are not counted; the dump labels the scope). */
 extern _Atomic uint64_t g_hp_sl_fast_mem_bytes;
@@ -287,6 +295,13 @@ static __attribute__((noinline, cold, unused)) void hp_sl_boundary_note(int cat,
 {
     if (cat < 0 || cat >= HP_SL_B_N)
         return;
+    /* 10120 (secao 42): slow-only slot counter, before the batch
+     * branch so it is exact with HP_SL_BATCH on or off. */
+    int slow_slot = (cat == HP_SL_B_HLE_SLOW && slot >= 0 &&
+                     slot < (int64_t)HP_SL_HLE_SLOTS);
+    if (slow_slot)
+        atomic_fetch_add_explicit(&g_hp_sl_hleslow_slot[slot], 1,
+                                  memory_order_relaxed);
     if (hp_sl_batch_on()) {
         hp_sl_boundary_note_batch(cat, slot);
     } else {
@@ -308,6 +323,14 @@ static __attribute__((noinline, cold, unused)) void hp_sl_boundary_note(int cat,
                 memory_order_relaxed);
             atomic_fetch_add_explicit(
                 &g_hp_sl_hle_slot_sampled_ns[slot], dt,
+                memory_order_relaxed);
+        }
+        if (slow_slot) {
+            atomic_fetch_add_explicit(
+                &g_hp_sl_hleslow_slot_sampled_n[slot], 1,
+                memory_order_relaxed);
+            atomic_fetch_add_explicit(
+                &g_hp_sl_hleslow_slot_sampled_ns[slot], dt,
                 memory_order_relaxed);
         }
     }

@@ -40,6 +40,10 @@ _Atomic uint64_t g_hp_sl_com[HP_SL_COM_N];
 _Atomic uint64_t g_hp_sl_hle_slot[HP_SL_HLE_SLOTS];
 _Atomic uint64_t g_hp_sl_hle_slot_sampled_n[HP_SL_HLE_SLOTS];
 _Atomic uint64_t g_hp_sl_hle_slot_sampled_ns[HP_SL_HLE_SLOTS];
+/* 10120 (secao 42): slow-only per-slot counters. */
+_Atomic uint64_t g_hp_sl_hleslow_slot[HP_SL_HLE_SLOTS];
+_Atomic uint64_t g_hp_sl_hleslow_slot_sampled_n[HP_SL_HLE_SLOTS];
+_Atomic uint64_t g_hp_sl_hleslow_slot_sampled_ns[HP_SL_HLE_SLOTS];
 _Atomic uint64_t g_hp_sl_fast_mem_bytes;
 _Atomic uint64_t g_hp_sl_event_fast[HP_SL_EV_N];
 
@@ -916,6 +920,74 @@ static void dump_window(unsigned long presents_from,
                 sampled_avg_us(top_sns[k], top_sn[k]),
                 hp_sl_per_frame((double)top_n[k], frames), est_ms,
                 hp_sl_per_frame(est_ms, frames));
+    }
+    /* 10120 (secao 42): top slow-branch imports of this window.
+     * hletop above counts fast+slow together; this only sees the
+     * HP_SL_B_HLE_SLOW calls (663/frame in the 10119 heavy scene,
+     * sampled avg ~599 us including any wait inside the call).
+     * Arrays are exchanged (window-scoped, not added to session
+     * totals) and scanned only when the window had slow calls. */
+    {
+        enum { SL_TOP = 8 };
+        uint32_t sl_slot[SL_TOP] = { 0 };
+        uint64_t sl_n[SL_TOP] = { 0 }, sl_sn[SL_TOP] = { 0 },
+                 sl_sns[SL_TOP] = { 0 };
+        int sl_any = 0;
+        if (b[HP_SL_B_HLE_SLOW] > 0) {
+            for (uint32_t s = 0; s < HP_SL_HLE_SLOTS; s++) {
+                uint64_t n = atomic_exchange_explicit(
+                    &g_hp_sl_hleslow_slot[s], 0, memory_order_relaxed);
+                uint64_t sn = atomic_exchange_explicit(
+                    &g_hp_sl_hleslow_slot_sampled_n[s], 0,
+                    memory_order_relaxed);
+                uint64_t sns = atomic_exchange_explicit(
+                    &g_hp_sl_hleslow_slot_sampled_ns[s], 0,
+                    memory_order_relaxed);
+                if (!n)
+                    continue;
+                sl_any = 1;
+                for (int k = 0; k < SL_TOP; k++) {
+                    if (n > sl_n[k]) {
+                        memmove(&sl_slot[k + 1], &sl_slot[k],
+                                (size_t)(SL_TOP - 1 - k) *
+                                    sizeof sl_slot[0]);
+                        memmove(&sl_n[k + 1], &sl_n[k],
+                                (size_t)(SL_TOP - 1 - k) *
+                                    sizeof sl_n[0]);
+                        memmove(&sl_sn[k + 1], &sl_sn[k],
+                                (size_t)(SL_TOP - 1 - k) *
+                                    sizeof sl_sn[0]);
+                        memmove(&sl_sns[k + 1], &sl_sns[k],
+                                (size_t)(SL_TOP - 1 - k) *
+                                    sizeof sl_sns[0]);
+                        sl_slot[k] = s;
+                        sl_n[k] = n;
+                        sl_sn[k] = sn;
+                        sl_sns[k] = sns;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!sl_any) {
+            w64_log("[superlog] hleslow none");
+        } else {
+            for (int k = 0; k < SL_TOP && sl_n[k]; k++) {
+                const char *name =
+                    w64_hostfn_name(HLE_SENTINEL(sl_slot[k]));
+                double est_ms = hp_sl_est_total_ms(sl_n[k], sl_sn[k],
+                                                   sl_sns[k]);
+                w64_log("[superlog] hleslow%02d name=%s n=%llu "
+                        "per_frame=%.1f sampled_n=%llu "
+                        "sampled_avg_us=%.2f est_ms_per_frame=%.3f",
+                        k + 1, name ? name : "?",
+                        (unsigned long long)sl_n[k],
+                        hp_sl_per_frame((double)sl_n[k], frames),
+                        (unsigned long long)sl_sn[k],
+                        sampled_avg_us(sl_sns[k], sl_sn[k]),
+                        hp_sl_per_frame(est_ms, frames));
+            }
+        }
     }
     /* Fast vs slow proof for the HLE-extra event/semaphore paths:
      * slow is derived (slot total - fast), never counted on the
