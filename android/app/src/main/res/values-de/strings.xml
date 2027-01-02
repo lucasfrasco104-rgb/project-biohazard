@@ -98,6 +98,7 @@
     <string name="setting_jit_l1_secpu">JIT-L1 im SeCpu (experimentell): %1$s</string>
     <string name="setting_jit_l1_once">JIT-L1 einmal pro Aufruf (experimentell): %1$s</string>
     <string name="setting_jit_l1_early">JIT-L1: frühes Laden des Eintrags (A/B): %1$s</string>
+    <string name="setting_jit_gpr32">Nativer 32-Bit-JIT (kompiliert den Cache beim ersten Mal neu): %1$s</string>
     <string name="setting_jit_pause">PAUSE ohne Barriere (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
     <string name="setting_jit_flags">Live-Flags im JIT (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
     <string name="setting_jit_tso_rmw">Zusammengeführtes TSO-RMW (Cache wird beim 1. Mal neu kompiliert): %1$s</string>
@@ -457,6 +458,7 @@
     <string name="caption_jit_l1_secpu">Hält die JIT-Dispatch-Abkürzung im CPU-Kern statt im Thread-Speicher. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. Wenn das Spiel langsamer wird, ausschalten.</string>
     <string name="caption_jit_l1_once">Sucht die JIT-Abkürzung einmal pro Aufruf statt jedes Mal. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart.</string>
     <string name="caption_jit_l1_early">A/B-Experiment für den JIT-Aufruf-Lookup: lädt den Kurzeintrag früher, damit das Laden mit der Buchführung überlappt. Standardmäßig aus; nur zum Vergleich einschalten. Gilt ab dem nächsten Spielstart.</string>
+    <string name="caption_jit_gpr32">Senkt 32-Bit-ALU-Befehle auf native 32-Bit-ARM-Befehle (add w / sub w / and w) statt 64-Bit plus Maske; ein 32-Bit-Schreibzugriff erweitert weiterhin nullbasiert auf 64 Bit. A/B-Experiment, standardmäßig aus. Ändert den JIT-Code, daher wird der Cache beim ersten Lauf nach dem Einschalten neu kompiliert; erst ab dem zweiten Lauf messen. Gilt ab dem nächsten Spielstart.</string>
     <string name="caption_jit_pause">Das CPU-PAUSE gibt keine Speicherbarriere mehr aus. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
     <string name="caption_jit_flags">Lässt den JIT mehr nutzlose Befehle (tote Flags) weglassen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>
     <string name="caption_jit_tso_rmw">Führt die zwei Ausrichtungsprüfungen jeder TSO-Speicheroperation zu einer zusammen. Standardmäßig an; kann ausgeschaltet werden; gilt ab dem nächsten Spielstart. In der ersten Sitzung damit kompiliert der JIT seinen Cache neu, also dort keine FPS messen; erst ab der zweiten Sitzung messen.</string>

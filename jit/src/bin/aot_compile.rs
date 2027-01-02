@@ -200,6 +200,7 @@ fn main() {
     let mut pause_nop = false;
     let mut flags_live = false;
     let mut tso_rmw_merge = false;
+    let mut gpr32 = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -248,6 +249,17 @@ fn main() {
                     "default" | "off" => tso_rmw_merge = false,
                     other => {
                         eprintln!("Unknown --tso-rmw value: {other} (expected default|merge)");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--gpr32" if i + 1 < args.len() => {
+                match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "on" | "1" => gpr32 = true,
+                    "default" | "off" | "0" => gpr32 = false,
+                    other => {
+                        eprintln!("Unknown --gpr32 value: {other} (expected default|on)");
                         std::process::exit(2);
                     }
                 }
@@ -304,9 +316,9 @@ fn main() {
         targets.truncate(lim);
     }
     let total = targets.len();
-    let marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge);
+    let marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge, gpr32);
     eprintln!(
-        "[re2-aot] mapped re7.exe base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} sha16={} caps={} tso={} pause={} flags={} tso_rmw={} marker={} targets={} jobs={}",
+        "[re2-aot] mapped re7.exe base=0x{:x} size=0x{:x} code=0x{:x}..0x{:x} pdata={} eh={} sha16={} caps={} tso={} pause={} flags={} tso_rmw={} gpr32={} marker={} targets={} jobs={}",
         pe.base,
         pe.size,
         pe.code_lo,
@@ -319,6 +331,7 @@ fn main() {
         if pause_nop { "nop" } else { "fence" },
         if flags_live { "live" } else { "default" },
         if tso_rmw_merge { "merge" } else { "default" },
+        if gpr32 { "on" } else { "default" },
         if marker.is_empty() { "none" } else { &marker },
         total,
         jobs
@@ -387,6 +400,7 @@ fn main() {
                             pause_nop,
                             flags_live,
                             tso_rmw_merge,
+                            gpr32,
                         ) {
                             Ok(code) => {
                                 let flags = if pe.is_eh_entry(va) { FLAG_EH } else { 0 };

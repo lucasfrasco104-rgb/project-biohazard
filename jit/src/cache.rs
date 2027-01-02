@@ -9,7 +9,7 @@ use crate::arena::{CodeTable, WxArena};
 use crate::cpu::SeNtFn64;
 use crate::lower::{
     arm_tso_mode, flags_live_enabled, host_arm64_caps, jit_deep_enabled, narrow_reload_enabled,
-    patch_relocs, pause_no_fence_enabled, tso_rmw_merge_enabled, CompiledCode,
+    gpr32_enabled, patch_relocs, pause_no_fence_enabled, tso_rmw_merge_enabled, CompiledCode,
 };
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
@@ -62,7 +62,7 @@ pub const HELPER_ABI: u32 = 1;
 /// `HP_JIT_PAUSE=nop`, `HP_JIT_FLAGS=live`) each get a distinct suffix so
 /// variants never share a cache file. `d1` already includes extended
 /// dead-flag gating, so `d1`/`d1p1` do not add `f1`.
-fn codegen_marker(deep: bool, pause_nop: bool, flags_live: bool, tso_rmw_merge: bool) -> String {
+fn codegen_marker(deep: bool, pause_nop: bool, flags_live: bool, tso_rmw_merge: bool, gpr32: bool) -> String {
     let mut s = String::new();
     if deep {
         s.push_str("d1");
@@ -76,6 +76,9 @@ fn codegen_marker(deep: bool, pause_nop: bool, flags_live: bool, tso_rmw_merge: 
     if tso_rmw_merge {
         s.push_str("m1");
     }
+    if gpr32 {
+        s.push_str("g1");
+    }
     s
 }
 fn deep_marker() -> String {
@@ -84,13 +87,14 @@ fn deep_marker() -> String {
         pause_no_fence_enabled(),
         flags_live_enabled(),
         tso_rmw_merge_enabled(),
+        gpr32_enabled(),
     )
 }
 /// Codegen marker carried in the AOT bundle filename for the opt-in gates
 /// that can be compiled into a bundle (`--pause nop` / `--flags live`).
 /// Default lowering has an empty marker, matching the existing bundle name.
-pub fn aot_codegen_marker(pause_nop: bool, flags_live: bool, tso_rmw_merge: bool) -> String {
-    codegen_marker(false, pause_nop, flags_live, tso_rmw_merge)
+pub fn aot_codegen_marker(pause_nop: bool, flags_live: bool, tso_rmw_merge: bool, gpr32: bool) -> String {
+    codegen_marker(false, pause_nop, flags_live, tso_rmw_merge, gpr32)
 }
 /// Stop persisting new functions past this size instead of growing without bound.
 /// Explicit full-precompile mode may raise it via W64_JIT_CACHE_MAX_MB
@@ -1124,7 +1128,7 @@ impl DiskCache {
         let pause_nop = pause_no_fence_enabled();
         let flags_live = flags_live_enabled();
         let tso_rmw_merge = tso_rmw_merge_enabled();
-        let aot_marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge);
+        let aot_marker = aot_codegen_marker(pause_nop, flags_live, tso_rmw_merge, gpr32_enabled());
         let aot_loaded = if deep {
             eprintln!("[jit] aot bundle skipped reason=W64_JIT_DEEP (bundle has no d1 marker)");
             0
@@ -1627,23 +1631,30 @@ mod tests {
 
     #[test]
     fn codegen_marker_variants() {
-        assert_eq!(codegen_marker(false, false, false, false), "");
-        assert_eq!(codegen_marker(true, false, false, false), "d1");
-        assert_eq!(codegen_marker(false, true, false, false), "p1");
-        assert_eq!(codegen_marker(true, true, false, false), "d1p1");
-        assert_eq!(codegen_marker(false, false, true, false), "f1");
-        assert_eq!(codegen_marker(false, true, true, false), "p1f1");
-        assert_eq!(codegen_marker(true, false, true, false), "d1");
-        assert_eq!(codegen_marker(true, true, true, false), "d1p1");
-        assert_eq!(codegen_marker(false, false, false, true), "m1");
-        assert_eq!(codegen_marker(false, true, true, true), "p1f1m1");
-        assert_eq!(codegen_marker(true, true, true, true), "d1p1m1");
-        assert_eq!(aot_codegen_marker(false, false, false), "");
-        assert_eq!(aot_codegen_marker(true, false, false), "p1");
-        assert_eq!(aot_codegen_marker(false, true, false), "f1");
-        assert_eq!(aot_codegen_marker(true, true, false), "p1f1");
-        assert_eq!(aot_codegen_marker(false, false, true), "m1");
-        assert_eq!(aot_codegen_marker(true, true, true), "p1f1m1");
+        assert_eq!(codegen_marker(false, false, false, false, false), "");
+        assert_eq!(codegen_marker(true, false, false, false, false), "d1");
+        assert_eq!(codegen_marker(false, true, false, false, false), "p1");
+        assert_eq!(codegen_marker(true, true, false, false, false), "d1p1");
+        assert_eq!(codegen_marker(false, false, true, false, false), "f1");
+        assert_eq!(codegen_marker(false, true, true, false, false), "p1f1");
+        assert_eq!(codegen_marker(true, false, true, false, false), "d1");
+        assert_eq!(codegen_marker(true, true, true, false, false), "d1p1");
+        assert_eq!(codegen_marker(false, false, false, true, false), "m1");
+        assert_eq!(codegen_marker(false, true, true, true, false), "p1f1m1");
+        assert_eq!(codegen_marker(true, true, true, true, false), "d1p1m1");
+        assert_eq!(aot_codegen_marker(false, false, false, false), "");
+        assert_eq!(aot_codegen_marker(true, false, false, false), "p1");
+        assert_eq!(aot_codegen_marker(false, true, false, false), "f1");
+        assert_eq!(aot_codegen_marker(true, true, false, false), "p1f1");
+        assert_eq!(aot_codegen_marker(false, false, true, false), "m1");
+        assert_eq!(aot_codegen_marker(true, true, true, false), "p1f1m1");
+        assert_eq!(codegen_marker(false, false, false, true, true), "m1g1");
+        assert_eq!(codegen_marker(false, true, true, true, true), "p1f1m1g1");
+        assert_eq!(codegen_marker(true, true, true, true, true), "d1p1m1g1");
+        assert_eq!(codegen_marker(false, false, false, false, true), "g1");
+        assert_eq!(aot_codegen_marker(false, false, false, true), "g1");
+        assert_eq!(aot_codegen_marker(true, true, true, true), "p1f1m1g1");
+        assert_eq!(aot_codegen_marker(false, false, false, false), "");
     }
     fn write_manual_cache_hdr(
         path: &Path,

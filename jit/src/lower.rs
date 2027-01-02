@@ -10,7 +10,8 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
     AbiParam, AtomicRmwOp, Block, ExternalName, GlobalValue, GlobalValueData, InstBuilder,
-    MachMemFlags, Signature, UserExternalName, UserFuncName, Value,
+    InstructionData, MachMemFlags, Opcode, Signature, UserExternalName, UserFuncName, Value,
+    ValueDef,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -124,6 +125,31 @@ pub fn tso_rmw_merge_enabled() -> bool {
         if on {
             eprintln!(
                 "[jit] TSO RMW alignment merge ON (HP_JIT_TSO_RMW=merge; single align check per non-LOCK memory RMW)"
+            );
+        }
+        on
+    })
+}
+
+/// Opt-in `HP_JIT_GPR32=1` (default off): lowers 32-bit integer ALU ops
+/// (ADD/ADC/SUB/SBB/INC/DEC/NEG/NOT/AND/OR/XOR/SHL/SHR/SAR) in native I32
+/// (`add w`, `sub w`, ...) instead of I64 followed by `and #0xffffffff`
+/// around every op, and skips the zero-extension mask when the value is
+/// already known zero-extended (result of `uextend I32->I64`, a 32-bit load
+/// or an unsigned 32-bit constant). `self.regs` stays I64: a 32-bit write
+/// still zero-extends (`uextend(I64, op I32)`), which is the x86-64 rule.
+/// 8/16-bit ops, ah/al and 64-bit reads are unchanged; all flag results
+/// (ZF/SF/PF/CF/OF/AF) are identical to the x86-64 32-bit semantics.
+pub(crate) fn gpr32_opt_in(v: Option<&str>) -> bool {
+    matches!(v, Some(s) if s.trim() == "1")
+}
+pub fn gpr32_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = gpr32_opt_in(std::env::var("HP_JIT_GPR32").ok().as_deref());
+        if on {
+            eprintln!(
+                "[jit] 32-bit GPR lowering ON (HP_JIT_GPR32=1; 32-bit ALU in native I32, zero-extend on write)"
             );
         }
         on
@@ -1241,6 +1267,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) pause_no_fence: bool,
     pub(crate) flags_live_gating: bool,
     pub(crate) tso_rmw_merge: bool,
+    /// HP_JIT_GPR32: native I32 lowering for 32-bit ALU ops.
+    pub(crate) gpr32: bool,
     pub(crate) arm_tso_mode: u32,
     /// TSO `atomic_load`s emitted by `mem_load_ex` for this function; the
     /// expected LDAR count for the mode-4 LDAR->LDAPR rewrite.
@@ -1442,7 +1470,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         } else {
             match width {
                 8 => full,
-                4 => self.b.ins().band_imm(full, 0xffff_ffff),
+                4 => {
+                    if self.gpr32 && self.zext32_known(full) {
+                        full
+                    } else {
+                        self.b.ins().band_imm(full, 0xffff_ffff)
+                    }
+                }
                 2 => self.b.ins().band_imm(full, 0xffff),
                 1 => self.b.ins().band_imm(full, 0xff),
                 _ => unreachable!(),
@@ -1472,7 +1506,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             match width {
                 8 => val,
                 // x86-64 rule: 32-bit writes zero-extend to 64 bits!
-                4 => self.b.ins().band_imm(val, 0xffff_ffff),
+                4 => {
+                    if self.gpr32 && self.zext32_known(val) {
+                        val
+                    } else {
+                        self.b.ins().band_imm(val, 0xffff_ffff)
+                    }
+                }
                 2 => {
                     let old = self.b.use_var(self.regs[idx]);
                     let cleared = self.b.ins().band_imm(old, !0xffffi64);
@@ -1537,6 +1577,42 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             addr = self.b.ins().iadd(addr, gs);
         }
         addr
+    }
+
+    /// HP_JIT_GPR32: 32-bit LEA (`lea r32, [...]`). x86-64 computes the
+    /// effective address and truncates to 32 bits (zero-extending the upper
+    /// half). Computing base + index*scale + disp in native I32 gives the
+    /// same low 32 bits and the uextend marks the result as zero-extended,
+    /// so the write needs no `and #0xffffffff`. RIP-relative and GS-prefixed
+    /// forms stay on the 64-bit path.
+    fn effective_addr_w32(&mut self, ins: &Instruction) -> Value {
+        let base = ins.memory_base();
+        let mut acc: Option<Value> = None;
+        if base != Register::None {
+            let bv = self.read_gpr(base);
+            acc = Some(self.b.ins().ireduce(types::I32, bv));
+        }
+        let idx = ins.memory_index();
+        if idx != Register::None {
+            let iv = self.read_gpr(idx);
+            let mut iv32 = self.b.ins().ireduce(types::I32, iv);
+            let scale = ins.memory_index_scale();
+            if scale > 1 {
+                let sh = scale.trailing_zeros() as i64;
+                iv32 = self.b.ins().ishl_imm(iv32, sh);
+            }
+            acc = Some(match acc {
+                Some(a) => self.b.ins().iadd(a, iv32),
+                None => iv32,
+            });
+        }
+        let disp = ins.memory_displacement64() as i64;
+        let acc32 = match acc {
+            Some(v) if disp != 0 => self.b.ins().iadd_imm(v, disp),
+            Some(v) => v,
+            None => self.b.ins().iconst(types::I32, disp),
+        };
+        self.b.ins().uextend(types::I64, acc32)
     }
 
     #[inline]
@@ -1901,11 +1977,82 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn mask_width(&mut self, v: Value, width: u32) -> Value {
         match width {
             8 => v,
-            4 => self.b.ins().band_imm(v, 0xffff_ffff),
+            4 => {
+                if self.gpr32 && self.zext32_known(v) {
+                    v
+                } else {
+                    self.b.ins().band_imm(v, 0xffff_ffff)
+                }
+            }
             2 => self.b.ins().band_imm(v, 0xffff),
             1 => self.b.ins().band_imm(v, 0xff),
             _ => v,
         }
+    }
+
+    /// HP_JIT_GPR32: true when the I64 value `v` is proven to have its top
+    /// 32 bits zero, so a 32-bit `band_imm 0xffff_ffff` mask is a no-op.
+    /// Conservative: only inspects the direct SSA definition chain; block
+    /// params and anything unrecognized return false and keep the mask.
+    pub(crate) fn zext32_known(&self, v: Value) -> bool {
+        if !self.gpr32 {
+            return false;
+        }
+        self.zext32_known_depth(v, 0)
+    }
+
+    fn zext32_known_depth(&self, v: Value, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let dfg = &self.b.func.dfg;
+        if dfg.value_type(v) != types::I64 {
+            return false;
+        }
+        match dfg.value_def(v) {
+            ValueDef::Result(inst, 0) => match &dfg.insts[inst] {
+                // Result of a 32-bit op zero-extended back to the GPR width.
+                InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
+                    dfg.value_type(*arg) == types::I32
+                }
+                // Unsigned 32-bit constant (iconst I64 with value <= 0xffff_ffff).
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
+                    (imm.bits() as u64) <= 0xffff_ffff
+                }
+                InstructionData::Binary { opcode: Opcode::Band, args } => {
+                    self.small_const_or_zext(args[0], depth) || self.small_const_or_zext(args[1], depth)
+                }
+                InstructionData::Binary { opcode: Opcode::Bor | Opcode::Bxor, args } => {
+                    self.zext32_known_depth(args[0], depth + 1)
+                        && self.zext32_known_depth(args[1], depth + 1)
+                }
+                InstructionData::Binary { opcode: Opcode::Ushr, args } => {
+                    self.zext32_known_depth(args[0], depth + 1)
+                }
+                InstructionData::Ternary { opcode: Opcode::Select, args } => {
+                    self.zext32_known_depth(args[1], depth + 1)
+                        && self.zext32_known_depth(args[2], depth + 1)
+                }
+                _ => false,
+            },
+            ValueDef::Union(a, _) => self.zext32_known_depth(a, depth + 1),
+            ValueDef::Param(_, _) | ValueDef::Result(_, _) => false,
+        }
+    }
+
+    /// Operand of `band`: true when it is an unsigned 32-bit constant or an
+    /// already zero-extended value (both make the band result <= 0xffff_ffff).
+    fn small_const_or_zext(&self, v: Value, depth: u32) -> bool {
+        let dfg = &self.b.func.dfg;
+        if dfg.value_type(v) != types::I64 {
+            return false;
+        }
+        if let ValueDef::Result(inst, 0) = dfg.value_def(v) {
+            if let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = &dfg.insts[inst] {
+                return (imm.bits() as u64) <= 0xffff_ffff;
+            }
+        }
+        self.zext32_known_depth(v, depth + 1)
     }
 
     fn sign_extend_from(&mut self, v: Value, from_bytes: u32) -> Value {
@@ -2241,6 +2388,52 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             4 => (types::I32, self.b.ins().ireduce(types::I32, v)),
             8 => (types::I64, v),
             _ => unreachable!("unsupported width {w}"),
+        }
+    }
+
+    /// HP_JIT_GPR32: 32-bit ADD in native I32 (`add w`) instead of I64 +
+    /// `and #0xffffffff`. Returns a zero-extended I64 (x86-64 32-bit write
+    /// rule), so the existing flag helpers (I64 over zext values) still apply.
+    fn add_native(&mut self, a: Value, b: Value, w: u32) -> Value {
+        if self.gpr32 && w == 4 {
+            let a32 = self.b.ins().ireduce(types::I32, a);
+            let b32 = self.b.ins().ireduce(types::I32, b);
+            let r32 = self.b.ins().iadd(a32, b32);
+            self.b.ins().uextend(types::I64, r32)
+        } else {
+            self.b.ins().iadd(a, b)
+        }
+    }
+
+    /// HP_JIT_GPR32: 32-bit SUB/CMP in native I32.
+    fn sub_native(&mut self, a: Value, b: Value, w: u32) -> Value {
+        if self.gpr32 && w == 4 {
+            let a32 = self.b.ins().ireduce(types::I32, a);
+            let b32 = self.b.ins().ireduce(types::I32, b);
+            let r32 = self.b.ins().isub(a32, b32);
+            self.b.ins().uextend(types::I64, r32)
+        } else {
+            self.b.ins().isub(a, b)
+        }
+    }
+
+    /// HP_JIT_GPR32: 32-bit AND/OR/XOR/TEST in native I32 (kind 0/1/2).
+    fn logic_native(&mut self, a: Value, b: Value, w: u32, kind: u8) -> Value {
+        if self.gpr32 && w == 4 {
+            let a32 = self.b.ins().ireduce(types::I32, a);
+            let b32 = self.b.ins().ireduce(types::I32, b);
+            let r32 = match kind {
+                0 => self.b.ins().band(a32, b32),
+                1 => self.b.ins().bor(a32, b32),
+                _ => self.b.ins().bxor(a32, b32),
+            };
+            self.b.ins().uextend(types::I64, r32)
+        } else {
+            match kind {
+                0 => self.b.ins().band(a, b),
+                1 => self.b.ins().bor(a, b),
+                _ => self.b.ins().bxor(a, b),
+            }
         }
     }
 
@@ -2736,7 +2929,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Lea => {
                 let dw = self.op_size(ins, 0);
-                let a = self.effective_addr(ins);
+                let a = if self.gpr32
+                    && dw == 4
+                    && ins.memory_base() != Register::RIP
+                    && ins.segment_prefix() != Register::GS
+                {
+                    self.effective_addr_w32(ins)
+                } else {
+                    self.effective_addr(ins)
+                };
                 self.write_op(ins, 0, a, dw);
                 return Ok(false);
             }
@@ -2876,7 +3077,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().iadd(a, b);
+                let r = self.add_native(a, b, w);
                 self.write_op(ins, 0, r, w);
                 self.set_add_flags(a, b, r, w, true);
                 return Ok(false);
@@ -2889,8 +3090,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let b = self.mask_width(b_raw, w);
                 let cin8 = self.b.use_var(self.cf);
                 let cin = self.b.ins().uextend(types::I64, cin8);
-                let ab = self.b.ins().iadd(a, b);
-                let r = self.b.ins().iadd(ab, cin);
+                let r = if self.gpr32 && w == 4 {
+                    let a32 = self.b.ins().ireduce(types::I32, a);
+                    let b32 = self.b.ins().ireduce(types::I32, b);
+                    let c32 = self.b.ins().ireduce(types::I32, cin);
+                    let ab32 = self.b.ins().iadd(a32, b32);
+                    let r32 = self.b.ins().iadd(ab32, c32);
+                    self.b.ins().uextend(types::I64, r32)
+                } else {
+                    let ab = self.b.ins().iadd(a, b);
+                    self.b.ins().iadd(ab, cin)
+                };
                 self.write_op(ins, 0, r, w);
                 self.set_add_flags(a, b, r, w, false);
                 if self.flag_live(RflagsBits::CF) {
@@ -2920,7 +3130,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().isub(a, b);
+                let r = self.sub_native(a, b, w);
                 self.write_op(ins, 0, r, w);
                 self.set_sub_flags(a, b, r, w, true);
                 return Ok(false);
@@ -2933,8 +3143,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let b = self.mask_width(b_raw, w);
                 let bin8 = self.b.use_var(self.cf);
                 let bin = self.b.ins().uextend(types::I64, bin8);
-                let ab = self.b.ins().isub(a, b);
-                let r = self.b.ins().isub(ab, bin);
+                let r = if self.gpr32 && w == 4 {
+                    let a32 = self.b.ins().ireduce(types::I32, a);
+                    let b32 = self.b.ins().ireduce(types::I32, b);
+                    let c32 = self.b.ins().ireduce(types::I32, bin);
+                    let ab32 = self.b.ins().isub(a32, b32);
+                    let r32 = self.b.ins().isub(ab32, c32);
+                    self.b.ins().uextend(types::I64, r32)
+                } else {
+                    let ab = self.b.ins().isub(a, b);
+                    self.b.ins().isub(ab, bin)
+                };
                 self.write_op(ins, 0, r, w);
                 self.set_sub_flags(a, b, r, w, false);
                 if self.flag_live(RflagsBits::CF) {
@@ -2951,7 +3170,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let w = self.op_size(ins, 0);
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().isub(a, b);
+                let r = self.sub_native(a, b, w);
                 self.set_sub_flags(a, b, r, w, true);
                 return Ok(false);
             }
@@ -2971,7 +3190,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let one = self.b.ins().iconst(types::I64, 1);
-                let r = self.b.ins().iadd(a, one);
+                let r = self.add_native(a, one, w);
                 self.write_op(ins, 0, r, w);
                 self.set_add_flags(a, one, r, w, false);
                 return Ok(false);
@@ -2992,7 +3211,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let one = self.b.ins().iconst(types::I64, 1);
-                let r = self.b.ins().isub(a, one);
+                let r = self.sub_native(a, one, w);
                 self.write_op(ins, 0, r, w);
                 self.set_sub_flags(a, one, r, w, false);
                 return Ok(false);
@@ -3007,7 +3226,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let zero = self.b.ins().iconst(types::I64, 0);
-                let r = self.b.ins().isub(zero, a);
+                let r = self.sub_native(zero, a, w);
                 self.write_op(ins, 0, r, w);
                 self.set_sub_flags(zero, a, r, w, true);
                 return Ok(false);
@@ -3020,7 +3239,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     return Ok(false);
                 }
                 let a = self.read_op(ins, 0, w);
-                let r = self.b.ins().bnot(a);
+                let r = if self.gpr32 && w == 4 {
+                    let a32 = self.b.ins().ireduce(types::I32, a);
+                    let r32 = self.b.ins().bnot(a32);
+                    self.b.ins().uextend(types::I64, r32)
+                } else {
+                    self.b.ins().bnot(a)
+                };
                 self.write_op(ins, 0, r, w);
                 return Ok(false);
             }
@@ -3040,7 +3265,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().band(a, b);
+                let r = self.logic_native(a, b, w, 0);
                 self.write_op(ins, 0, r, w);
                 self.set_logic_flags(r, w);
                 return Ok(false);
@@ -3061,7 +3286,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().bor(a, b);
+                let r = self.logic_native(a, b, w, 1);
                 self.write_op(ins, 0, r, w);
                 self.set_logic_flags(r, w);
                 return Ok(false);
@@ -3082,7 +3307,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().bxor(a, b);
+                let r = self.logic_native(a, b, w, 2);
                 self.write_op(ins, 0, r, w);
                 self.set_logic_flags(r, w);
                 return Ok(false);
@@ -3091,7 +3316,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let w = self.op_size(ins, 0);
                 let a = self.read_op(ins, 0, w);
                 let b = self.read_op(ins, 1, w);
-                let r = self.b.ins().band(a, b);
+                let r = self.logic_native(a, b, w, 0);
                 self.set_logic_flags(r, w);
                 return Ok(false);
             }
@@ -3120,9 +3345,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     } else {
                         (self.read_op(ins, 1, w), self.read_op(ins, 2, w))
                     };
-                    let sa = self.sign_extend_from(a, w);
-                    let sb = self.sign_extend_from(b, w);
-                    let r = self.b.ins().imul(sa, sb);
+                    let r = if self.gpr32 && w == 4 {
+                        // Low 32 bits of the signed product: native `mul w`.
+                        let a32 = self.b.ins().ireduce(types::I32, a);
+                        let b32 = self.b.ins().ireduce(types::I32, b);
+                        let r32 = self.b.ins().imul(a32, b32);
+                        self.b.ins().uextend(types::I64, r32)
+                    } else {
+                        let sa = self.sign_extend_from(a, w);
+                        let sb = self.sign_extend_from(b, w);
+                        self.b.ins().imul(sa, sb)
+                    };
                     self.write_op(ins, 0, r, w);
                 }
                 return Ok(false);
@@ -3173,7 +3406,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let cnt_raw = self.read_op(ins, 1, 1);
                 let mask = if w == 8 { 63i64 } else { 31i64 };
                 let cnt = self.b.ins().band_imm(cnt_raw, mask);
-                let res = match m {
+                let g32 = self.gpr32 && w == 4;
+                let res = if g32 && matches!(m, Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar) {
+                    // HP_JIT_GPR32: native I32 shift (`lsl w`/`lsr w`/`asr w`),
+                    // zero-extended for the GPR/flags (x86-64 32-bit rule).
+                    let a32 = self.b.ins().ireduce(types::I32, a);
+                    let c32 = self.b.ins().ireduce(types::I32, cnt);
+                    let r32 = match m {
+                        Mnemonic::Shl | Mnemonic::Sal => self.b.ins().ishl(a32, c32),
+                        Mnemonic::Shr => self.b.ins().ushr(a32, c32),
+                        _ => self.b.ins().sshr(a32, c32),
+                    };
+                    self.b.ins().uextend(types::I64, r32)
+                } else {
+                match m {
                     Mnemonic::Shl | Mnemonic::Sal => self.b.ins().ishl(a, cnt),
                     Mnemonic::Shr => self.b.ins().ushr(a, cnt),
                     Mnemonic::Sar => {
@@ -3223,6 +3469,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                     },
                     _ => unreachable!(),
+                }
                 };
                 self.write_op(ins, 0, res, w);
                 if matches!(m, Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar) {
@@ -3256,17 +3503,36 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         if let Some(oc) = old_cf {
                             let c_val = match m {
                                 Mnemonic::Shl | Mnemonic::Sal => {
-                                    let bits = self.b.ins().iconst(types::I64, (w * 8) as i64);
-                                    let sh = self.b.ins().isub(bits, cnt);
-                                    let t = self.b.ins().ushr(a, sh);
-                                    let b1 = self.b.ins().band_imm(t, 1);
-                                    self.b.ins().ireduce(types::I8, b1)
+                                    if g32 {
+                                        let a32 = self.b.ins().ireduce(types::I32, a);
+                                        let c32 = self.b.ins().ireduce(types::I32, cnt);
+                                        let bits = self.b.ins().iconst(types::I32, 32);
+                                        let sh = self.b.ins().isub(bits, c32);
+                                        let t = self.b.ins().ushr(a32, sh);
+                                        let b1 = self.b.ins().band_imm(t, 1);
+                                        self.b.ins().ireduce(types::I8, b1)
+                                    } else {
+                                        let bits = self.b.ins().iconst(types::I64, (w * 8) as i64);
+                                        let sh = self.b.ins().isub(bits, cnt);
+                                        let t = self.b.ins().ushr(a, sh);
+                                        let b1 = self.b.ins().band_imm(t, 1);
+                                        self.b.ins().ireduce(types::I8, b1)
+                                    }
                                 }
                                 _ => {
-                                    let sh = self.b.ins().iadd_imm(cnt, -1);
-                                    let t = self.b.ins().ushr(a, sh);
-                                    let b1 = self.b.ins().band_imm(t, 1);
-                                    self.b.ins().ireduce(types::I8, b1)
+                                    if g32 {
+                                        let a32 = self.b.ins().ireduce(types::I32, a);
+                                        let c32 = self.b.ins().ireduce(types::I32, cnt);
+                                        let sh = self.b.ins().iadd_imm(c32, -1);
+                                        let t = self.b.ins().ushr(a32, sh);
+                                        let b1 = self.b.ins().band_imm(t, 1);
+                                        self.b.ins().ireduce(types::I8, b1)
+                                    } else {
+                                        let sh = self.b.ins().iadd_imm(cnt, -1);
+                                        let t = self.b.ins().ushr(a, sh);
+                                        let b1 = self.b.ins().band_imm(t, 1);
+                                        self.b.ins().ireduce(types::I8, b1)
+                                    }
                                 }
                             };
                             let cf = self.b.ins().select(nz, c_val, oc);
@@ -4379,6 +4645,7 @@ pub fn compile_function_for_isa_with_opts(
         pause_no_fence,
         jit_deep_enabled() || flags_live_enabled(),
         tso_rmw_merge_enabled(),
+        gpr32_enabled(),
     )
 }
 
@@ -4403,6 +4670,7 @@ pub fn compile_function_for_isa_with_opts_ex(
         pause_no_fence,
         flags_live_gating,
         false,
+        false,
     )
 }
 
@@ -4419,6 +4687,7 @@ pub fn compile_function_for_isa_with_opts_all(
     pause_no_fence: bool,
     flags_live_gating: bool,
     tso_rmw_merge: bool,
+    gpr32: bool,
 ) -> Result<CompiledCode, String> {
     // Modes 3 and 4 order every non-RSP/non-RO access, so the sync/spin
     // profile that modes 1-2 need to pick out ordered accesses is unused.
@@ -4511,6 +4780,7 @@ pub fn compile_function_for_isa_with_opts_all(
             pause_no_fence,
             flags_live_gating,
             tso_rmw_merge,
+            gpr32,
             arm_tso_mode: tso_mode,
             tso_atomic_loads: 0,
             is_sync_func,
@@ -6090,15 +6360,15 @@ mod tests {
         let isa = make_arm64_isa(false);
         let (br_before, merged_before) = tso_align_stats();
         let off3 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 3, false, false, false,
+            &decoded, 0, true, isa.as_ref(), 3, false, false, false, false,
         )
         .unwrap();
         let on3 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 3, false, false, true,
+            &decoded, 0, true, isa.as_ref(), 3, false, false, true, false,
         )
         .unwrap();
         let on4 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 4, false, false, true,
+            &decoded, 0, true, isa.as_ref(), 4, false, false, true, false,
         )
         .unwrap();
         let (br_after, merged_after) = tso_align_stats();
@@ -6191,15 +6461,15 @@ mod tests {
         let isa = make_arm64_isa(false);
         let (br_before, merged_before) = tso_align_stats();
         let off3 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 3, false, false, false,
+            &decoded, 0, true, isa.as_ref(), 3, false, false, false, false,
         )
         .unwrap();
         let on3 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 3, false, false, true,
+            &decoded, 0, true, isa.as_ref(), 3, false, false, true, false,
         )
         .unwrap();
         let on4 = compile_function_for_isa_with_opts_all(
-            &decoded, 0, true, isa.as_ref(), 4, false, false, true,
+            &decoded, 0, true, isa.as_ref(), 4, false, false, true, false,
         )
         .unwrap();
         let (br_after, merged_after) = tso_align_stats();
@@ -6250,5 +6520,309 @@ mod tests {
                 assert_eq!(run(&on4, 0x8000_0000_0000_0010, offset), exp, "mode4 mismatch off={offset}");
             }
         }
+    }
+
+    // ---- HP_JIT_GPR32: 32-bit ALU in native I32 ----
+
+    /// Compile a snippet for the host with an explicit GPR32 policy.
+    fn compile_snippet_host_gpr32(code: &[u8], gpr32: bool) -> (WxArena, SeNtFn64) {
+        let decoded = decode_snippet(code);
+        let compiled = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, host_isa(), 0, false, false, false, gpr32,
+        )
+        .expect("host compile failed");
+        let mut patched = compiled.bytes;
+        patch_relocs(&mut patched, &compiled.relocs).expect("patch_relocs failed");
+        let arena = WxArena::new();
+        let ptr = arena.emit_live(&patched).expect("emit_live failed");
+        let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
+        (arena, func)
+    }
+
+    #[test]
+    fn gpr32_opt_in_parser_and_codegen() {
+        assert!(!gpr32_opt_in(None));
+        assert!(!gpr32_opt_in(Some("")));
+        assert!(!gpr32_opt_in(Some("0")));
+        assert!(!gpr32_opt_in(Some("2")));
+        assert!(!gpr32_opt_in(Some("on")));
+        assert!(gpr32_opt_in(Some("1")));
+        assert!(gpr32_opt_in(Some(" 1 ")));
+
+        // add eax, ebx (01 D8); sub eax, ecx (29 C8); add eax, 5 (83 C0 05);
+        // xor eax, edx (31 D0); ret (C3). Every result feeds the next op so
+        // Cranelift DCE cannot drop any of them.
+        let code: &[u8] = &[0x01, 0xD8, 0x29, 0xC8, 0x83, 0xC0, 0x05, 0x31, 0xD0, 0xC3];
+        let decoded = decode_snippet(code);
+        let isa = make_arm64_isa(false);
+        let off = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 0, false, false, false, false,
+        )
+        .unwrap();
+        let on = compile_function_for_isa_with_opts_all(
+            &decoded, 0, true, isa.as_ref(), 0, false, false, false, true,
+        )
+        .unwrap();
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        // `and xD, xN, #0xffffffff` = 0x9240_7C00 | Rn<<5 | Rd.
+        let and32_cnt = |b: &[u8]| words(b).into_iter().filter(|&w| w & 0xFFFF_FC00 == 0x9240_7C00).count();
+        // Native 32-bit data-processing (register): sf=0, opc in {0,1,2}, bits[28:24]=01011.
+        let dp32_cnt = |b: &[u8]| words(b).into_iter().filter(|&w| w & 0x9F00_0000 == 0x0B00_0000).count();
+        assert!(
+            and32_cnt(&off.bytes) >= 4,
+            "default lowering should mask 32-bit results (got {})",
+            and32_cnt(&off.bytes)
+        );
+        assert_eq!(and32_cnt(&on.bytes), 0, "gpr32 must not emit and #0xffffffff for 32-bit ALU");
+        assert_eq!(dp32_cnt(&off.bytes), 0, "default lowering should not use native w ALU");
+        assert!(dp32_cnt(&on.bytes) >= 4, "gpr32 must use native w add/sub/and/orr/eor (got {})", dp32_cnt(&on.bytes));
+        assert!(
+            on.bytes.len() < off.bytes.len(),
+            "gpr32 must shrink code (off={} on={})",
+            off.bytes.len(),
+            on.bytes.len()
+        );
+    }
+
+    #[test]
+    fn gpr32_word_ops_match_x86_semantics() {
+        // (name, opcode wide, opcode byte, kind) — same forms as the default sweep, w=4 only.
+        let ops: [(&str, u8, u8, u8); 9] = [
+            ("add", 0x01, 0x00, 0),
+            ("adc", 0x11, 0x10, 1),
+            ("sub", 0x29, 0x28, 2),
+            ("sbb", 0x19, 0x18, 3),
+            ("cmp", 0x39, 0x38, 4),
+            ("and", 0x21, 0x20, 5),
+            ("or", 0x09, 0x08, 6),
+            ("xor", 0x31, 0x30, 7),
+            ("test", 0x85, 0x84, 8),
+        ];
+        let mut checked = 0u64;
+        let w = 4u32;
+        for (name, op_wide, _op_byte, kind) in ops {
+            let mask = ref_mask(w);
+            let mut code: Vec<u8> = vec![op_wide, 0xD8, 0xC3];
+            let (_arena, func) = compile_snippet_host_gpr32(&code, true);
+            let cins: &[u64] = if kind == 1 || kind == 3 { &[0, 1] } else { &[1] };
+            for &cin in cins {
+                for a in ref_edge_values(w) {
+                    for b in ref_edge_values(w) {
+                        let (res, want_flags) = match kind {
+                            0 => ref_add(a, b, 0, w),
+                            1 => ref_add(a, b, cin, w),
+                            2 | 4 => ref_sub(a, b, 0, w),
+                            3 => ref_sub(a, b, cin, w),
+                            5 | 8 => (a & b, ref_logic(a & b, w)),
+                            6 => (a | b, ref_logic(a | b, w)),
+                            _ => (a ^ b, ref_logic(a ^ b, w)),
+                        };
+                        let cmp_mask = if kind >= 5 { FLAG_ARITH & !FLAG_AF } else { FLAG_ARITH };
+                        let sentinel = 0xA5A5_A5A5_A5A5_A5A5u64 & !mask;
+                        let init_r0 = sentinel | a;
+                        let init_r3 = (0x5A5A_5A5A_5A5A_5A5Au64 & !mask) | b;
+                        let entry_flags = if cin != 0 { FLAG_ARITH } else { FLAG_ARITH & !FLAG_CF };
+                        let c = run_compiled(func, |c| {
+                            c.r[0] = init_r0;
+                            c.r[3] = init_r3;
+                            c.flags = entry_flags;
+                        });
+                        let want_r0 = match kind {
+                            4 | 8 => init_r0,
+                            _ => res, // 32-bit write zero-extends
+                        };
+                        assert_eq!(c.r[0], want_r0, "gpr32 {name} a={a:#x} b={b:#x} cin={cin}: result");
+                        assert_eq!(c.r[3], init_r3, "gpr32 {name}: source clobbered");
+                        assert_eq!(
+                            c.flags & cmp_mask,
+                            want_flags & cmp_mask,
+                            "gpr32 {name} a={a:#x} b={b:#x} cin={cin}: flags got {:#x} want {:#x}",
+                            c.flags & FLAG_ARITH,
+                            want_flags
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+            code.clear();
+        }
+        // INC/DEC/NEG at 32 bits: CF preserved for INC/DEC, NEG = 0 - a.
+        let unary: [(&str, &[u8], u8); 3] = [
+            ("inc", &[0xFF, 0xC0, 0xC3], 0),
+            ("dec", &[0xFF, 0xC8, 0xC3], 1),
+            ("neg", &[0xF7, 0xD8, 0xC3], 2),
+        ];
+        for (name, code, kind) in unary {
+            let (_arena, func) = compile_snippet_host_gpr32(code, true);
+            for entry_cf in [0u64, 1] {
+                for a in ref_edge_values(w) {
+                    let (res, mut want_flags) = match kind {
+                        0 => ref_add(a, 1, 0, w),
+                        1 => ref_sub(a, 1, 0, w),
+                        _ => ref_sub(0, a, 0, w),
+                    };
+                    if kind != 2 {
+                        want_flags = (want_flags & !FLAG_CF)
+                            | if entry_cf != 0 { FLAG_CF } else { 0 };
+                    }
+                    let c = run_compiled(func, |c| {
+                        c.r[0] = a;
+                        c.flags = if entry_cf != 0 { FLAG_ARITH } else { FLAG_ARITH & !FLAG_CF };
+                    });
+                    assert_eq!(c.r[0], res, "gpr32 {name} a={a:#x}: result");
+                    assert_eq!(c.flags & FLAG_ARITH, want_flags, "gpr32 {name} a={a:#x}: flags");
+                    checked += 1;
+                }
+            }
+        }
+        // NOT (F7 D0) writes 32 bits, no flags.
+        {
+            let (_arena, func) = compile_snippet_host_gpr32(&[0xF7, 0xD0, 0xC3], true);
+            for a in ref_edge_values(w) {
+                let c = run_compiled(func, |c| {
+                    c.r[0] = 0xFFFF_FFFF_0000_0000 | a;
+                    c.flags = FLAG_ARITH;
+                });
+                assert_eq!(c.r[0], (!a) & 0xffff_ffff, "gpr32 not a={a:#x}");
+                assert_eq!(c.flags & FLAG_ARITH, FLAG_ARITH, "gpr32 not must not touch flags");
+                checked += 1;
+            }
+        }
+        // IMUL 2-op (0F AF C3) and 3-op (69 C3 imm32 / 6B C3 imm8): low 32 bits, zero-extended.
+        {
+            let (_arena, f2) = compile_snippet_host_gpr32(&[0x0F, 0xAF, 0xC3, 0xC3], true);
+            let (_arena2, f3) = compile_snippet_host_gpr32(&[0x69, 0xC3, 0x37, 0x13, 0x00, 0x00, 0xC3], true);
+            let (_arena3, f4) = compile_snippet_host_gpr32(&[0x6B, 0xC3, 0xF6, 0xC3], true);
+            for a in ref_edge_values(w) {
+                for b in [0x7fff_ffffu64, 0x8000_0000, 0xffff_ffff, 3, 0xffff_fffe] {
+                    let c = run_compiled(f2, |c| { c.r[0] = a; c.r[3] = b; c.flags = FLAG_ARITH; });
+                    let want = ((a as u32).wrapping_mul(b as u32)) as u64;
+                    assert_eq!(c.r[0], want, "gpr32 imul2 a={a:#x} b={b:#x}");
+                    let c = run_compiled(f3, |c| { c.r[0] = a; c.r[3] = b; c.flags = FLAG_ARITH; });
+                    let want = ((b as u32).wrapping_mul(0x1337)) as u64;
+                    assert_eq!(c.r[0], want, "gpr32 imul3 imm32 b={b:#x}");
+                    let c = run_compiled(f4, |c| { c.r[0] = a; c.r[3] = b; c.flags = FLAG_ARITH; });
+                    let want = ((b as u32).wrapping_mul((-10i32) as u32)) as u64;
+                    assert_eq!(c.r[0], want, "gpr32 imul3 imm8 b={b:#x}");
+                    checked += 3;
+                }
+            }
+        }
+        // 32-bit write followed by a 64-bit read: the top half must be zero.
+        // mov eax, ebx (89 D8); add rax, rcx (48 01 C8); ret
+        {
+            let (_arena, func) = compile_snippet_host_gpr32(&[0x89, 0xD8, 0x48, 0x01, 0xC8, 0xC3], true);
+            for (b, c) in [
+                (0xFFFF_FFFF_FFFF_FFFFu64, 1u64),
+                (0x0000_0001_0000_0000, 0xFFFF_FFFF),
+                (0x1234_5678_9ABC_DEF0, 0x1111_2222_3333_4444),
+            ] {
+                let out = run_compiled(func, |cpu| { cpu.r[0] = 0xDEAD_BEEF_DEAD_BEEF; cpu.r[3] = b; cpu.r[1] = c; });
+                let want = ((b as u32) as u64).wrapping_add(c);
+                assert_eq!(out.r[0], want, "gpr32 32-bit write must zero-extend (rbx={b:#x})");
+                checked += 1;
+            }
+        }
+        // MOVZX r32, r/m8 and r/m16 (0F B6 C3 / 0F B7 C3): source is a GPR.
+        {
+            let (_arena, f8) = compile_snippet_host_gpr32(&[0x0F, 0xB6, 0xC3, 0xC3], true);
+            let (_arena2, f16) = compile_snippet_host_gpr32(&[0x0F, 0xB7, 0xC3, 0xC3], true);
+            for b in [0u64, 1, 0x80, 0xff, 0x100, 0x1234, 0x8000, 0xffff, 0xFFFF_FFFF_FFFF_FFFF] {
+                let o = run_compiled(f8, |c| { c.r[0] = 0xAAAA_AAAA_AAAA_AAAA; c.r[3] = b; });
+                assert_eq!(o.r[0], b & 0xff, "gpr32 movzx r32,r8 b={b:#x}");
+                let o = run_compiled(f16, |c| { c.r[0] = 0xAAAA_AAAA_AAAA_AAAA; c.r[3] = b; });
+                assert_eq!(o.r[0], b & 0xffff, "gpr32 movzx r32,r16 b={b:#x}");
+                checked += 2;
+            }
+        }
+        // Shifts by CL at 32 bits: shl/shr/sar eax, cl (D3 E0 / D3 E8 / D3 F8).
+        for (name, code, kind) in [
+            ("shl", &[0xD3, 0xE0, 0xC3][..], 0u8),
+            ("shr", &[0xD3, 0xE8, 0xC3][..], 1),
+            ("sar", &[0xD3, 0xF8, 0xC3][..], 2),
+        ] {
+            let (_arena, func) = compile_snippet_host_gpr32(code, true);
+            let bits = 32u32;
+            let raw_counts: [u64; 12] = [0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 255];
+            for &raw in &raw_counts {
+                let cnt = raw & 31;
+                for a in ref_edge_values(w) {
+                    let mut res = a;
+                    let mut cf = false;
+                    for _ in 0..cnt {
+                        match kind {
+                            0 => { cf = res & (1u64 << (bits - 1)) != 0; res = (res << 1) & 0xffff_ffff; }
+                            1 => { cf = res & 1 != 0; res >>= 1; }
+                            _ => {
+                                cf = res & 1 != 0;
+                                let sign = res & (1u64 << (bits - 1));
+                                res = (res >> 1) | sign;
+                            }
+                        }
+                    }
+                    for entry in [FLAG_ARITH, 0u64] {
+                        let c = run_compiled(func, |c| {
+                            c.r[0] = 0xFFFF_FFFF_0000_0000 | a; // upper half must be ignored
+                            c.r[1] = raw;
+                            c.flags = entry;
+                        });
+                        assert_eq!(c.r[0], res, "gpr32 {name} a={a:#x} cl={raw}: result");
+                        if cnt == 0 {
+                            assert_eq!(c.flags & FLAG_ARITH, entry & FLAG_ARITH, "gpr32 {name} count 0: flags");
+                        } else {
+                            assert_eq!(c.flags & (FLAG_ZF | FLAG_SF | FLAG_PF), ref_zsp(res, w),
+                                "gpr32 {name} a={a:#x} cl={raw}: ZF/SF/PF");
+                            assert_eq!(c.flags & FLAG_CF != 0, cf, "gpr32 {name} a={a:#x} cl={raw}: CF");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 4_000, "gpr32 equivalence sweep too small: {checked}");
+    }
+
+    #[test]
+    fn gpr32_lea_word_wraps_like_x86() {
+        // lea eax,[rbx+rcx*4+0x10] (8D 44 8B 10); ret.
+        // rbx=0xffff_fffc, rcx=2 -> 0xffff_fffc + 8 + 0x10 = 0x1_0000_0014 -> 0x14, top zero.
+        // rbx=0xffff_ffff (top junk) -> 0xffff_ffff + 8 + 0x10 = 0x17.
+        let lea_sib: &[u8] = &[0x8D, 0x44, 0x8B, 0x10, 0xC3];
+        for (rbx, rcx, want) in [
+            (0xffff_fffc_0000_0000u64 | 0xffff_fffcu64, 0x9ABC_DEF0_0000_0000u64 | 2, 0x14u64),
+            (0xffff_ffffu64, 2u64, 0x17u64),
+            (0u64, 0x4000_0000u64, 0x10u64),
+        ] {
+            for gpr32 in [true, false] {
+                let (_arena, func) = compile_snippet_host_gpr32(lea_sib, gpr32);
+                let c = run_compiled(func, |c| {
+                    c.r[3] = rbx; // rbx
+                    c.r[1] = rcx; // rcx
+                    c.flags = FLAG_ARITH;
+                });
+                assert_eq!(c.r[0], want, "lea gpr32={gpr32} rbx={rbx:#x} rcx={rcx:#x}");
+                assert_eq!(c.r[0] >> 32, 0, "lea must zero-extend to 64 bits (gpr32={gpr32})");
+                assert_eq!(c.r[3], rbx, "lea clobbered rbx");
+                assert_eq!(c.r[1], rcx, "lea clobbered rcx");
+                assert_eq!(c.flags & FLAG_ARITH, FLAG_ARITH, "lea must not touch flags");
+            }
+        }
+        // lea eax,[rcx+0x7fffffff] (8D 81 FF FF FF 7F): rcx=0xffffffff -> 0x7fff_fffe.
+        let lea_disp32: &[u8] = &[0x8D, 0x81, 0xFF, 0xFF, 0xFF, 0x7F, 0xC3];
+        for gpr32 in [true, false] {
+            let (_arena, func) = compile_snippet_host_gpr32(lea_disp32, gpr32);
+            let c = run_compiled(func, |c| {
+                c.r[1] = 0xffff_ffff;
+            });
+            assert_eq!(c.r[0], 0x7fff_fffe, "lea disp32 gpr32={gpr32}");
+        }
+        // Negative displacement: lea eax,[rbx-0x10] (8D 43 F0) with rbx=0xffffffff -> 0xffffffef.
+        let (_arena, func) = compile_snippet_host_gpr32(&[0x8D, 0x43, 0xF0, 0xC3], true);
+        let c = run_compiled(func, |c| {
+            c.r[3] = 0xffff_ffff;
+        });
+        assert_eq!(c.r[0], 0xffff_ffef, "lea with negative disp8");
     }
 }
