@@ -129,8 +129,13 @@ android {
         // (botao opt-in "Lote no superlog", default OFF, HP_SL_BATCH
         // =1/0; prova do batch no test_superlog). Owner order:
         // "pois podem subir".
-        versionCode = 10119
-        versionName = "1.0.41-aot.7"
+        // 10120 (ordem do gloki 02/01 "pode subir"): d_cv2 (single/
+        // broadcast, chamador e cv), escape do little-only (worker
+        // >= 20% de um nucleo ganha 0xfc, histerese so alarga) e sonda
+        // hleslow (top-8 imports do ramo lento por janela, so log).
+        // Tudo opt-in/so log; nenhum default mudou. Secoes 39b, 41 e 42.
+        versionCode = 10120
+        versionName = "1.0.41-aot.8"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("RE2_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
