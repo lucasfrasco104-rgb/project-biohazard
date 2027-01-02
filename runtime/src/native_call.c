@@ -1181,6 +1181,11 @@ void w64_native_call(CPU *c, uint64_t fn)
             w64_topo_adapt_boost_self("present-submit");
             w64_thread_affinity_pref(1, "present-submit");
             w64_dynprio_protect_self("present-submit");
+            /* HP_CPUSET_FOLLOW_DXVK (opt-in, default OFF): once, put the
+             * DXVK plugin threads (dxvk-submit/queue/cs) on the worker
+             * class mask. No-op unless HP_CPUSET_FOLLOW=1 and
+             * HP_CPUSET_FOLLOW_DXVK=1. */
+            w64_follow_place_dxvk_once();
             /* Pacer tracking: the presenting tid(s) get a per-window
              * cpu/runq/offcpu line in the guest-sample dump (log
              * only; no-op unless the sampler is armed). */

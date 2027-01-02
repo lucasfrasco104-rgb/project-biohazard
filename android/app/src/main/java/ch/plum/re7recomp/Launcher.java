@@ -210,6 +210,7 @@ public class Launcher extends Activity {
     static final String PREF_XA_MIXER_LOW = "xa_mixer_low"; // HP_XA_MIXER_NICE=-6 (xaudio2 mixer nice -16 -> -6, below game-main -12 and workers -8) | off exports 0; default OFF (A/B only)
     static final String PREF_CPUSET_FOLLOW = "cpuset_follow"; // HP_CPUSET_FOLLOW=1 (threads follow the system top-app cpuset; big roles stay on the SoC big cores) | off exports 0; default ON since 10118 (owner order "pode deixar ligado mais com a opção de desligar")
     static final String PREF_CPUSET_FOLLOW_LITTLE = "cpuset_follow_little"; // HP_CPUSET_FOLLOW_LITTLE=1 (follow ON only: guest workers stay little-only 0x3c even with adapt on, leaving the A76 to game-main/present-submit; closed cpuset 0xc0 unchanged) | off exports 0; default OFF (A/B only, the log decides)
+    static final String PREF_CPUSET_FOLLOW_DXVK = "cpuset_follow_dxvk"; // HP_CPUSET_FOLLOW_DXVK=1 (follow ON only: DXVK plugin threads dxvk-submit/queue/cs get the worker class mask via sched_setaffinity(tid), always inside the cpuset; off nothing runs) | off exports 0; default OFF (A/B only, the log decides)
     static final String PREF_TOUCH_OPACITY = "touch_opacity"; // float 0.3..1.0
     static final String PREF_TOUCH_SCALE = "touch_scale";     // float 0.8..1.3
     static final String PREF_AUTO_BACKUP_FP = "auto_backup_fingerprint"; // fingerprint covered by newest auto backup
@@ -237,7 +238,7 @@ public class Launcher extends Activity {
     private Button play, importBtn, packBtn, cancelBtn;
     private Button maliPresetBtn, presetBtn, resBtn, fpsBtn, touchBtn, drvBtn, importDrvBtn, removeDrvBtn, clearJitBtn, clearDxvkBtn, clearMesaBtn, copyLogBtn, exportLogBtn, logTagsBtn, diagZipBtn, importCacheBtn, downloadCacheBtn, summaryBtn, backupSavesBtn;
     private Button hudBtn, turboBtn, perfLogBtn, thermalBtn, topoAdaptBtn, tsoFastBtn, workerYieldBtn, jitCompatBtn, jitPrecompileBtn, jitPrecompileAllBtn, jitPrecompileWaitBtn, resIdxFixBtn, cpuBtn, testPresetBtn, shaderBtn, shaderWarmupBtn, aspectBtn, interlacedBtn, gpuProfBtn, frameQueueBtn, tbdrSafeBtn;
-    private Button jitL1SecpuBtn, jitL1OnceBtn, jitL1EarlyBtn, jitPauseBtn, jitGpr32Btn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn, slBatchBtn, xaNoYieldBtn, xaMixerLowBtn, cpusetFollowBtn, cpusetFollowLittleBtn;
+    private Button jitL1SecpuBtn, jitL1OnceBtn, jitL1EarlyBtn, jitPauseBtn, jitGpr32Btn, jitFlagsBtn, jitTsoRmwBtn, yieldFutexBtn, presentProbeBtn, kraidOffBtn, slBatchBtn, xaNoYieldBtn, xaMixerLowBtn, cpusetFollowBtn, cpusetFollowLittleBtn, cpusetFollowDxvkBtn;
     private long clearArmUntilMs; private int clearArmWhich; // 1=JIT 2=DXVK 3=Mesa; 2-tap confirm for cache clears
     private Button dxvkBtn, asyncBtn, vramBtn, rumbleBtn, languageBtn;
     private Button convertCutscenesBtn, cancelCutscenesBtn;
@@ -1037,6 +1038,8 @@ public class Launcher extends Activity {
         if (cpusetFollowBtn != null) cpusetFollowBtn.setText(getString(R.string.setting_cpuset_follow, getString(cpusetFollow ? R.string.opt_on : R.string.opt_off)));
         boolean cpusetFollowLittle = p.getBoolean(PREF_CPUSET_FOLLOW_LITTLE, false);
         if (cpusetFollowLittleBtn != null) cpusetFollowLittleBtn.setText(getString(R.string.setting_cpuset_follow_little, getString(cpusetFollowLittle ? R.string.opt_on : R.string.opt_off)));
+        boolean cpusetFollowDxvk = p.getBoolean(PREF_CPUSET_FOLLOW_DXVK, false);
+        if (cpusetFollowDxvkBtn != null) cpusetFollowDxvkBtn.setText(getString(R.string.setting_cpuset_follow_dxvk, getString(cpusetFollowDxvk ? R.string.opt_on : R.string.opt_off)));
 
         String dxvkVer = p.getString(PREF_DXVK_VER, "3.2.1");
         int dxvkStr = R.string.dxvk_192;
@@ -3657,6 +3660,7 @@ public class Launcher extends Activity {
           .append(" xaMixerLow=").append(p.getBoolean(PREF_XA_MIXER_LOW, false))
           .append(" cpusetFollow=").append(p.getBoolean(PREF_CPUSET_FOLLOW, true))
           .append(" cpusetFollowLittle=").append(p.getBoolean(PREF_CPUSET_FOLLOW_LITTLE, false))
+          .append(" cpusetFollowDxvk=").append(p.getBoolean(PREF_CPUSET_FOLLOW_DXVK, false))
           .append(" resIdxFix=").append(p.getBoolean(PREF_RES_IDX_FIX, true))
           .append(" cpu=").append(p.getString(PREF_CPU_CORES, "6"))
           .append(" shaders=").append(p.getString(PREF_SHADER_THREADS, "3"))
@@ -5932,6 +5936,10 @@ public class Launcher extends Activity {
         // HP_CPUSET_FOLLOW_LITTLE=1: opt-in A/B, default OFF (follow ON
         // only; the log decides, lulu measured ps_wait x wrk_cpu +0,82).
         cpusetFollowLittleBtn = makeOptInButton(PREF_CPUSET_FOLLOW_LITTLE, false);
+        // HP_CPUSET_FOLLOW_DXVK=1: opt-in A/B, default OFF (follow ON
+        // only; the DXVK plugin threads dxvk-submit/queue/cs get the
+        // worker class mask, the log decides).
+        cpusetFollowDxvkBtn = makeOptInButton(PREF_CPUSET_FOLLOW_DXVK, false);
         settingsRow6.addView(frameQueueBtn, wp);
         settingsRow6.addView(tbdrSafeBtn, wp);
         settingsRow6.addView(thermalBtn, wp);
@@ -6858,6 +6866,7 @@ public class Launcher extends Activity {
         addSettingRow(moreBox, xaMixerLowBtn, R.string.caption_xa_mixer_low);
         addSettingRow(moreBox, cpusetFollowBtn, R.string.caption_cpuset_follow);
         addSettingRow(moreBox, cpusetFollowLittleBtn, R.string.caption_cpuset_follow_little);
+        addSettingRow(moreBox, cpusetFollowDxvkBtn, R.string.caption_cpuset_follow_dxvk);
         // Live active-config summary, compact until tapped.
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -8426,6 +8435,7 @@ public class Launcher extends Activity {
             i.putExtra("xa_mixer_low", p.getBoolean(PREF_XA_MIXER_LOW, false));
             i.putExtra("cpuset_follow", p.getBoolean(PREF_CPUSET_FOLLOW, true));
             i.putExtra("cpuset_follow_little", p.getBoolean(PREF_CPUSET_FOLLOW_LITTLE, false));
+            i.putExtra("cpuset_follow_dxvk", p.getBoolean(PREF_CPUSET_FOLLOW_DXVK, false));
             // Cheats & Mods: default OFF, next-start only. The
             // runtime logs [cheats] requested=... writes=off until
             // a verified memory profile exists.

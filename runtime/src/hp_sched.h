@@ -315,6 +315,20 @@ static inline int hp_topo_follow_worker_cls(int adapt, int little_only)
     return adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
 }
 
+/* HP_CPUSET_FOLLOW_DXVK=1 (opt-in, default OFF, A/B; only inside the
+ * follow mode): the DXVK plugin creates its own threads (dxvk-submit,
+ * dxvk-queue, dxvk-cs, ...) inside the plugin, so they inherit the mask
+ * of whoever created them and the follow never passes through them
+ * (log 10118: stuck on cpus 6-7 in 31/31 windows, dxvk-queue ~11,6
+ * ms/f in sched_wait). The /proc/self/task scan matches them by comm
+ * prefix "dxvk-": "dxvk-" exact and any "dxvk-..." match; "dxvk", ""
+ * and NULL do not. Pure, host-tested (tools/test_sched.c). */
+static inline int hp_topo_comm_is_dxvk(const char *comm)
+{
+    if (!comm) return 0;
+    return strncmp(comm, "dxvk-", 5) == 0;
+}
+
 /* ---- item 3: lock-holder preemption (HP_SPIN32=1 / HP_UCLAMP=1) ----
  * Legacy spin before futex: CS/SRW 64 retries, event 256 (32 when
  * waiters already queued), semaphore WFE window ~250 us (hardware

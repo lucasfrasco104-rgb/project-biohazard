@@ -285,6 +285,13 @@ void w64_thread_affinity_topo_worker(const char *role);
  * cores) so they never compete with main/present on the big cores
  * when the system cpuset opens. No-op without the switch. */
 void w64_thread_affinity_follow_bg(const char *role);
+/* HP_CPUSET_FOLLOW + HP_CPUSET_FOLLOW_DXVK (opt-in, default OFF, core.c):
+ * on the first present, place the DXVK plugin threads (comm "dxvk-*":
+ * dxvk-submit, dxvk-queue, dxvk-cs) on the worker class mask (same class
+ * as the guest workers, always inside the cpuset of the moment). Runs
+ * once per process; no-op unless both HP_CPUSET_FOLLOW=1 and
+ * HP_CPUSET_FOLLOW_DXVK=1. */
+void w64_follow_place_dxvk_once(void);
 /* HP_TOPO_ADAPT (core.c/hp_sched.h, launcher pref topo_adapt,
  * default ON since 1.0.0): adaptive worker spill on proven 2+6 topologies.
  * boost_self runs the game-main/present-submit nice ladder (-12,

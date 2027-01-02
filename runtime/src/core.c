@@ -10,6 +10,7 @@
 #include "hp_wave7.h"
 #include "hp_sched.h"
 #include <errno.h>
+#include <dirent.h> /* HP_CPUSET_FOLLOW_DXVK: /proc/self/task scan (core.c) */
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -354,6 +355,7 @@ static pthread_mutex_t g_aff_mu = PTHREAD_MUTEX_INITIALIZER;
  * Off (unset/"0"): exact old behaviour, bit for bit. */
 static _Atomic int g_follow_on = -1; /* -1 undecided, 0 off, 1 on */
 static int aff_follow_little_on(void);
+static int aff_follow_dxvk_on(void);
 static int aff_follow_on(void)
 {
     int v = atomic_load_explicit(&g_follow_on, memory_order_relaxed);
@@ -361,8 +363,8 @@ static int aff_follow_on(void)
     v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW")) ? 1 : 0;
     atomic_store_explicit(&g_follow_on, v, memory_order_relaxed);
     if (v)
-        w64_log("[affinity] follow=on (HP_CPUSET_FOLLOW=1) little=%d: threads nascem no cpuset atual (mask full) e a sonda le o cpuset efetivo",
-                aff_follow_little_on());
+        w64_log("[affinity] follow=on (HP_CPUSET_FOLLOW=1) little=%d dxvk=%d: threads nascem no cpuset atual (mask full) e a sonda le o cpuset efetivo",
+                aff_follow_little_on(), aff_follow_dxvk_on());
     return v;
 }
 /* HP_CPUSET_FOLLOW_LITTLE=1 (opt-in, default OFF, A/B; only inside the
@@ -388,6 +390,28 @@ static int aff_follow_little_on(void)
     if (v >= 0) return v;
     v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW_LITTLE")) ? 1 : 0;
     atomic_store_explicit(&g_follow_little, v, memory_order_relaxed);
+    return v;
+}
+/* HP_CPUSET_FOLLOW_DXVK=1 (opt-in, default OFF, A/B; only inside the
+ * follow mode above): the DXVK plugin threads (dxvk-submit, dxvk-queue,
+ * dxvk-cs, created inside the plugin) inherit the mask of whoever
+ * creates them, and no runtime affinity call passes through them. Log
+ * 10118: they sat on cpus 6-7 in 31/31 windows; dxvk-queue spent
+ * ~11,6 ms/f in sched_wait. With this switch on (and follow on) the
+ * runtime scans /proc/self/task for comm "dxvk-*" and writes the worker
+ * class mask on them via sched_setaffinity(tid), through
+ * hp_topo_follow_clamp: 0xfc (A55 2-5 + A76) with the adapt session on,
+ * 0x3c (A55 2-5 only) with HP_CPUSET_FOLLOW_LITTLE, 0xff with HP_TOPO
+ * off. Mask of a thread only, always inside the cpuset, never outside
+ * it: no black-screen risk. With follow off or this switch off nothing
+ * runs. */
+static _Atomic int g_follow_dxvk = -1; /* -1 undecided, 0 off, 1 on */
+static int aff_follow_dxvk_on(void)
+{
+    int v = atomic_load_explicit(&g_follow_dxvk, memory_order_relaxed);
+    if (v >= 0) return v;
+    v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW_DXVK")) ? 1 : 0;
+    atomic_store_explicit(&g_follow_dxvk, v, memory_order_relaxed);
     return v;
 }
 static uint64_t aff_mask_bits(const cpu_set_t *s)
@@ -951,6 +975,129 @@ void w64_thread_affinity_follow_bg(const char *role)
             role, (unsigned long long)own_bits, (unsigned long long)cls_bits,
             own_bits != cls_bits ? " clamped(cpuset)" : "",
             (unsigned long long)cpuset_bits);
+}
+
+/* HP_CPUSET_FOLLOW + HP_CPUSET_FOLLOW_DXVK (opt-in, default OFF, A/B):
+ * place the DXVK plugin threads (comm "dxvk-*": dxvk-submit, dxvk-queue,
+ * dxvk-cs) on the worker class mask, same class the guest workers get in
+ * the follow mode (hp_topo_follow_worker_cls + hp_topo_follow_clamp;
+ * 0xff when HP_TOPO is off, mirroring the worker that keeps the full
+ * mask there). The threads are created inside the DXVK plugin and
+ * inherit the mask of their creator, so the follow never reached them
+ * (log 10118: stuck on cpus 6-7 in 31/31 windows). Mask of a thread
+ * only, always inside the cpuset of the moment: no black-screen risk.
+ * Called on the first present (w64_follow_place_dxvk_once) and on every
+ * [sys] dump (log_sys_snapshot) to catch threads born later.
+ * The cpuset is read by widening the CALLING thread to 0..63, reading
+ * the effective mask back (own AND cpuset) and restoring the saved
+ * mask; if that probe fails nothing is done (never force a mask blind).
+ * HP_AFFINITY=0 still wins, as in every other placement here. */
+static void aff_follow_place_dxvk(void)
+{
+    if (!aff_follow_on() || !aff_follow_dxvk_on()) return;
+    const char *e = getenv("HP_AFFINITY");
+    if (e && *e && atoi(e) == 0) return;
+    cpu_set_t saved;
+    if (sched_getaffinity(0, sizeof saved, &saved) != 0) return;
+    if (aff_set_full_self() != 0) return;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    int cap_ok = sched_getaffinity(0, sizeof allowed, &allowed) == 0;
+    (void)sched_setaffinity(0, sizeof saved, &saved);
+    if (!cap_ok) return;
+    uint64_t cpuset_bits = aff_mask_bits(&allowed);
+    if (!cpuset_bits) return;
+    long cap[64], mn, mx;
+    aff_read_caps(cap, &mn, &mx);
+    int adapt = 0, little_only = 0;
+    uint64_t own_bits = 0xff;
+    if (hp_sched_env_on(getenv("HP_TOPO"))) {
+        uint64_t soc_bits = hp_topo_soc_mask(cap, 64);
+        adapt = w64_topo_adapt_session_on()
+            && (hp_topo_is_2plus6(cap, 64, soc_bits)
+                || hp_topo_is_big_only(cap, 64, soc_bits));
+        little_only = aff_follow_little_on();
+        int cls = hp_topo_follow_worker_cls(adapt, little_only);
+        uint64_t cls_bits = hp_topo_follow_mask(cap, 64, cls);
+        own_bits = cls_bits ? hp_topo_follow_clamp(cls_bits, cpuset_bits) : 0xff;
+    }
+    cpu_set_t want;
+    CPU_ZERO(&want);
+    for (int cpu = 0; cpu < 64; cpu++)
+        if (own_bits & (1ull << cpu)) CPU_SET(cpu, &want);
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return;
+    pid_t self_tid = (pid_t)syscall(SYS_gettid);
+    int found = 0, placed = 0, already = 0, failed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char *endp = NULL;
+        long tidl = strtol(de->d_name, &endp, 10);
+        if (!endp || *endp || tidl <= 0 || tidl > 0x7fffffffL) continue;
+        pid_t tid = (pid_t)tidl;
+        if (tid == self_tid) continue; /* never the calling thread */
+        char path[64], comm[64];
+        snprintf(path, sizeof path, "/proc/self/task/%ld/comm", tidl);
+        FILE *cf = fopen(path, "r");
+        if (!cf) continue;
+        if (!fgets(comm, sizeof comm, cf)) { fclose(cf); continue; }
+        fclose(cf);
+        size_t cl = strlen(comm);
+        while (cl && (comm[cl - 1] == '\n' || comm[cl - 1] == '\r'))
+            comm[--cl] = 0;
+        if (!hp_topo_comm_is_dxvk(comm)) continue;
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(tid, sizeof cur, &cur) != 0)
+            continue; /* gone mid-scan: not counted */
+        found++;
+        uint64_t was_bits = aff_mask_bits(&cur);
+        /* sched_getaffinity returns the EFFECTIVE mask (own AND cpuset),
+         * so it can never prove the thread's own mask: with a closed
+         * cpuset (0xc0) a dxvk thread with own 0xff reads 0xc0 exactly
+         * like one already placed, and would slip onto the A55 as soon
+         * as the cpuset opened (Zezé review). Always write the own mask
+         * (the kernel accepts a repeated set at no cost in this rare
+         * scan); was_bits is logged and counted as "already" for info. */
+        int same_eff = (was_bits == (own_bits & cpuset_bits));
+        if (sched_setaffinity(tid, sizeof want, &want) != 0) {
+            int err = errno;
+            if (err == ESRCH) continue; /* thread exited: silent */
+            failed++;
+            w64_log("[affinity] role=%s tid=%d follow=on adapt=%s mask=%#llx (was %#llx, cpuset was %#llx)%s result=failed(errno=%d)",
+                    comm, (int)tid, adapt ? "on" : "off",
+                    (unsigned long long)own_bits, (unsigned long long)was_bits,
+                    (unsigned long long)cpuset_bits,
+                    little_only ? " little=on" : "", err);
+            continue;
+        }
+        if (same_eff) already++;
+        placed++;
+        w64_log("[affinity] role=%s tid=%d follow=on adapt=%s mask=%#llx (was %#llx, cpuset was %#llx)%s result=ok",
+                comm, (int)tid, adapt ? "on" : "off",
+                (unsigned long long)own_bits, (unsigned long long)was_bits,
+                (unsigned long long)cpuset_bits,
+                little_only ? " little=on" : "");
+    }
+    closedir(d);
+    if (found > 0)
+        w64_log("[affinity] dxvk_scan found=%d placed=%d already=%d failed=%d mask=%#llx cpuset=%#llx adapt=%s",
+                found, placed, already, failed,
+                (unsigned long long)own_bits, (unsigned long long)cpuset_bits,
+                adapt ? "on" : "off");
+}
+/* First-present entry point (native_call.c): runs the scan once per
+ * process (CAS 0 -> 1 on the first call); later dxvk-* threads are
+ * caught by the [sys] dump calling aff_follow_place_dxvk() directly. */
+void w64_follow_place_dxvk_once(void)
+{
+    static _Atomic int done;
+    int expect = 0;
+    if (!atomic_compare_exchange_strong_explicit(&done, &expect, 1,
+            memory_order_relaxed, memory_order_relaxed))
+        return;
+    aff_follow_place_dxvk();
 }
 
 /* ------------------------------------------------------------------ registry */
@@ -2308,6 +2455,25 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
      * k32_sync.c still link; the real build always has it. */
     extern void w64_cs_srw_stats_log(void) __attribute__((weak));
     if (w64_cs_srw_stats_log) w64_cs_srw_stats_log();
+    /* HP_CPUSET_FOLLOW_DXVK: re-scan for dxvk-* threads born since the
+     * first present (one /proc/self/task read per [sys] dump, every
+     * 30-60 s). The probe inside widens the calling thread and restores
+     * the saved (effective) mask; in the follow mode the profiler's own
+     * mask is the full 0..63 on purpose ([sys] curmask is the cpuset
+     * probe), and restoring the effective mask would freeze it on the
+     * cpuset of this moment, so widen it back. No-op with either
+     * switch off. */
+    {
+        /* Same guard as inside aff_follow_place_dxvk: with HP_AFFINITY=0
+         * (or either switch off) the scan is a no-op and the profiler
+         * mask must not be touched here. */
+        const char *fe = getenv("HP_AFFINITY");
+        int foff = fe && *fe && atoi(fe) == 0;
+        if (!foff && aff_follow_on() && aff_follow_dxvk_on()) {
+            aff_follow_place_dxvk();
+            (void)aff_set_full_self();
+        }
+    }
     w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu l1fb=%llu/%llums%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,

@@ -309,6 +309,19 @@ int main(void)
         assert(cls_plain == 0x3c);
     }
 
+    /* HP_CPUSET_FOLLOW_DXVK: the /proc/self/task scan matches the DXVK
+     * plugin threads by comm prefix "dxvk-". Exact "dxvk-" and any
+     * "dxvk-..." match; "dxvk" (no dash), other names, "" and NULL do
+     * not. */
+    assert(hp_topo_comm_is_dxvk("dxvk-submit") == 1);
+    assert(hp_topo_comm_is_dxvk("dxvk-queue") == 1);
+    assert(hp_topo_comm_is_dxvk("dxvk-cs") == 1);
+    assert(hp_topo_comm_is_dxvk("dxvk-") == 1);
+    assert(hp_topo_comm_is_dxvk("dxvk") == 0);
+    assert(hp_topo_comm_is_dxvk("guest-worker") == 0);
+    assert(hp_topo_comm_is_dxvk("") == 0);
+    assert(hp_topo_comm_is_dxvk(NULL) == 0);
+
     /* Swapchain max3: cap only when Vulkan floor allows. */
     assert(hp_swapchain_count(4, 2, 1) == 3);
     assert(hp_swapchain_count(3, 2, 1) == 3);
@@ -316,6 +329,6 @@ int main(void)
     assert(hp_swapchain_count(4, 2, 0) == 4); /* default legacy */
     assert(hp_swapchain_count(2, 2, 1) == 2);
 
-    printf("OK sched logic (adpf-multi + topo + topo-adapt 2+6/nice-cap + spin32/uclamp + worker-boost + swapchain-max3)\n");
+    printf("OK sched logic (adpf-multi + topo + topo-adapt 2+6/nice-cap + spin32/uclamp + worker-boost + swapchain-max3 + dxvk-comm)\n");
     return 0;
 }

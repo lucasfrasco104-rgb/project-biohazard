@@ -304,6 +304,7 @@ public class Re7Activity extends SDLActivity {
         boolean xaMixerLow = (in != null && in.hasExtra("xa_mixer_low")) ? in.getBooleanExtra("xa_mixer_low", false) : prefs.getBoolean(Launcher.PREF_XA_MIXER_LOW, false);
         boolean cpusetFollow = (in != null && in.hasExtra("cpuset_follow")) ? in.getBooleanExtra("cpuset_follow", true) : prefs.getBoolean(Launcher.PREF_CPUSET_FOLLOW, true);
         boolean cpusetFollowLittle = (in != null && in.hasExtra("cpuset_follow_little")) ? in.getBooleanExtra("cpuset_follow_little", false) : prefs.getBoolean(Launcher.PREF_CPUSET_FOLLOW_LITTLE, false);
+        boolean cpusetFollowDxvk = (in != null && in.hasExtra("cpuset_follow_dxvk")) ? in.getBooleanExtra("cpuset_follow_dxvk", false) : prefs.getBoolean(Launcher.PREF_CPUSET_FOLLOW_DXVK, false);
         // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. The
         // launcher button in Mais opções is the only way to set it
         // (owner does not edit env files). The driver reads
@@ -492,6 +493,12 @@ public class Re7Activity extends SDLActivity {
         // cpuset (0xc0) nothing changes. 0 = off (today's 0xfc).
         // Next game start only.
         nativeSetenv("HP_CPUSET_FOLLOW_LITTLE", cpusetFollowLittle ? "1" : "0");
+        // HP_CPUSET_FOLLOW_DXVK=1: opt-in A/B, default OFF. With
+        // HP_CPUSET_FOLLOW=1 the DXVK plugin threads (dxvk-submit,
+        // dxvk-queue, dxvk-cs) get the worker class mask via
+        // sched_setaffinity(tid), always inside the cpuset. 0 = off
+        // (nothing runs). Next game start only.
+        nativeSetenv("HP_CPUSET_FOLLOW_DXVK", cpusetFollowDxvk ? "1" : "0");
         if (kraidOff) {
             nativeSetenv("FRR_KRAID", "0");
             nativeSetenv("FRR_LOG", "1");
