@@ -303,6 +303,7 @@ public class Re7Activity extends SDLActivity {
         boolean xaNoYield = (in != null && in.hasExtra("xa_no_yield")) ? in.getBooleanExtra("xa_no_yield", false) : prefs.getBoolean(Launcher.PREF_XA_NO_YIELD, false);
         boolean xaMixerLow = (in != null && in.hasExtra("xa_mixer_low")) ? in.getBooleanExtra("xa_mixer_low", false) : prefs.getBoolean(Launcher.PREF_XA_MIXER_LOW, false);
         boolean cpusetFollow = (in != null && in.hasExtra("cpuset_follow")) ? in.getBooleanExtra("cpuset_follow", true) : prefs.getBoolean(Launcher.PREF_CPUSET_FOLLOW, true);
+        boolean cpusetFollowLittle = (in != null && in.hasExtra("cpuset_follow_little")) ? in.getBooleanExtra("cpuset_follow_little", false) : prefs.getBoolean(Launcher.PREF_CPUSET_FOLLOW_LITTLE, false);
         // Kraid off (FristOneRR v4.0.1): opt-in, default OFF. The
         // launcher button in Mais opções is the only way to set it
         // (owner does not edit env files). The driver reads
@@ -485,6 +486,12 @@ public class Re7Activity extends SDLActivity {
         // (frozen boot mask, pre-10118 behaviour). Default ON since
         // 10118 (owner order); the button turns it off. Next game start only.
         nativeSetenv("HP_CPUSET_FOLLOW", cpusetFollow ? "1" : "0");
+        // HP_CPUSET_FOLLOW_LITTLE=1: opt-in A/B, default OFF. With
+        // HP_CPUSET_FOLLOW=1 the guest worker keeps the little-only
+        // class (A55 2-5) even with the adapt session on; on a closed
+        // cpuset (0xc0) nothing changes. 0 = off (today's 0xfc).
+        // Next game start only.
+        nativeSetenv("HP_CPUSET_FOLLOW_LITTLE", cpusetFollowLittle ? "1" : "0");
         if (kraidOff) {
             nativeSetenv("FRR_KRAID", "0");
             nativeSetenv("FRR_LOG", "1");

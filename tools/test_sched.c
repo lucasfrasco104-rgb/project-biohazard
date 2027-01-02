@@ -286,6 +286,27 @@ int main(void)
         assert(hp_topo_follow_clamp(0, 0xc0) == 0);
         assert((hp_topo_follow_clamp(cls_a, 0xc0) & 0xc0) == 0xc0);
         assert((hp_topo_follow_clamp(cls_w, 0xc0) & 0x3c) == 0x3c);
+        /* HP_CPUSET_FOLLOW_LITTLE=1 (opt-in, default OFF, A/B): the
+         * worker class stays HP_TOPO_WORKER (0x3c) even with adapt on.
+         * Off = exact today's choice (adapt -> 0xfc, no adapt -> 0x3c).
+         * On + closed cpuset 0xc0: clamp(0x3c, 0xc0) = 0xfc (effective
+         * 0xc0, identical to today); on + open cpuset 0xff: 0x3c. */
+        assert(hp_topo_follow_worker_cls(0, 0) == HP_TOPO_WORKER);
+        assert(hp_topo_follow_worker_cls(1, 0) == HP_TOPO_WORKER_ADAPT);
+        assert(hp_topo_follow_worker_cls(0, 1) == HP_TOPO_WORKER);
+        assert(hp_topo_follow_worker_cls(1, 1) == HP_TOPO_WORKER);
+        uint64_t cls_little = hp_topo_follow_mask(cap, 8,
+                hp_topo_follow_worker_cls(1, 1));
+        assert(cls_little == 0x3c);
+        assert(hp_topo_follow_clamp(cls_little, 0xc0) == 0xfc);
+        assert((hp_topo_follow_clamp(cls_little, 0xc0) & 0xc0) == 0xc0);
+        assert(hp_topo_follow_clamp(cls_little, 0xff) == 0x3c);
+        uint64_t cls_adapt = hp_topo_follow_mask(cap, 8,
+                hp_topo_follow_worker_cls(1, 0));
+        assert(cls_adapt == 0xfc);
+        uint64_t cls_plain = hp_topo_follow_mask(cap, 8,
+                hp_topo_follow_worker_cls(0, 0));
+        assert(cls_plain == 0x3c);
     }
 
     /* Swapchain max3: cap only when Vulkan floor allows. */

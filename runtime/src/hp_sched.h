@@ -301,6 +301,20 @@ static inline uint64_t hp_topo_follow_clamp(uint64_t want, uint64_t cpuset)
     return want | cpuset;
 }
 
+/* HP_CPUSET_FOLLOW_LITTLE=1 (opt-in, default OFF, A/B): worker class in
+ * the follow mode. With little_only off this is exactly today's choice
+ * (adapt session on -> HP_TOPO_WORKER_ADAPT 0xfc, off -> HP_TOPO_WORKER
+ * 0x3c). With little_only on the worker stays HP_TOPO_WORKER (0x3c =
+ * A55 2-5 only) even when adapt is on, so on an open cpuset (0xff) the
+ * A76 stay free for game-main/present-submit; on a closed cpuset (0xc0)
+ * hp_topo_follow_clamp(0x3c, 0xc0) = 0xfc and the effective mask is
+ * 0xc0, identical to today. Pure, host-tested. */
+static inline int hp_topo_follow_worker_cls(int adapt, int little_only)
+{
+    if (little_only) return HP_TOPO_WORKER;
+    return adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
+}
+
 /* ---- item 3: lock-holder preemption (HP_SPIN32=1 / HP_UCLAMP=1) ----
  * Legacy spin before futex: CS/SRW 64 retries, event 256 (32 when
  * waiters already queued), semaphore WFE window ~250 us (hardware

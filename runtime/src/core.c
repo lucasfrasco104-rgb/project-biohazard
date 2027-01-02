@@ -353,6 +353,7 @@ static pthread_mutex_t g_aff_mu = PTHREAD_MUTEX_INITIALIZER;
  *    leave own = full and the main thread would follow the opening).
  * Off (unset/"0"): exact old behaviour, bit for bit. */
 static _Atomic int g_follow_on = -1; /* -1 undecided, 0 off, 1 on */
+static int aff_follow_little_on(void);
 static int aff_follow_on(void)
 {
     int v = atomic_load_explicit(&g_follow_on, memory_order_relaxed);
@@ -360,7 +361,33 @@ static int aff_follow_on(void)
     v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW")) ? 1 : 0;
     atomic_store_explicit(&g_follow_on, v, memory_order_relaxed);
     if (v)
-        w64_log("[affinity] follow=on (HP_CPUSET_FOLLOW=1): threads nascem no cpuset atual (mask full) e a sonda le o cpuset efetivo");
+        w64_log("[affinity] follow=on (HP_CPUSET_FOLLOW=1) little=%d: threads nascem no cpuset atual (mask full) e a sonda le o cpuset efetivo",
+                aff_follow_little_on());
+    return v;
+}
+/* HP_CPUSET_FOLLOW_LITTLE=1 (opt-in, default OFF, A/B; only inside the
+ * follow mode above): the guest worker keeps the little-only class
+ * HP_TOPO_WORKER (0x3c = A55 2-5) even when the adapt session is on
+ * (today adapt widens the worker to HP_TOPO_WORKER_ADAPT 0xfc = A55 2-5
+ * + A76 6-7). With the cpuset closed at 0xc0 the follow clamp still
+ * returns hp_topo_follow_clamp(0x3c, 0xc0) = 0xfc (effective 0xc0,
+ * identical to today); with the cpuset open at 0xff the own mask stays
+ * 0x3c and the worker runs on the A55 2-5 only, leaving the two A76 to
+ * game-main/present-submit. Mask of a thread only, always through
+ * hp_topo_follow_clamp, never outside the cpuset: no black-screen risk.
+ * HP_AFFINITY=0 still wins before, and with HP_CPUSET_FOLLOW=0 this
+ * switch does nothing. Log 10118: workers had mask 2-7 (0xfc) and,
+ * over the session, 44% of their ticks were on 6-7 (48,2% in open
+ * windows, 36,2% closed; Zezé/lulu count); lulu measured ps_wait of
+ * present-submit tracking the workers' total work (corr +0,82), not
+ * where they run, so this is opt-in A/B and the log decides. */
+static _Atomic int g_follow_little = -1; /* -1 undecided, 0 off, 1 on */
+static int aff_follow_little_on(void)
+{
+    int v = atomic_load_explicit(&g_follow_little, memory_order_relaxed);
+    if (v >= 0) return v;
+    v = hp_sched_env_on(getenv("HP_CPUSET_FOLLOW_LITTLE")) ? 1 : 0;
+    atomic_store_explicit(&g_follow_little, v, memory_order_relaxed);
     return v;
 }
 static uint64_t aff_mask_bits(const cpu_set_t *s)
@@ -661,7 +688,12 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
          *  - audio/IO roles: first two little cores (0x03);
          *  - workers (HP_TOPO on): workers|big 0xfc with the adapt
          *    session on, little-only 0x3c otherwise (HP_TOPO off:
-         *    workers keep the full mask);
+         *    workers keep the full mask). With HP_CPUSET_FOLLOW_LITTLE=1
+         *    (opt-in, default OFF, A/B) the worker stays 0x3c even with
+         *    adapt on (hp_topo_follow_worker_cls); the clamp below still
+         *    turns 0x3c into 0xfc on a closed cpuset 0xc0 (effective
+         *    0xc0, same as today) and keeps 0x3c on an open cpuset
+         *    0xff, leaving the two A76 to game-main/present-submit;
          *  - profiler: full mask on purpose, its effective mask is the
          *    cpuset of the moment and that is what [sys] curmask /
          *    cpus_allowed report for the A/B;
@@ -681,6 +713,7 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
             || strstr(role, "cache-save") || strstr(role, "memreport");
         int adapt = 0;
         int cls = -1;
+        int little_only = 0;
         if (is_profiler) {
             cls = -1; /* full: effective mask = cpuset (log probe) */
         } else if (big_pref) {
@@ -692,7 +725,10 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
             adapt = w64_topo_adapt_session_on()
                 && (hp_topo_is_2plus6(cap, 64, soc_bits)
                     || hp_topo_is_big_only(cap, 64, soc_bits));
-            cls = adapt ? HP_TOPO_WORKER_ADAPT : HP_TOPO_WORKER;
+            /* HP_CPUSET_FOLLOW_LITTLE=1 (opt-in, default OFF): the
+             * worker stays HP_TOPO_WORKER (0x3c) even with adapt on. */
+            little_only = aff_follow_little_on();
+            cls = hp_topo_follow_worker_cls(adapt, little_only);
         }
         uint64_t cls_bits = cls >= 0 ? hp_topo_follow_mask(cap, 64, cls) : 0;
         if (!cls_bits) {
@@ -720,12 +756,13 @@ void w64_thread_affinity_pref(int big_pref, const char *role)
                     (unsigned long long)own_bits, e);
             return;
         }
-        w64_log("[affinity] role=%s pref=%s follow=on adapt=%s nice=%d mask=%#llx (was %#llx%s, cpuset was %#llx) result=ok",
+        w64_log("[affinity] role=%s pref=%s follow=on adapt=%s nice=%d mask=%#llx (was %#llx%s, cpuset was %#llx)%s result=ok",
                 role, big_pref ? "big" : "little", adapt ? "on" : "off",
                 aff_nice_now(), (unsigned long long)own_bits,
                 (unsigned long long)cls_bits,
                 own_bits != cls_bits ? " clamped(cpuset)" : "",
-                (unsigned long long)cpuset_bits);
+                (unsigned long long)cpuset_bits,
+                little_only ? " little=on" : "");
         return;
     }
     if (ncap < 2 || mn == mx) {
