@@ -2707,6 +2707,24 @@ int w64_adpf_tids_snapshot(int32_t *tids, int cap)
     return n;
 }
 
+/* 10119 (log only): active guest-worker kernel tids, in registry order,
+ * for the `[sys]` affinity probe. Under g_dynp_mu; a worker may exit
+ * right after, so the caller's sched_getaffinity can still fail (ESRCH)
+ * and must print "?" for that slot. Never used for placement. */
+int w64_dynprio_worker_tids(pid_t *out, int cap)
+{
+    int n = 0;
+    if (!out || cap <= 0) return 0;
+    pthread_mutex_lock(&g_dynp_mu);
+    for (int i = 0; i < DYNP_MAX && n < cap; i++)
+        if (g_dynp[i].active && g_dynp[i].ktid > 0)
+            out[n++] = g_dynp[i].ktid;
+    for (int i = 0; i < DYNP_OVERFLOW_MAX && n < cap; i++)
+        if (g_dynp_overflow[i].active && g_dynp_overflow[i].ktid > 0)
+            out[n++] = g_dynp_overflow[i].ktid;
+    pthread_mutex_unlock(&g_dynp_mu);
+    return n;
+}
 /* Phase feed from cache_save_thread (~2 s) and lifecycle events.
  * Protect-only (default): no state machine, no demotion; each note
  * sweeps the registry and immediately restores any entry whose

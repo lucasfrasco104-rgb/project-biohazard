@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const CACHE_SLOTS: usize = 1 << 19; // 524,288 slots (~8 MiB, holds full 314k-function RE2 AOT bundle)
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
@@ -360,6 +361,11 @@ pub struct CodeTable {
     l1_hits: AtomicU64,
     l1_miss: AtomicU64,
     slow_probes: AtomicU64,
+    /// 10119: l1_slow lookups that missed all 8 hash slots and reached the
+    /// global fallback Mutex, and the thread-time (ns) spent in that
+    /// lock+lookup. Cold path only: one relaxed add per fallback lookup.
+    slow_mutex_calls: AtomicU64,
+    slow_mutex_ns: AtomicU64,
     link_hits: AtomicU64,
     link_miss: AtomicU64,
     link_published: AtomicU64,
@@ -381,6 +387,8 @@ impl CodeTable {
             l1_hits: AtomicU64::new(0),
             l1_miss: AtomicU64::new(0),
             slow_probes: AtomicU64::new(0),
+            slow_mutex_calls: AtomicU64::new(0),
+            slow_mutex_ns: AtomicU64::new(0),
             link_hits: AtomicU64::new(0),
             link_miss: AtomicU64::new(0),
             link_published: AtomicU64::new(0),
@@ -565,7 +573,11 @@ impl CodeTable {
                 return None;
             }
         }
-        self.fallback.lock().unwrap().get(&target).copied()
+        let t0 = Instant::now();
+        let r = self.fallback.lock().unwrap().get(&target).copied();
+        self.slow_mutex_calls.fetch_add(1, Ordering::Relaxed);
+        self.slow_mutex_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
     }
 
     #[inline(always)]
@@ -769,6 +781,14 @@ impl CodeTable {
         )
     }
 
+    /// 10119: (lookups that fell into the fallback Mutex, ns spent there).
+    /// Cumulative; reported next to l1_slow in `[sys]` (l1fb).
+    pub fn slow_fallback_stats(&self) -> (u64, u64) {
+        (
+            self.slow_mutex_calls.load(Ordering::Relaxed),
+            self.slow_mutex_ns.load(Ordering::Relaxed),
+        )
+    }
     /// Snapshot of the compiled-code map for the guest sampling
     /// profiler (HP_GUEST_SAMPLE): writes interleaved
     /// (host_ptr, guest_va) pairs for occupied slots into `pairs`
@@ -1091,6 +1111,32 @@ mod tests {
         assert!(miss >= 2, "miss={miss}");
     }
 
+    #[test]
+    fn slow_path_fallback_mutex_is_counted() {
+        // 10119: a lookup that misses the ThreadL1, misses slot0 and all
+        // 7 overflow slots reaches the fallback Mutex; the counter and the
+        // ns timer must advance for that path only.
+        let table = CodeTable::new();
+        let target = 0x14000_9000u64;
+        let h = CodeTable::hash(target);
+        // Occupy the 8 hash slots with other keys so the probe loop fails.
+        for probe in 0..8 {
+            let slot = &table.slots[(h + probe) & CACHE_MASK];
+            slot.target.store(0xDEAD_0000 + probe as u64, Ordering::Relaxed);
+            slot.fn_ptr.store(0x10 as *mut u8, Ordering::Relaxed);
+        }
+        let (c0, _n0) = table.slow_fallback_stats();
+        table.fallback.lock().unwrap().insert(target, 0x2000usize);
+        let got = table.get_tagged(target).expect("fallback entry must resolve");
+        assert_eq!(got.0 as usize, 0x2000);
+        let (c1, n1) = table.slow_fallback_stats();
+        assert_eq!(c1, c0 + 1, "fallback mutex lookups must be counted once");
+        let _ = n1;
+        // A second lookup hits the ThreadL1 and must not touch the counter.
+        assert!(table.get_tagged(target).is_some());
+        let (c2, _n2) = table.slow_fallback_stats();
+        assert_eq!(c2, c1, "L1 hit must not count as a fallback lookup");
+    }
     #[test]
     fn secpu_l1_slot_allocates_once_and_hits() {
         // 10106: SeCpu L1 is opt-in (default = 10104 TLS L1).

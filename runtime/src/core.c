@@ -2070,12 +2070,18 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
     w64_jit_stats(&jit_comp, &jit_cached);
 #endif
     uint64_t l1_hits = 0, l1_miss = 0, l1_slow = 0;
+    uint64_t l1fb_calls = 0, l1fb_ns = 0;
     uint64_t deep[9] = { 0 };
     uint64_t pause_sites = 0, pause_skipped = 0;
     uint64_t tso_align_br = 0, tso_rmw_merged = 0;
 #ifdef W64_LAZY_JIT
     extern void w64_jit_lookup_stats(uint64_t *hits_out, uint64_t *miss_out, uint64_t *slow_out);
     w64_jit_lookup_stats(&l1_hits, &l1_miss, &l1_slow);
+    /* 10119: of the l1_slow probes, how many fell into the global fallback
+     * Mutex and how much thread-time they spent there (weak: older libs). */
+    extern void w64_jit_slow_fallback_stats(uint64_t *calls_out, uint64_t *ns_out) __attribute__((weak));
+    if (w64_jit_slow_fallback_stats)
+        w64_jit_slow_fallback_stats(&l1fb_calls, &l1fb_ns);
     /* jit-deep: [0]link_hits [1]link_miss [2]link_pub [3]tail_hops
      * [4]flag_writes [5]flag_dead [6]compiles [7]compile_us [8]direct_calls */
     extern void w64_jit_deep_stats(uint64_t out[9]);
@@ -2206,17 +2212,71 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
                                 f7max > 0 ? f7max / 1000 : -1,
                                 cs[0] ? cs : "?",
                                 cpus_allowed[0] ? cpus_allowed : "?");
+        /* 10119 (log only, lulu/Zezé): effective sched_getaffinity of the
+         * guest-sample main tid (g_main_host_tid) and of up to two live
+         * guest workers (first and last of the dynprio registry), by ktid.
+         * The kernel returns own mask AND cpuset, so this separates "the
+         * worker's own mask stayed 0xc0 from when the cpuset was closed"
+         * from "the worker is free but not runnable" when the leader's
+         * cpus_allowed shows 0-7 and the guest-sample cpus= lines stay 6-7. */
+        {
+            extern int w64_dynprio_worker_tids(pid_t *out, int cap) __attribute__((weak));
+            uint64_t mm = 0, wm0 = 0, wm1 = 0;
+            long mtid = w64_guest_sample_main_tid();
+            int mok = 0;
+            if (mtid > 0) {
+                cpu_set_t s;
+                if (sched_getaffinity((pid_t)mtid, sizeof s, &s) == 0) {
+                    for (int c = 0; c < 64; c++)
+                        if (CPU_ISSET(c, &s)) mm |= 1ull << c;
+                    mok = 1;
+                }
+            }
+            pid_t wt[8];
+            int wn = w64_dynprio_worker_tids ? w64_dynprio_worker_tids(wt, 8) : 0;
+            int wok = 0;
+            long wtid0 = 0, wtid1 = 0;
+            if (wn > 0 && wt[0] > 0) {
+                cpu_set_t s;
+                wtid0 = (long)wt[0];
+                if (sched_getaffinity(wt[0], sizeof s, &s) == 0) {
+                    for (int c = 0; c < 64; c++)
+                        if (CPU_ISSET(c, &s)) wm0 |= 1ull << c;
+                    wok |= 1;
+                }
+            }
+            if (wn > 1 && wt[wn - 1] > 0) {
+                cpu_set_t s;
+                wtid1 = (long)wt[wn - 1];
+                if (sched_getaffinity(wt[wn - 1], sizeof s, &s) == 0) {
+                    for (int c = 0; c < 64; c++)
+                        if (CPU_ISSET(c, &s)) wm1 |= 1ull << c;
+                    wok |= 2;
+                }
+            }
+            if (pos >= sizeof extra) pos = sizeof extra - 1;
+            if (pos < sizeof extra)
+                pos += (size_t)snprintf(extra + pos, sizeof extra - pos,
+                                        " | affmain=%s%#llx w1=%s%#llx/%ld w2=%s%#llx/%ld wn=%d",
+                                        mok ? "" : "?",
+                                        (unsigned long long)mm,
+                                        (wok & 1) ? "" : "?",
+                                        (unsigned long long)wm0, wtid0,
+                                        (wok & 2) ? "" : "?",
+                                        (unsigned long long)wm1, wtid1, wn);
+        }
     }
     (void)pos;
     /* weak: host harnesses that include core.c without
      * k32_sync.c still link; the real build always has it. */
     extern void w64_cs_srw_stats_log(void) __attribute__((weak));
     if (w64_cs_srw_stats_log) w64_cs_srw_stats_log();
-    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu%s",
+    w64_log("[sys] rss=%ldMB swap=%ldMB threads=%ld | jit=%llu/%llu com=%llu l1=%llu/%llu slow=%llu l1fb=%llu/%llums%s",
             rss_kb >> 10, swap_kb >> 10, thr_cnt,
             (unsigned long long)jit_comp, (unsigned long long)jit_cached,
             (unsigned long long)com_n, (unsigned long long)l1_hits,
-            (unsigned long long)l1_miss, (unsigned long long)l1_slow, extra);
+            (unsigned long long)l1_miss, (unsigned long long)l1_slow,
+            (unsigned long long)l1fb_calls, (unsigned long long)(l1fb_ns / 1000000ull), extra);
 }
 
 static void *profiler(void *arg)

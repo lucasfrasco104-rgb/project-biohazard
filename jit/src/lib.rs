@@ -793,6 +793,23 @@ pub extern "C" fn w64_jit_lookup_stats(hits_out: *mut u64, miss_out: *mut u64, s
     }
 }
 
+/// 10119: l1_slow lookups that reached the global fallback Mutex and the
+/// thread-time (ns) spent there. Separate FFI so the 3-arg lookup ABI
+/// stays unchanged; weak-called from core.c `[sys]` (l1fb=).
+#[no_mangle]
+pub extern "C" fn w64_jit_slow_fallback_stats(calls_out: *mut u64, ns_out: *mut u64) {
+    if let Some(eng) = ENGINE.get() {
+        let (calls, ns) = eng.nt_table.slow_fallback_stats();
+        unsafe {
+            if !calls_out.is_null() {
+                *calls_out = calls;
+            }
+            if !ns_out.is_null() {
+                *ns_out = ns;
+            }
+        }
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn w64_jit_set_eh_hook(eh_call_fn: *mut c_void) {
     memory::EH_CALL_HOOK.store(eh_call_fn, Ordering::Release);

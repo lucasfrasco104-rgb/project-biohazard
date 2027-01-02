@@ -322,6 +322,8 @@ void w64_dynprio_protect_self(const char *role);
  * (game-main/present-submit) + active guest-worker ktids for
  * APerformanceHint_setThreads. Returns count written (<= cap). */
 int w64_adpf_tids_snapshot(int32_t *tids, int cap);
+/* 10119 (log only): active guest-worker ktids for the [sys] affinity probe. */
+int w64_dynprio_worker_tids(pid_t *out, int cap);
 /* 6.0.4 PeekMessageW/A empty-queue fast path (user32.c): returns 1
  * only when the queue is provably empty (atomic mirrors), no quit
  * is pending, no live WM_TIMER exists and no host pump is installed
